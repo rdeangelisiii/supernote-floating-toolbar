@@ -1,0 +1,28 @@
+{
+  "name": "FloatingToolbar",
+  "version": "0.5.12",
+  "description": "A floating Pen / Lasso / Eraser / Settings toolbar for Supernote notes.",
+  "private": true,
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build:plugin": "rm -rf build && ./buildPlugin.sh"
+  },
+  "dependencies": {
+    "react": "19.0.0",
+    "react-native": "0.79.2",
+    "sn-plugin-lib": "0.1.65"
+  },
+  "devDependencies": {
+    "@babel/core": "^7.25.2",
+    "@babel/preset-env": "^7.25.3",
+    "@babel/runtime": "^7.25.0",
+    "@react-native-community/cli": "18.0.0",
+    "@react-native-community/cli-platform-android": "18.0.0",
+    "@react-native/babel-preset": "0.79.2",
+    "@react-native/metro-config": "0.79.2",
+    "@react-native/typescript-config": "0.79.2",
+    "@types/react": "^19.0.0",
+    "typescript": "5.0.4"
+  },
+  "engines": { "node": ">=18" }
+}

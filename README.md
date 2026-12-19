@@ -1,2 +1,118 @@
-# supernote-floating-toolbar
-A floating toolbar for pen, eraser, and lasso selection. It also has some extra features like erase all, select all, and pen favorites. 
+# Floating Toolbar for Supernote (test build 0.5.12)
+
+A floating toolbar for pen, eraser, and lasso selection. It also has some extra features like erase all, select all, and pen favorites.
+
+A floating toolbar for NOTE with four round buttons inside one rounded outline:
+Pen (top), Lasso (left), Eraser (right), Settings (bottom).
+
+Built for the **Supernote Manta** (firmware Chauvet 3.30.45 or later). It should also run on the
+Nomad, A5 X and A6 X with plugin-capable firmware, but only the Manta is being tested.
+
+## Important: unofficial system calls
+
+Supernote's plugin SDK cannot float a window over a note or switch NOTE's tools. This plugin
+does both the way other community plugins do (Notipal, SnapMark):
+
+- the toolbar is an Android overlay window drawn by the plugin's own native code;
+- tool switching and "don't ink under the toolbar" go through an undocumented Supernote system
+  service.
+
+A firmware update can break either. If that happens the toolbar may stop switching tools or
+may let the pen write through it; nothing on your notes is changed by these calls.
+
+## Install on the Manta
+
+1. Copy `FloatingToolbar.snplg` into the **MyStyle** folder on the Manta (USB or the Partner app).
+2. On the Manta: **Settings → Apps → Plugins → Choose Installation Package**, pick the file.
+3. Open a note. The toolbar should appear on the right side.
+   It is also listed in NOTE's sidebar as **Floating toolbar** (tap to show/hide).
+4. The first time you use Select All, Erase All or the Region Eraser, Supernote asks to let the
+   plugin **read** and **write** files. Allow both. (If an update adds a permission and no prompt
+   appears, uninstall and install again.)
+
+Built with `sn-plugin-lib` 0.1.65, which every plugin-capable firmware accepts.
+
+## How it works
+
+| Action | Result |
+| --- | --- |
+| Tap Pen / Lasso / Eraser (finger or pen) | Switches NOTE to that tool; its button gets a thick ring |
+| Tap the tool that is already active | Opens its options beside the toolbar |
+| Pen options | Favorites (5 fixed slots: tap a saved pen to use it, its circled × empties the slot, an empty + slot saves the pen in use; favorites are never edited, and the one matching the pen in use is outlined), pen type, size, color (stays open while you adjust; the panel keeps one size) |
+| Lasso options | Select All (everything on the page) |
+| Eraser options | Spot Eraser; Stroke Eraser; Region Eraser (all three are Supernote's own); Erase All (asks to confirm; erases this page's handwriting through the lasso so NOTE's undo brings it back; keeps pictures and text boxes, but on such pages it can't be undone and the confirm step says so). The choice is remembered, and the eraser button shows a dashed loop in Region mode. |
+| Pen stroke that starts on the toolbar or a panel | Leaves no ink (the area is blocked while the pen hovers over it) |
+| Pen stroke that starts on the page | Keeps writing under the toolbar and panels |
+| NOTE refreshes (e.g. after Settings closes) | The toolbar's chosen tool is kept; a tool picked on NOTE's own toolbar is followed |
+| An action fails | Its panel reopens with the reason; Settings > Diagnostics shows the last results |
+| Tap Settings | Opens the toolbar's settings; tap again to close them |
+| Finger drag (or long press first, if chosen in Settings) | Moves the toolbar (the screen's fast mode keeps it quick); position is remembered; the pen never moves it |
+| Toolbar near an edge or corner (Shape: Automatic) | Becomes a row (top/bottom), a column (left/right) or a corner elbow; the diamond elsewhere |
+| Three- or four-finger double tap (each if turned on) | Turns the toolbar on / off |
+| Finger held still on the toolbar for 2 s (if turned on) | Opens Settings |
+
+Settings, in groups:
+- **Toolbar**: Toolbar on, Toolbar size (S/M/L), Show toolbar at startup, Three-finger double tap,
+  Four-finger double tap.
+- **Shapes tab** (its own tab, a picture, name and Rotate button for each): Automatic, or a fixed
+  shape: Diamond, Wide diamond, Block, Line, Full corner, L, J, Tetris. Rotate turns a fixed shape
+  a quarter turn (Full corner moves to the next corner, Pen staying on the top/bottom arm). Rules
+  as the tools grow: Diamond gets a fish tail, Wide diamond a button at each end, Block rows of
+  two, Full corner equal arms (odd = hard corner, even = soft/diagonal), L and J a hard corner
+  with the extra button on the long arm (L: Pen at the long arm's end; J: at the short arm's),
+  Tetris a bottom row of up to 4 with the rest centred above. Automatic (changes When released or
+  While dragging) has two rule sets, switched with its button: Normal (diamond in the middle,
+  row/column along an edge, Full corner in a corner) and Alternate (wide diamond, Tetris with its
+  long row against the edge, and L or J with the long arm along the screen's longer edge).
+  Pictures: generated by tools/make_shape_pictures.py (it copies ToolbarView's geometry).
+- **Custom buttons** (two): a pen (type/size/color), an eraser (spot/stroke/region), a favorite
+  slot, previous/next/first/last page, add page (test), star mark (test), save note or rotate
+  (turns a fixed shape, or switches Automatic between Normal and Alternate); each placed
+  after Pen, Lasso or Eraser, or at the end (Settings stays last).
+- **Moving**: Moving the toolbar (Drag / Long press / Locked), Magnet (a release near an edge or
+  corner snaps it flush against it).
+- **Settings screen**: Show Settings button (off = 3-button triangle), Hold 2 seconds to open
+  Settings, Hide toolbar while Settings is open.
+- **Eraser**: Default Eraser (Last used / Spot / Stroke / Region, applied each time the plugin
+  starts), Erase All (Undoable: through the lasso, so NOTE's undo works; Direct: no selection
+  shown, can't be undone).
+- **Plugin**: **Uninstall…** (opens this plugin's page in Supernote Settings).
+With the Settings button hidden, open settings from the plugin's entry in Supernote's plugin
+settings.
+
+## Known gaps
+
+- **Erasers**: the toolbar selects Supernote's own Spot, Stroke and Region erasers by sending the pen service the values it records for each (spot: ink type 16, width 1900, color 255; stroke: type 9, width 3400, color 255; region: type 3, width 400). These are unofficial and a firmware update may change them.
+- **Pen favorites** are the toolbar's own: Supernote's favorites can't be read by plugins.
+- **Landscape** is untested; the no-ink area may be in the wrong place when rotated.
+- The pen size label maps raw widths with community-measured tables (Manta, Nomad, A5 X).
+- The Settings screen still has a Diagnostics section, for testing.
+
+## Test checklist (please report what fails)
+
+1. Toolbar appears in a note; outline and icons look right; size label under the pen.
+2. Tap Pen, Lasso, Eraser with a **finger**: NOTE switches tools each time.
+3. Same with the **pen tip**: tools switch, and **no ink mark** is left under the toolbar.
+4. Write right next to the toolbar: writing works normally. A line started on the page and
+   drawn through the toolbar or an open panel writes without a gap.
+5. Tap the active Pen again: options panel opens; change type, size and color; writing changes;
+   size label updates.
+6. Lasso > Select All: everything on the page is selected.
+7. Eraser > Regular Eraser erases; Erase All asks, then clears only this page's handwriting.
+8. Drag with a finger; close and reopen the note: toolbar is where you left it.
+   Dragging with the pen does not move it.
+9. Settings: each size; Long press needs a ½ s hold before dragging, Locked blocks it; Settings button off gives a triangle;
+   three- and four-finger double taps toggle (each only with its own count of fingers); restart the tablet with "Show at startup" on.
+10. Switch tools with NOTE's own toolbar, then double-tap on the floating toolbar: the right
+    panel opens.
+
+## Build from source
+
+Needs Node 18+, JDK 17, Android SDK 35 (`ANDROID_HOME`).
+
+```sh
+npm install
+./buildPlugin.sh          # output: build/outputs/FloatingToolbar.snplg
+```
+
+`buildPlugin.sh` and the Android build setup come from SnapMark (MIT, see LICENSE.SnapMark).

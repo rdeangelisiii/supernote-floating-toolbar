@@ -1,0 +1,430 @@
+package com.sntoolbar;
+
+import android.annotation.SuppressLint;
+import android.content.Context;
+import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
+import android.view.Gravity;
+import android.view.MotionEvent;
+import android.widget.LinearLayout;
+import android.widget.TextView;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+/**
+ * The small options panel that opens beside the toolbar on a second tap.
+ * Built from a JSON list sent by JS:
+ *   {type:"header", label}
+ *   {type:"item", id, label, checked?, enabled?}
+ *   {type:"row", options:[{id, label, checked?}]}   (chips side by side)
+ *   {type:"note", label}                            (small grey text)
+ *   {type:"stroke", mm, color, minusId, plusId}     (wavy line at the pen's width, with - and +)
+ *   {type:"favs", options:[{id, empty:true} | {id, deleteId, label, penType, penColor, mm, checked?}]}
+ *   {type:"fixed", key}                             (this panel never shrinks while it is updated)
+ */
+@SuppressLint("ViewConstructor")
+final class OptionMenu extends LinearLayout {
+
+    interface Listener {
+        void onOption(String id);
+        /** A touch outside the panel, in panel coordinates (0,0 if the system hides them). */
+        void onOutsideTouch(float x, float y);
+        /** The pen is hovering over (or touching) the panel, or has left it. */
+        void onPenNear(boolean near);
+    }
+
+    private final float dp;
+    private final Listener listener;
+    private final PenNearTracker pen;
+    private final float scale;
+
+    OptionMenu(Context ctx, float scale, String json, Listener listener) {
+        super(ctx);
+        this.listener = listener;
+        this.scale = scale;
+        pen = new PenNearTracker(new android.os.Handler(android.os.Looper.getMainLooper()), listener::onPenNear);
+        dp = ctx.getResources().getDisplayMetrics().density;
+        setOrientation(VERTICAL);
+        int p = px(10 * scale);
+        setPadding(p, p, p, p);
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(0xFFFFFFFF);
+        bg.setStroke(px(1.5f), 0xFF000000);
+        bg.setCornerRadius(px(10 * scale));
+        setBackground(bg);
+        setEntries(json);
+    }
+
+    // A panel marked {type:"fixed", key} keeps the largest size it has had for that key, so choosing
+    // options inside it never makes it shrink or grow back (and the window doesn't jump).
+    private static final java.util.HashMap<String, int[]> FIXED = new java.util.HashMap<>();
+    private String fixedKey;
+
+    @Override
+    protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
+        super.onMeasure(widthMeasureSpec, heightMeasureSpec);
+        if (fixedKey == null) return;
+        int[] max = FIXED.get(fixedKey);
+        if (max == null) max = new int[2];
+        max[0] = Math.max(max[0], getMeasuredWidth());
+        max[1] = Math.max(max[1], getMeasuredHeight());
+        FIXED.put(fixedKey, max);
+        setMeasuredDimension(max[0], max[1]);
+    }
+
+    /** Replace the panel's contents in place (the window stays, so e-ink doesn't blink it). */
+    void setEntries(String json) {
+        removeAllViews();
+        fixedKey = null;
+        try {
+            JSONArray items = new JSONArray(json);
+            for (int i = 0; i < items.length(); i++) addItem(items.getJSONObject(i), scale);
+        } catch (Exception e) {
+            addView(label("Menu error: " + e.getMessage(), 14 * scale, false));
+        }
+    }
+
+    private int px(float v) {
+        return Math.round(v * dp);
+    }
+
+    private TextView label(String text, float sp, boolean bold) {
+        TextView t = new TextView(getContext());
+        t.setText(text);
+        t.setTextSize(sp);
+        t.setTextColor(0xFF000000);
+        if (bold) t.setTypeface(Typeface.DEFAULT_BOLD);
+        return t;
+    }
+
+    private void addItem(JSONObject o, float scale) throws Exception {
+        String type = o.optString("type", "item");
+        switch (type) {
+            case "header": {
+                TextView t = label(o.optString("label"), 13 * scale, true);
+                t.setPadding(0, px(6 * scale), 0, px(4 * scale));
+                addView(t);
+                break;
+            }
+            case "stroke": {
+                addView(strokeRow(o, scale));
+                break;
+            }
+            case "fixed": {
+                fixedKey = o.optString("key", null);
+                break;
+            }
+            case "favs": {
+                addView(favoritesRow(o, scale));
+                break;
+            }
+            case "note": {
+                TextView t = label(o.optString("label"), 12 * scale, false);
+                t.setTextColor(0xFF555555);
+                t.setPadding(0, px(4 * scale), 0, px(2 * scale));
+                addView(t);
+                break;
+            }
+            case "row": {
+                LinearLayout row = new LinearLayout(getContext());
+                row.setOrientation(HORIZONTAL);
+                JSONArray opts = o.getJSONArray("options");
+                for (int i = 0; i < opts.length(); i++) {
+                    JSONObject c = opts.getJSONObject(i);
+                    TextView chip = label(c.optString("label"), 14 * scale, false);
+                    chip.setGravity(Gravity.CENTER);
+                    chip.setMinWidth(px(40 * scale));
+                    chip.setPadding(px(8 * scale), px(6 * scale), px(8 * scale), px(6 * scale));
+                    boolean on = c.optBoolean("checked", false);
+                    boolean enabled = c.optBoolean("enabled", true);
+                    GradientDrawable g = new GradientDrawable();
+                    g.setCornerRadius(px(6 * scale));
+                    g.setStroke(px(1), enabled ? 0xFF000000 : 0xFFCCCCCC);
+                    g.setColor(on ? 0xFF000000 : 0xFFFFFFFF);
+                    chip.setBackground(g);
+                    chip.setTextColor(on ? 0xFFFFFFFF : enabled ? 0xFF000000 : 0xFFBBBBBB);
+                    LayoutParams lp = new LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT);
+                    lp.setMargins(0, 0, px(6 * scale), px(6 * scale));
+                    final String id = c.optString("id");
+                    if (enabled) chip.setOnClickListener(v -> listener.onOption(id));
+                    row.addView(chip, lp);
+                }
+                addView(row);
+                break;
+            }
+            default: {
+                boolean enabled = o.optBoolean("enabled", true);
+                boolean checked = o.optBoolean("checked", false);
+                TextView t = label((checked ? "✓  " : "     ") + o.optString("label"), 16 * scale, false);
+                t.setPadding(0, px(10 * scale), px(12 * scale), px(10 * scale));
+                if (!enabled) t.setTextColor(0xFF999999);
+                final String id = o.optString("id");
+                if (enabled) t.setOnClickListener(v -> listener.onOption(id));
+                addView(t);
+                break;
+            }
+        }
+    }
+
+    /** "-" button, a wavy line drawn as thick as the pen (mm on screen) in its color, "+" button. */
+    private LinearLayout strokeRow(JSONObject o, float scale) {
+        LinearLayout row = new LinearLayout(getContext());
+        row.setOrientation(HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(0, px(8 * scale), 0, px(8 * scale));
+        row.addView(roundButton("\u2212", o.optString("minusId"), scale));
+        final float mm = (float) o.optDouble("mm", 0.3);
+        final int color = o.optInt("color", 0xFF000000);
+        final boolean taper = o.optBoolean("taper", false);
+        final float xdpi = getResources().getDisplayMetrics().xdpi;
+        android.view.View wave = new android.view.View(getContext()) {
+            @Override
+            protected void onDraw(android.graphics.Canvas c) {
+                android.graphics.Paint p = new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
+                p.setStyle(android.graphics.Paint.Style.STROKE);
+                p.setStrokeCap(android.graphics.Paint.Cap.ROUND);
+                p.setStrokeWidth(Math.max(1f, mm / 25.4f * xdpi));
+                p.setColor(color);
+                float w = getWidth(), h = getHeight(), pad = p.getStrokeWidth() / 2 + px(4);
+                android.graphics.Path path = new android.graphics.Path();
+                path.moveTo(pad, h / 2);
+                path.cubicTo(w * 0.30f, h * 0.10f, w * 0.45f, h * 0.10f, w * 0.55f, h / 2);
+                path.cubicTo(w * 0.68f, h * 0.90f, w * 0.85f, h * 0.90f, w - pad, h * 0.40f);
+                if (taper) {
+                    // Calligraphy: full width in the middle, narrowing to a fifth at both ends.
+                    android.graphics.PathMeasure pm = new android.graphics.PathMeasure(path, false);
+                    float len = pm.getLength(), full = p.getStrokeWidth();
+                    int steps = 80;
+                    float[] a = new float[2], b = new float[2];
+                    pm.getPosTan(0, a, null);
+                    for (int i = 1; i <= steps; i++) {
+                        float t = i / (float) steps;
+                        pm.getPosTan(len * t, b, null);
+                        float mid = (i - 0.5f) / steps;
+                        p.setStrokeWidth(Math.max(1f, full * (0.2f + 0.8f * (float) Math.sin(Math.PI * mid))));
+                        c.drawLine(a[0], a[1], b[0], b[1], p);
+                        a[0] = b[0];
+                        a[1] = b[1];
+                    }
+                    if (color == 0xFFFFFFFF) {
+                        // white ink: a thin outline along the centre so the line shows
+                        android.graphics.Paint e = new android.graphics.Paint(p);
+                        e.setColor(0xFF000000);
+                        e.setStrokeWidth(px(1));
+                        c.drawPath(path, e);
+                    }
+                    return;
+                }
+                c.drawPath(path, p);
+                if (color == 0xFFFFFFFF) { // white ink: outline it so it shows
+                    android.graphics.Paint e = new android.graphics.Paint(p);
+                    e.setColor(0xFF000000);
+                    e.setStrokeWidth(px(1));
+                    android.graphics.Paint inner = new android.graphics.Paint(p);
+                    c.drawPath(path, e);
+                    inner.setStrokeWidth(Math.max(0f, p.getStrokeWidth() - px(2)));
+                    c.drawPath(path, inner);
+                }
+            }
+        };
+        LayoutParams wl = new LayoutParams(px(170 * scale), px(48 * scale));
+        wl.setMargins(px(8 * scale), 0, px(8 * scale), 0);
+        row.addView(wave, wl);
+        row.addView(roundButton("+", o.optString("plusId"), scale));
+        return row;
+    }
+
+    /** Biggest pen dot drawn under a favorite (the marker's width), so the row's height is fixed. */
+    private static final float MAX_DOT_MM = 3.0f;
+
+    /**
+     * Favorites: always the same number of fixed slots in one rounded box. A filled slot shows the
+     * nib in its color, the size under it, a dot as wide as the pen draws, and a circled x in its
+     * top-right corner that empties it. An empty slot is a blank box with a + that saves the pen in
+     * use there. The slot matching the pen in use has a thick border.
+     */
+    private LinearLayout favoritesRow(JSONObject o, float scale) {
+        LinearLayout row = new LinearLayout(getContext());
+        row.setOrientation(HORIZONTAL);
+        int pad = px(6 * scale);
+        row.setPadding(pad, pad, 0, pad / 2);
+        GradientDrawable box = new GradientDrawable();
+        box.setColor(0xFFFFFFFF);
+        box.setStroke(px(1.2f), 0xFF000000);
+        box.setCornerRadius(px(10 * scale));
+        row.setBackground(box);
+        JSONArray favs = o.optJSONArray("options");
+        int n = favs == null ? 0 : favs.length();
+        final float xdpi = getResources().getDisplayMetrics().xdpi;
+        final float density = dp;
+        final int side = px(56 * scale);
+        final int dotRow = Math.round(MAX_DOT_MM / 25.4f * xdpi) + px(8 * scale);
+        for (int i = 0; i < n; i++) {
+            JSONObject f = favs.optJSONObject(i);
+            if (f == null) continue;
+            final String id = f.optString("id");
+            final boolean empty = f.optBoolean("empty", false);
+            final int type = f.optInt("penType", 10);
+            final int color = f.optInt("penColor", 0);
+            final String size = f.optString("label");
+            final boolean on = f.optBoolean("checked", false);
+            final float dotPx = Math.max(px(1.5f), (float) f.optDouble("mm", 0.3) / 25.4f * xdpi);
+            android.view.View tile = new android.view.View(getContext()) {
+                @Override
+                protected void onDraw(android.graphics.Canvas c) {
+                    float w = getWidth(), h = getHeight();
+                    android.graphics.Paint border = new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
+                    border.setStyle(android.graphics.Paint.Style.STROKE);
+                    border.setColor(empty ? 0xFF888888 : 0xFF000000);
+                    border.setStrokeWidth((on ? 3.5f : 1.2f) * density);
+                    float in = border.getStrokeWidth() / 2 + density;
+                    c.drawRoundRect(in, in, w - in, h - in, 8 * density, 8 * density, border);
+                    if (empty) {
+                        // + in the middle
+                        android.graphics.Paint plus = new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
+                        plus.setColor(0xFF555555);
+                        plus.setStrokeWidth(2 * density);
+                        plus.setStrokeCap(android.graphics.Paint.Cap.ROUND);
+                        float arm = Math.min(w, h) * 0.18f;
+                        c.drawLine(w / 2 - arm, h / 2, w / 2 + arm, h / 2, plus);
+                        c.drawLine(w / 2, h / 2 - arm, w / 2, h / 2 + arm, plus);
+                        return;
+                    }
+                    float s = Math.min(w, h) * 0.55f;
+                    PenIcon.draw(c, w / 2, h * 0.40f, s, type, color, density);
+                    android.graphics.Paint t = new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
+                    t.setColor(0xFF000000);
+                    t.setTextAlign(android.graphics.Paint.Align.CENTER);
+                    t.setTextSize(h * 0.20f);
+                    c.drawText(size, w / 2, h * 0.88f, t);
+                }
+            };
+            android.view.View dot = new android.view.View(getContext()) {
+                @Override
+                protected void onDraw(android.graphics.Canvas c) {
+                    if (empty) return;
+                    android.graphics.Paint p = new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
+                    p.setStyle(android.graphics.Paint.Style.FILL);
+                    p.setColor(PenIcon.argbOf(color));
+                    float cx = getWidth() / 2f, cy = getHeight() / 2f, r = dotPx / 2;
+                    c.drawCircle(cx, cy, r, p);
+                    if (color == -102 || color == 254) { // light gray / white: outline so it shows
+                        p.setStyle(android.graphics.Paint.Style.STROKE);
+                        p.setColor(0xFF000000);
+                        p.setStrokeWidth(density);
+                        c.drawCircle(cx, cy, r, p);
+                    }
+                }
+            };
+            tile.setClickable(true);
+            tile.setOnClickListener(x -> listener.onOption(id));
+            LinearLayout column = new LinearLayout(getContext());
+            column.setOrientation(VERTICAL);
+            column.addView(tile, new LayoutParams(side, side));
+            column.addView(dot, new LayoutParams(side, dotRow));
+            android.widget.FrameLayout cell = new android.widget.FrameLayout(getContext());
+            cell.addView(column);
+            if (!empty) {
+                // Circled x at the tile's top-right corner: empties the slot. Its touch area is
+                // larger than the drawing so a quick, light tap still hits it.
+                final String deleteId = f.optString("deleteId");
+                android.view.View x = new android.view.View(getContext()) {
+                    @Override
+                    protected void onDraw(android.graphics.Canvas c) {
+                        float r = 7.5f * density * scale;
+                        float cx = getWidth() - r - 3 * density, cy = r + 3 * density;
+                        android.graphics.Paint p = new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
+                        p.setStyle(android.graphics.Paint.Style.FILL);
+                        p.setColor(0xFFFFFFFF);
+                        c.drawCircle(cx, cy, r, p);
+                        p.setStyle(android.graphics.Paint.Style.STROKE);
+                        p.setColor(0xFF000000);
+                        p.setStrokeWidth(1.3f * density);
+                        c.drawCircle(cx, cy, r, p);
+                        float a = r * 0.45f;
+                        p.setStrokeCap(android.graphics.Paint.Cap.ROUND);
+                        c.drawLine(cx - a, cy - a, cx + a, cy + a, p);
+                        c.drawLine(cx - a, cy + a, cx + a, cy - a, p);
+                    }
+                };
+                x.setClickable(true);
+                x.setOnClickListener(v -> listener.onOption(deleteId));
+                int xs = px(26 * scale);
+                android.widget.FrameLayout.LayoutParams xl = new android.widget.FrameLayout.LayoutParams(xs, xs);
+                xl.gravity = Gravity.TOP | Gravity.END;
+                cell.addView(x, xl); // added last: on top of the tile, and found first by taps
+            }
+            LayoutParams lp = new LayoutParams(side, LayoutParams.WRAP_CONTENT);
+            lp.setMargins(0, 0, px(6 * scale), 0);
+            row.addView(cell, lp);
+        }
+        return row;
+    }
+
+    private TextView roundButton(String text, final String id, float scale) {
+        TextView b = label(text, 20 * scale, false);
+        b.setGravity(Gravity.CENTER);
+        int size = px(38 * scale);
+        b.setLayoutParams(new LayoutParams(size, size));
+        GradientDrawable g = new GradientDrawable();
+        g.setShape(GradientDrawable.OVAL);
+        boolean enabled = !id.isEmpty(); // no id: that step isn't available, shown greyed out
+        g.setStroke(px(1.5f), enabled ? 0xFF000000 : 0xFFCCCCCC);
+        g.setColor(0xFFFFFFFF);
+        b.setBackground(g);
+        b.setTextColor(enabled ? 0xFF000000 : 0xFFBBBBBB);
+        b.setPadding(0, 0, 0, 0);
+        if (enabled) b.setOnClickListener(v -> listener.onOption(id));
+        return b;
+    }
+
+    @Override
+    public boolean dispatchTouchEvent(MotionEvent ev) {
+        if (ev.getActionMasked() == MotionEvent.ACTION_OUTSIDE) {
+            listener.onOutsideTouch(ev.getX(), ev.getY());
+            return true;
+        }
+        pen.onTouch(ev);
+        // Ignore the pen's eraser end, take everything else.
+        if (ev.getToolType(0) == MotionEvent.TOOL_TYPE_ERASER) return true;
+        if (ev.getToolType(0) == MotionEvent.TOOL_TYPE_STYLUS) {
+            // The pen acts the moment it touches, so a quick, light tap still counts; the rest of
+            // that touch is ignored so its lift doesn't tap again.
+            if (ev.getActionMasked() == MotionEvent.ACTION_DOWN) {
+                android.view.View hit = clickableAt(this, ev.getX(), ev.getY());
+                if (hit != null) hit.performClick();
+            }
+            return true;
+        }
+        super.dispatchTouchEvent(ev);
+        return true;
+    }
+
+    /** The innermost clickable view under x/y (coordinates relative to group). */
+    private static android.view.View clickableAt(android.view.ViewGroup group, float x, float y) {
+        for (int i = group.getChildCount() - 1; i >= 0; i--) {
+            android.view.View c = group.getChildAt(i);
+            if (c.getVisibility() != VISIBLE) continue;
+            if (x < c.getLeft() || x >= c.getRight() || y < c.getTop() || y >= c.getBottom()) continue;
+            float cx = x - c.getLeft() + c.getScrollX(), cy = y - c.getTop() + c.getScrollY();
+            if (c instanceof android.view.ViewGroup) {
+                android.view.View inner = clickableAt((android.view.ViewGroup) c, cx, cy);
+                if (inner != null) return inner;
+            }
+            if (c.isClickable()) return c;
+        }
+        return null;
+    }
+
+    @Override
+    public boolean dispatchHoverEvent(MotionEvent ev) {
+        // Watch the pen over the whole panel, including its buttons, then let them hover as usual.
+        boolean mine = pen.onHover(ev);
+        return super.dispatchHoverEvent(ev) || mine;
+    }
+
+    void forgetPen() {
+        pen.reset();
+    }
+}
