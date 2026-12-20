@@ -52,10 +52,17 @@ interface NativeToolbar {
   captureStats(): Promise<string>;
   deviceInfo(): Promise<{ model: string; board: string; density: number; width: number; height: number }>;
   /** MagWrite (src/magwrite.ts): gestures on/off, the box, its page picture. */
+  /** Back: a full-screen picture of the page being opened, until previewHide (or 5 s). */
+  previewShow(path: string): Promise<true | string>;
+  previewHide(): void;
   magConfig(on: boolean, two: boolean, three: boolean): void;
-  magImagePath(): Promise<string>;
+  /** Make folder dir if needed; the full path of name in it ('' if it can't be made). */
+  picturePath(dir: string, name: string): Promise<string>;
+  /** The pen MagWrite's box draws with (width in mm, NOTE color code). */
+  magSetPen(mm: number, color: number): void;
   magOpen(cx: number, cy: number, size: number, zoom: number, regionErase: boolean): Promise<true | string>;
-  magSetPage(path: string, pageW: number, pageH: number): void;
+  /** upTo: strokes numbered up to this (since the box opened) are in the picture now. */
+  magSetPage(path: string, pageW: number, pageH: number, upTo: number): void;
   magClose(): void;
   magIsOpen(): Promise<boolean>;
 }
@@ -79,6 +86,7 @@ export type MagEvent =
   | { kind: 'stroke'; points: number[] }
   | { kind: 'erase'; points: number[]; region: boolean }
   | { kind: 'prefs'; zoom: number; region: boolean }
+  | { kind: 'moved' }
   | { kind: 'closed'; why: string };
 
 /** MagWrite: something happened in the box. */
@@ -139,6 +147,7 @@ export function onHostTool(cb: (e: HostToolEvent) => void) {
 /** Menu entries for Toolbar.showMenu (see OptionMenu.java). */
 export type MenuEntry =
   | { type: 'header'; label: string; note?: string }
+  | { type: 'close'; id: string }
   | { type: 'note'; label: string }
   | { type: 'stroke'; mm: number; color: number; minusId: string; plusId: string; taper?: boolean }
   | { type: 'item'; id: string; label: string; checked?: boolean; enabled?: boolean }

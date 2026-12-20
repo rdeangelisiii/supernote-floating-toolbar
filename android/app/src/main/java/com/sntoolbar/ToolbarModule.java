@@ -14,6 +14,7 @@ import android.provider.Settings;
 import android.util.DisplayMetrics;
 import android.util.Log;
 import android.view.Gravity;
+import android.view.MotionEvent;
 import android.view.View;
 import android.view.WindowManager;
 
@@ -88,6 +89,9 @@ public class ToolbarModule extends ReactContextBaseJavaModule {
     private boolean penOverMenu = false;
     private final Rect menuRect = new Rect();
     private String lastAreas = null; // what was last sent, to skip repeat binder calls
+    private boolean penDragInkBlock = false; // the pen is dragging the toolbar from its tab
+    private boolean penOnTabBlock = false;   // the pen is over the drag tab (hovering or touching)
+    private boolean previewShown = false;    // Back's page preview covers the screen
     private String penLabel = "";
     private int penType = ToolbarView.PEN_NEEDLE;
     private int penColor = 0;
@@ -420,6 +424,99 @@ public class ToolbarModule extends ReactContextBaseJavaModule {
         });
     }
 
+    // ------------------------------------------------------------------ Back's page preview
+    // While Back opens another note, a picture of that page covers the screen at once, so the switch
+    // feels instant; it goes when NOTE shows the page (JS calls previewHide), or after 5 s.
+
+    private View previewView;
+
+    @ReactMethod
+    public void previewShow(String path, Promise p) {
+        main.post(() -> {
+            try {
+                final android.graphics.Bitmap bmp = android.graphics.BitmapFactory.decodeFile(path);
+                if (bmp == null) {
+                    p.resolve("no picture");
+                    return;
+                }
+                previewHideNow();
+                final float dp = ctx().getResources().getDisplayMetrics().density;
+                View v = new View(ctx()) {
+                    @Override
+                    protected void onDraw(android.graphics.Canvas c) {
+                        c.drawColor(0xFFFFFFFF);
+                        float s = getWidth() / (float) bmp.getWidth();
+                        c.save();
+                        c.scale(s, s);
+                        c.drawBitmap(bmp, 0, 0, new android.graphics.Paint(android.graphics.Paint.FILTER_BITMAP_FLAG));
+                        c.restore();
+                        android.graphics.Paint t = new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
+                        t.setTextSize(14 * dp);
+                        String label = "Loading\u2026";
+                        float w = t.measureText(label), pad = 8 * dp;
+                        float x = getWidth() - w - 3 * pad, y = getHeight() - 3 * pad;
+                        t.setColor(0xFFFFFFFF);
+                        c.drawRoundRect(x - pad, y - 14 * dp - pad / 2, x + w + pad, y + pad, 6 * dp, 6 * dp, t);
+                        t.setColor(0xFF000000);
+                        t.setStyle(android.graphics.Paint.Style.STROKE);
+                        t.setStrokeWidth(dp);
+                        c.drawRoundRect(x - pad, y - 14 * dp - pad / 2, x + w + pad, y + pad, 6 * dp, 6 * dp, t);
+                        t.setStyle(android.graphics.Paint.Style.FILL);
+                        c.drawText(label, x, y, t);
+                    }
+
+                    @Override
+                    public boolean onTouchEvent(MotionEvent ev) {
+                        return true; // nothing reaches the loading page underneath
+                    }
+                };
+                int type = Build.VERSION.SDK_INT >= 26
+                        ? WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+                        : WindowManager.LayoutParams.TYPE_PHONE;
+                WindowManager.LayoutParams lp = new WindowManager.LayoutParams(
+                        WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.MATCH_PARENT, type,
+                        WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
+                                | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                        PixelFormat.OPAQUE);
+                lp.gravity = Gravity.TOP | Gravity.START;
+                wm().addView(v, lp);
+                previewView = v;
+                previewShown = true;
+                lastAreas = null;
+                updateDisabledAreas();
+                main.removeCallbacks(previewTimeout);
+                main.postDelayed(previewTimeout, 5000);
+                p.resolve(true);
+            } catch (Exception e) {
+                p.resolve("preview failed: " + e);
+            }
+        });
+    }
+
+    private final Runnable previewTimeout = this::previewHideNow;
+
+    @ReactMethod
+    public void previewHide() {
+        main.post(this::previewHideNow);
+    }
+
+    private void previewHideNow() {
+        main.removeCallbacks(previewTimeout);
+        if (previewView != null) {
+            try {
+                wm().removeView(previewView);
+            } catch (Exception ignored) {
+            }
+            previewView = null;
+        }
+        if (previewShown) {
+            previewShown = false;
+            lastAreas = null;
+            if (toolbarAttached || magRect != null) updateDisabledAreas();
+            else areas.execute(HostPen::clearDisabledAreas);
+        }
+    }
+
     // ------------------------------------------------------------------ MagWrite
     // The box itself is MagWriteWindow; the page picture and page changes are in src/magwrite.ts.
 
@@ -438,12 +535,16 @@ public class ToolbarModule extends ReactContextBaseJavaModule {
         });
     }
 
-    /** Where JS can write the page picture. */
+    /** Make folder dir if needed and give the full path of file name in it ("" if it can't be made). */
     @ReactMethod
-    public void magImagePath(Promise p) {
-        java.io.File d = ctx().getExternalCacheDir();
-        if (d == null) d = ctx().getCacheDir();
-        p.resolve(new java.io.File(d, "magwrite-page.png").getAbsolutePath());
+    public void picturePath(String dir, String name, Promise p) {
+        try {
+            java.io.File d = new java.io.File(dir);
+            if (!d.isDirectory()) d.mkdirs();
+            p.resolve(d.isDirectory() ? new java.io.File(d, name).getAbsolutePath() : "");
+        } catch (Exception e) {
+            p.resolve("");
+        }
     }
 
     @ReactMethod
@@ -460,9 +561,17 @@ public class ToolbarModule extends ReactContextBaseJavaModule {
     }
 
     @ReactMethod
-    public void magSetPage(String path, double pageW, double pageH) {
+    public void magSetPage(String path, double pageW, double pageH, double upTo) {
         main.post(() -> {
-            if (magWin != null && magWin.isOpen()) magWin.setPage(path, (float) pageW, (float) pageH);
+            if (magWin != null && magWin.isOpen()) magWin.setPage(path, (float) pageW, (float) pageH, (int) upTo);
+        });
+    }
+
+    /** The pen MagWrite draws with: width in mm and NOTE color code. */
+    @ReactMethod
+    public void magSetPen(double mm, double color) {
+        main.post(() -> {
+            if (magWin != null) magWin.setPen((float) mm, PenIcon.argbOf((int) color));
         });
     }
 
@@ -526,6 +635,13 @@ public class ToolbarModule extends ReactContextBaseJavaModule {
             m.putString("kind", "prefs");
             m.putDouble("zoom", zoom);
             m.putBoolean("region", regionErase);
+            emit("mwEvent", m);
+        }
+
+        @Override
+        public void onMoved() {
+            WritableMap m = Arguments.createMap();
+            m.putString("kind", "moved");
             emit("mwEvent", m);
         }
 
@@ -748,6 +864,9 @@ public class ToolbarModule extends ReactContextBaseJavaModule {
                     toolbarDragX = toolbarParams.x;
                     toolbarDragY = toolbarParams.y;
                     beginDrag();
+                    // Dragged by the pen (from the tab): no ink anywhere until it's lifted.
+                    penDragInkBlock = toolbar.penDragging();
+                    if (penDragInkBlock) updateDisabledAreas();
                 }
 
                 @Override
@@ -757,6 +876,12 @@ public class ToolbarModule extends ReactContextBaseJavaModule {
                     if (shapeMode == 2) reshape(dragBox(x, y), false); // changes as it goes
                     else placeToolbar(x, y);
                     queueDragMove();
+                }
+
+                @Override
+                public void onPenOnTab(boolean on) {
+                    penOnTabBlock = on;
+                    updateDisabledAreas();
                 }
 
                 @Override
@@ -777,6 +902,7 @@ public class ToolbarModule extends ReactContextBaseJavaModule {
                     // On release: the shape for where it was dropped, and the magnet if it's on.
                     reshape(dragBox(toolbarDragX, toolbarDragY), true);
                     endDrag();
+                    penDragInkBlock = false;
                     posX = toolbarParams.x;
                     posY = toolbarParams.y;
                     updateDisabledAreas();
@@ -895,10 +1021,10 @@ public class ToolbarModule extends ReactContextBaseJavaModule {
         int x = left ? r.left : right ? r.right - w : r.centerX() - w / 2;
         int y = top ? r.top : bottom ? r.bottom - h : r.centerY() - h / 2;
         if (snap && magnet) {
-            int in = toolbar.edgeInset(); // the window's clear border, so the outline itself touches
+            int in = toolbar.edgeInset() - toolbar.edgeGap(); // the outline comes up to the edge, with a small gap
             if (left) x = -in;
             else if (right) x = s[0] - w + in;
-            if (top) y = -toolbar.topInset();
+            if (top) y = -in;
             else if (bottom) y = s[1] - h + in;
         }
         // With the fill, x/y so far place the toolbar itself; the window starts the fill higher.
@@ -946,12 +1072,11 @@ public class ToolbarModule extends ReactContextBaseJavaModule {
             x = s[0] - w - Math.round(24 * dp);
             y = Math.round(s[1] * 0.4f);
         }
-        // The window may hang over the screen edge by its clear border, so the outline can touch it.
-        int in = toolbar.edgeInset();
+        // The window may hang over the screen edge by its clear border, less a small gap, so the
+        // outline comes right up to the edge without any of it going past.
+        int in = toolbar.edgeInset() - toolbar.edgeGap();
         x = Math.max(-in, Math.min(s[0] - w + in, x));
-        // At the top: the whole outline line stays on screen (topInset); with the bubble the
-        // window itself starts at the edge.
-        int minY = toolbar.topFill() > 0 ? -in : topGap ? mm(TOP_GAP_MM) - in : -toolbar.topInset();
+        int minY = toolbar.topFill() == 0 && topGap ? mm(TOP_GAP_MM) - toolbar.edgeInset() : -in;
         y = Math.max(minY, Math.min(s[1] - h + in, y));
         toolbarParams.x = x;
         toolbarParams.y = y;
@@ -1023,9 +1148,13 @@ public class ToolbarModule extends ReactContextBaseJavaModule {
 
     /** Tell NOTE not to ink under the toolbar (and the open menu). */
     private void updateDisabledAreas() {
-        if (!toolbarAttached && magRect == null) return;
+        if (!toolbarAttached && magRect == null && !previewShown) return;
         final List<Rect> rects = new ArrayList<>();
         if (magRect != null) rects.add(new Rect(magRect)); // MagWrite's box: always, while open
+        if ((toolbarAttached && penOnTabBlock) || penDragInkBlock || previewShown) {
+            int[] sz = screenSize();
+            rects.add(new Rect(0, 0, sz[0], sz[1])); // pen dragging the toolbar, or a page preview showing
+        }
         // Only a stroke that starts on the toolbar or a panel is stopped: each area turns on while
         // the pen hovers over it, so a line drawn from the page keeps inking underneath.
         // One square per button (NOTE takes rectangles only), plus the tab and the top bubble, so

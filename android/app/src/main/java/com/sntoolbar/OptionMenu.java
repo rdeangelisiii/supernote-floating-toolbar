@@ -22,6 +22,7 @@ import org.json.JSONObject;
  *   {type:"stroke", mm, color, minusId, plusId}     (wavy line at the pen's width, with - and +)
  *   {type:"favs", options:[{id, empty:true} | {id, deleteId, label, penType, penColor, mm, checked?}]}
  *   {type:"fixed", key}                             (this panel never shrinks while it is updated)
+ *   {type:"close", id}                              (a close circle half over the top-right corner)
  */
 @SuppressLint("ViewConstructor")
 final class OptionMenu extends LinearLayout {
@@ -53,7 +54,52 @@ final class OptionMenu extends LinearLayout {
         bg.setStroke(px(1.5f), 0xFF000000);
         bg.setCornerRadius(px(10 * scale));
         setBackground(bg);
+        panelBg = bg;
         setEntries(json);
+    }
+
+    // Close circle (pen panel): half over the panel's top-right corner. The window grows by its
+    // radius at the top and right; that edge is see-through.
+    private final GradientDrawable panelBg;
+    private String closeId;
+
+    private float closeR() {
+        return 13 * dp * scale;
+    }
+
+    private void applyClose(String id) {
+        closeId = id;
+        int r = Math.round(closeR());
+        int p = px(10 * scale);
+        setBackground(new android.graphics.drawable.InsetDrawable(panelBg, 0, r, r, 0));
+        setPadding(p, p + r, p + r, p);
+        setWillNotDraw(false);
+    }
+
+    @Override
+    protected void dispatchDraw(android.graphics.Canvas c) {
+        super.dispatchDraw(c);
+        if (closeId == null) return;
+        float r = closeR(), cx = getWidth() - r, cy = r;
+        android.graphics.Paint p = new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
+        p.setColor(0xFFFFFFFF);
+        c.drawCircle(cx, cy, r - dp, p);
+        p.setStyle(android.graphics.Paint.Style.STROKE);
+        p.setColor(0xFF000000);
+        p.setStrokeWidth(1.5f * dp);
+        c.drawCircle(cx, cy, r - dp, p);
+        float a = r * 0.38f;
+        p.setStrokeWidth(2f * dp);
+        p.setStrokeCap(android.graphics.Paint.Cap.ROUND);
+        c.drawLine(cx - a, cy - a, cx + a, cy + a, p);
+        c.drawLine(cx - a, cy + a, cx + a, cy - a, p);
+    }
+
+    private boolean onClose(MotionEvent ev) {
+        if (closeId == null) return false;
+        float r = closeR() * 1.4f; // a little larger than drawn, so a light tap still hits
+        float dx = ev.getX() - (getWidth() - closeR()), dy = ev.getY() - closeR();
+        return dx * dx + dy * dy <= r * r;
     }
 
     // A panel marked {type:"fixed", key} keeps the largest size it has had for that key, so choosing
@@ -77,6 +123,10 @@ final class OptionMenu extends LinearLayout {
     void setEntries(String json) {
         removeAllViews();
         fixedKey = null;
+        closeId = null;
+        int p0 = px(10 * scale);
+        setBackground(panelBg);
+        setPadding(p0, p0, p0, p0);
         try {
             JSONArray items = new JSONArray(json);
             for (int i = 0; i < items.length(); i++) addItem(items.getJSONObject(i), scale);
@@ -101,6 +151,10 @@ final class OptionMenu extends LinearLayout {
     private void addItem(JSONObject o, float scale) throws Exception {
         String type = o.optString("type", "item");
         switch (type) {
+            case "close": {
+                applyClose(o.optString("id", "close"));
+                break;
+            }
             case "header": {
                 TextView t = label(o.optString("label"), 13 * scale, true);
                 String note = o.optString("note", "");
@@ -250,12 +304,12 @@ final class OptionMenu extends LinearLayout {
         return row;
     }
 
-    /** Biggest pen dot drawn under a favorite (the marker's width), so the row's height is fixed. */
+    /** Widest sample line drawn under a favorite (the marker's width), so the row's height is fixed. */
     private static final float MAX_DOT_MM = 3.0f;
 
     /**
      * Favorites: always the same number of fixed slots in one rounded box. A filled slot shows the
-     * nib in its color, the size under it, a dot as wide as the pen draws, and a circled x in its
+     * nib in its color, the size under it, a short squiggle as wide as the pen draws, and a circled x in its
      * top-right corner that empties it. An empty slot is a blank box with a + that saves the pen in
      * use there. The slot matching the pen in use has a thick border.
      */
@@ -274,7 +328,7 @@ final class OptionMenu extends LinearLayout {
         final float xdpi = getResources().getDisplayMetrics().xdpi;
         final float density = dp;
         final int side = px(56 * scale);
-        final int dotRow = Math.round(MAX_DOT_MM / 25.4f * xdpi) + px(8 * scale);
+        final int dotRow = Math.round(MAX_DOT_MM / 25.4f * xdpi) + px(16 * scale);
         for (int i = 0; i < n; i++) {
             JSONObject f = favs.optJSONObject(i);
             if (f == null) continue;
@@ -284,7 +338,7 @@ final class OptionMenu extends LinearLayout {
             final int color = f.optInt("penColor", 0);
             final String size = f.optString("label");
             final boolean on = f.optBoolean("checked", false);
-            final float dotPx = Math.max(px(1.5f), (float) f.optDouble("mm", 0.3) / 25.4f * xdpi);
+            final float dotPx = Math.max(px(1f), (float) f.optDouble("mm", 0.3) / 25.4f * xdpi);
             android.view.View tile = new android.view.View(getContext()) {
                 @Override
                 protected void onDraw(android.graphics.Canvas c) {
@@ -319,16 +373,47 @@ final class OptionMenu extends LinearLayout {
                 @Override
                 protected void onDraw(android.graphics.Canvas c) {
                     if (empty) return;
+                    // A short squiggle at the pen's true width and color. Ink and calligraphy
+                    // taper at the ends; the marker has flat ends.
                     android.graphics.Paint p = new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
-                    p.setStyle(android.graphics.Paint.Style.FILL);
+                    p.setStyle(android.graphics.Paint.Style.STROKE);
                     p.setColor(PenIcon.argbOf(color));
-                    float cx = getWidth() / 2f, cy = getHeight() / 2f, r = dotPx / 2;
-                    c.drawCircle(cx, cy, r, p);
-                    if (color == -102 || color == 254) { // light gray / white: outline so it shows
-                        p.setStyle(android.graphics.Paint.Style.STROKE);
-                        p.setColor(0xFF000000);
-                        p.setStrokeWidth(density);
-                        c.drawCircle(cx, cy, r, p);
+                    boolean marker = type == 11;
+                    p.setStrokeCap(marker ? android.graphics.Paint.Cap.BUTT : android.graphics.Paint.Cap.ROUND);
+                    boolean taper = type == 16 || type == 15;
+                    float w0 = getWidth() * 0.16f, w1 = getWidth() * 0.84f, cy = getHeight() / 2f;
+                    float amp = Math.min(getHeight() / 2f - dotPx / 2f - density, 4 * density);
+                    int n = 24;
+                    float px0 = w0, py0 = cy;
+                    boolean outline = color == -102 || color == 254; // light gray / white: thin black edge so it shows
+                    android.graphics.Path whole = new android.graphics.Path();
+                    whole.moveTo(px0, py0);
+                    for (int k = 1; k <= n; k++) {
+                        float t = k / (float) n;
+                        float x1 = w0 + (w1 - w0) * t;
+                        float y1 = cy - amp * (float) Math.sin(t * Math.PI * 2);
+                        float tm = (k - 0.5f) / n;
+                        float wk = taper ? dotPx * (0.35f + 0.65f * (float) Math.sin(tm * Math.PI)) : dotPx;
+                        if (type == 15) wk *= 0.55f + 0.45f * Math.abs((float) Math.cos(tm * Math.PI * 2)); // calligraphy: nib angle
+                        p.setStrokeWidth(Math.max(density * 0.8f, wk));
+                        if (taper) c.drawLine(px0, py0, x1, y1, p);
+                        whole.lineTo(x1, y1);
+                        px0 = x1;
+                        py0 = y1;
+                    }
+                    if (!taper) {
+                        p.setStrokeWidth(dotPx);
+                        c.drawPath(whole, p);
+                    }
+                    if (outline && !taper) {
+                        android.graphics.Paint e = new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
+                        e.setStyle(android.graphics.Paint.Style.STROKE);
+                        e.setColor(0xFF000000);
+                        e.setStrokeWidth(density * 0.8f);
+                        android.graphics.Path edge = new android.graphics.Path();
+                        p.setStrokeWidth(dotPx + density);
+                        p.getFillPath(whole, edge);
+                        c.drawPath(edge, e);
                     }
                 }
             };
@@ -339,7 +424,10 @@ final class OptionMenu extends LinearLayout {
             column.addView(tile, new LayoutParams(side, side));
             column.addView(dot, new LayoutParams(side, dotRow));
             android.widget.FrameLayout cell = new android.widget.FrameLayout(getContext());
-            cell.addView(column);
+            final int xr = px(13 * scale); // the x's touch radius: the cell reaches this far past the tile's corner
+            android.widget.FrameLayout.LayoutParams colLp = new android.widget.FrameLayout.LayoutParams(side, LayoutParams.WRAP_CONTENT);
+            colLp.setMargins(0, xr, xr, 0);
+            cell.addView(column, colLp);
             if (!empty) {
                 // Circled x at the tile's top-right corner: empties the slot. Its touch area is
                 // larger than the drawing so a quick, light tap still hits it.
@@ -348,7 +436,7 @@ final class OptionMenu extends LinearLayout {
                     @Override
                     protected void onDraw(android.graphics.Canvas c) {
                         float r = 7.5f * density * scale;
-                        float cx = getWidth() - r - 3 * density, cy = r + 3 * density;
+                        float cx = getWidth() / 2f, cy = getHeight() / 2f; // on the tile's corner
                         android.graphics.Paint p = new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
                         p.setStyle(android.graphics.Paint.Style.FILL);
                         p.setColor(0xFFFFFFFF);
@@ -365,13 +453,13 @@ final class OptionMenu extends LinearLayout {
                 };
                 x.setClickable(true);
                 x.setOnClickListener(v -> listener.onOption(deleteId));
-                int xs = px(26 * scale);
+                int xs = 2 * xr;
                 android.widget.FrameLayout.LayoutParams xl = new android.widget.FrameLayout.LayoutParams(xs, xs);
                 xl.gravity = Gravity.TOP | Gravity.END;
                 cell.addView(x, xl); // added last: on top of the tile, and found first by taps
             }
-            LayoutParams lp = new LayoutParams(side, LayoutParams.WRAP_CONTENT);
-            lp.setMargins(0, 0, px(6 * scale), 0);
+            LayoutParams lp = new LayoutParams(side + xr, LayoutParams.WRAP_CONTENT);
+            lp.setMargins(0, 0, px(4 * scale), 0);
             row.addView(cell, lp);
         }
         return row;
@@ -401,6 +489,10 @@ final class OptionMenu extends LinearLayout {
             return true;
         }
         pen.onTouch(ev);
+        if (closeId != null && ev.getActionMasked() == MotionEvent.ACTION_DOWN && onClose(ev)) {
+            listener.onOption(closeId);
+            return true;
+        }
         // Ignore the pen's eraser end, take everything else.
         if (ev.getToolType(0) == MotionEvent.TOOL_TYPE_ERASER) return true;
         if (ev.getToolType(0) == MotionEvent.TOOL_TYPE_STYLUS) {

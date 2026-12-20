@@ -112,7 +112,7 @@ const SHAPE_MODES: { value: Settings['shapeMode']; label: string }[] = [
 // Shape families for Settings > Shapes; each tile has a Rotate button for its quarter turns.
 const SHAPE_LIST: { value: Exclude<ShapeChoice, 'auto'>; label: string }[] = [
   { value: 'diamond', label: 'Diamond' },
-  { value: 'diamondWide', label: 'Wide diamond' },
+  { value: 'diamondWide', label: 'Long diamond' },
   { value: 'block', label: 'Block' },
   { value: 'line', label: 'Line' },
   { value: 'corner', label: 'Full corner' },
@@ -212,7 +212,7 @@ function ShapesTab({ s }: { s: Settings }) {
       </Text>
       <Text style={styles.tabHint}>
         Automatic changes the shape near the screen's edges. Normal: a Diamond in the middle, a row or
-        column along an edge, a Full corner in a corner. Alternate (tap the Automatic tile again): a wide diamond in the
+        column along an edge, a Full corner in a corner. Alternate (tap the Automatic tile again): a Long diamond in the
         middle, Tetris along an edge, and an L or J in a corner with its long arm along the longer
         screen edge. Rotate on the Automatic tile turns the middle shape; along edges and in corners
         the shape always follows the edge, though the preview shows every turn.
@@ -311,7 +311,6 @@ function CustomEditor({ s, index }: { s: Settings; index: number }) {
     <View>
       <Dropdown
         label={`Custom button ${index + 1}`}
-        hint={`An extra toolbar button. Erasers and favorites select that tool; the others act at once. Custom buttons sit at the far ends of the toolbar${index === 0 ? ' (button 1 on the Pen side when both are on)' : ''}.`}
         options={CUSTOM_ACTIONS}
         value={c.enabled ? c.action : 'off'}
         onChange={v => set(v === 'off' ? { enabled: false } : { enabled: true, action: v })}
@@ -341,8 +340,9 @@ function CustomEditor({ s, index }: { s: Settings; index: number }) {
           ) : null}
           {c.action === 'backPage' ? (
             <Text style={styles.tabHint}>
-              Switches between this page and the page you were on before it; tap again to go back.
-              A page counts once you've stayed on it for about a second. Each note keeps its own.
+              Switches between this page and the page you were on before it, even in another note; tap
+              again to go back. A page counts once you've stayed on it for about a second. When it opens
+              another note, a picture of that page shows at once while the note loads.
             </Text>
           ) : null}
           {c.action === 'insertPage' ? (
@@ -881,6 +881,8 @@ function MagWriteTab({ s }: { s: Settings }) {
       <Text style={styles.diag}>Stroke format: {magDiag.points}</Text>
       <Text style={styles.diag}>Writing: {magDiag.write}</Text>
       <Text style={styles.diag}>Erasing: {magDiag.erase}</Text>
+      <Text style={styles.diag}>Picture folder: {magDiag.folder}</Text>
+      <Text style={styles.diag}>NOTE redraw: {magDiag.redraw}</Text>
       <Text style={styles.diag}>Last gesture: {magDiag.gesture}</Text>
       <View style={{ height: 40 }} />
     </View>
@@ -964,7 +966,7 @@ function SettingsScreen(): React.JSX.Element {
         />
         <Toggle
           label="Four-finger double tap"
-          hint="Double tap with exactly four fingers anywhere to turn the toolbar on or off. Turn on either or both, so they don't clash with taps other plugins use."
+          hint="Double tap with exactly four fingers anywhere to turn the toolbar on or off."
           value={s.fourFingerToggle}
           onChange={v => updateSettings({ fourFingerToggle: v })}
         />
@@ -989,10 +991,9 @@ function SettingsScreen(): React.JSX.Element {
         <Text style={styles.tabHint}>
           Supernote opens its pull-down menu when a swipe starts at the very top of the screen, so a
           quick drag on a toolbar touching the top edge can open it. These two options make that
-          less likely, and only matter while the toolbar is at the top; the drag tab is the most
-          reliable. Turn on either one, both, or neither. With both off you can still move the
-          toolbar from the top without opening the menu: press and hold it for a moment, then drag
-          slowly.
+          less likely, and only matter while the toolbar is at the top. Turn on either one, both, or
+          neither. With both off you can still move the toolbar from the top without opening the
+          menu: press and hold it for half a second first before dragging.
         </Text>
         <Toggle
           label="Space at the top"
@@ -1002,7 +1003,7 @@ function SettingsScreen(): React.JSX.Element {
         />
         <Toggle
           label="Drag tab at the top"
-          hint="While the toolbar sits at the top, a small tab with a four-way arrow hangs under it: under its middle along the top edge, under its lowest button in a top corner. Drag the tab to move the toolbar, quickly or slowly. The tab goes away once the toolbar is moved down. Honestly, this is mostly a visual reminder of where to drag the toolbar from the top. The only difference: with Long press moving, dragging the tab skips the hold."
+          hint="While the toolbar sits at the top, a small tab with a four-way arrow hangs under it. The tab goes away once the toolbar is moved down. This is mostly a visual reminder of where to drag the toolbar from the top. The only differences: with Long press moving, dragging the tab skips the hold, and the tab is the only place the pen can drag the toolbar from."
           value={s.dragTab}
           onChange={v => updateSettings({ dragTab: v })}
         />
@@ -1010,7 +1011,7 @@ function SettingsScreen(): React.JSX.Element {
         <Section title="Settings screen" />
         <Toggle
           label="Show Settings button"
-          hint="Off: the toolbar becomes a 3-button triangle. Settings stay in the plugin's entry in Supernote's plugin settings."
+          hint="Turns the Settings button on the toolbar on or off."
           value={s.showSettingsButton}
           onChange={v => updateSettings({ showSettingsButton: v })}
         />
@@ -1022,7 +1023,7 @@ function SettingsScreen(): React.JSX.Element {
         />
         <Toggle
           label="Hide toolbar while Settings is open"
-          hint="Off: the toolbar stays on top, and its gear button closes Settings. On: close Settings with Done."
+          hint="The toolbar will stay visible over the Settings screen unless it's hidden. Having the toolbar visible can help with seeing changes made to the toolbar while still in Settings, without having to open and close Settings. The Settings page can be quickly toggled on and off with the Gear icon."
           value={s.hideDuringSettings}
           onChange={v => updateSettings({ hideDuringSettings: v })}
         />
@@ -1030,7 +1031,7 @@ function SettingsScreen(): React.JSX.Element {
         <Section title="Eraser" />
         <Choice
           label="Default Eraser"
-          hint="The eraser the toolbar starts with each time the plugin starts. Last used: the one you picked last."
+          hint="The eraser the toolbar starts with each time the plugin starts."
           options={DEFAULT_ERASERS}
           value={s.defaultEraser}
           onChange={v => updateSettings({ defaultEraser: v })}
@@ -1038,8 +1039,8 @@ function SettingsScreen(): React.JSX.Element {
         <Choice
           label="Erase All"
           hint={
-            'Undoable: selects the page with the lasso and deletes it, so NOTE\'s undo brings it back. The selection shows for a moment, and on pages with pictures or text boxes it can\'t be undone.\n' +
-            'Direct: erases at once with no selection showing, but can\'t be undone.'
+            'Undoable: erases the whole page the way NOTE does; NOTE\'s undo brings it back. The selection flashes for a moment.\n' +
+            'Direct: erases at once with no flash, but can\'t be undone.'
           }
           options={ERASE_ALL_MODES}
           value={s.eraseAllMode}
@@ -1099,7 +1100,7 @@ function SettingsScreen(): React.JSX.Element {
         </Text>
         <Text style={styles.diag}>Fast screen mode while dragging: {hover?.fast ?? 'not read yet'}</Text>
         <Text style={styles.footer}>
-          Test build 0.5.27. Uses unofficial Supernote system calls; a firmware update may break them.
+          Test build 0.5.29. Uses unofficial Supernote system calls; a firmware update may break them.
         </Text>
       </ScrollView>
       )}

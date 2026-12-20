@@ -11,7 +11,8 @@
 import { PluginCommAPI, PluginFileAPI, PluginNoteAPI, PointUtils } from 'sn-plugin-lib';
 import { onMagEvent, onMagGesture, Toolbar, type MagEvent } from './native';
 import { getSettings, subscribeSettings, updateSettings, type Settings } from './settings';
-import { defaultPen } from './pens';
+import { defaultPen, PEN_MARKER, sizeLabel } from './pens';
+import { pagePicture, pictureFolder } from './pictures';
 
 type Pt = { x: number; y: number };
 
@@ -21,6 +22,8 @@ export const magDiag = {
   write: 'nothing written yet',
   erase: 'nothing erased yet',
   points: 'not checked yet',
+  folder: 'not used yet',
+  redraw: 'not needed yet',
   gesture: 'none yet',
 };
 const diagListeners = new Set<() => void>();
@@ -44,7 +47,12 @@ function errText(res: any): string {
 
 let open = false;
 let page: { path: string; page: number; w: number; h: number } | null = null;
-let imagePath = '';
+/** Strokes sent by the box since it opened (the box numbers them the same way), and how many
+ * of them NOTE has been asked to add so far. */
+let strokesSeen = 0;
+let strokesDone = 0;
+/** The page changed since NOTE last redrew it. */
+let dirty = false;
 /** Stroke points in the note: EMR (the pen's own large grid, the usual) or page pixels. */
 let emr = true;
 /** Pressure scale of the note's strokes (NOTE's own use 0..4095; checked on open). */
@@ -92,9 +100,12 @@ export async function openMagWrite(x = -1, y = -1): Promise<string | null> {
     return String(shown);
   }
   open = true;
-  diag('open', `page ${num + 1}, ${w}×${h}`);
-  imagePath = imagePath || (await Toolbar.magImagePath());
-  void enqueue(refreshPicture);
+  strokesSeen = 0;
+  strokesDone = 0;
+  dirty = false;
+  sendPen(s);
+  diag('open', `page ${num + 1}, ${w}×${h}; loading the picture`);
+  void refreshPicture();
   void enqueue(checkPointFormat);
   return null;
 }
@@ -104,25 +115,44 @@ export function closeMagWrite() {
   Toolbar.magClose();
 }
 
+/** The box draws new strokes at the pen's real width × zoom, in its color. */
+function sendPen(s: Settings) {
+  const pen = s.lastPen ?? defaultPen();
+  const mm = Number(sizeLabel(pen.type, pen.width)) || (pen.type === PEN_MARKER ? 3.0 : 0.3);
+  Toolbar.magSetPen(mm, pen.color);
+}
+
+// The picture refresh runs on its own, never in the strokes' queue: strokes never wait for it.
+let refreshing = false;
+let refreshAgain = false;
+
 /** Save the note and show its current picture in the box. */
 async function refreshPicture() {
   if (!open || !page) return;
+  if (refreshing) {
+    refreshAgain = true;
+    return;
+  }
+  refreshing = true;
   try {
+    const p = page;
+    const upTo = strokesDone; // strokes NOTE has been asked to add before this save
     await PluginNoteAPI.saveCurrentNote();
-    const res: any = await PluginFileAPI.generateNotePng({
-      notePath: page.path,
-      page: page.page,
-      times: 1,
-      pngPath: imagePath,
-      type: 1,
-    } as any);
-    if (!res?.success || res.result === false) {
-      diag('open', `page picture failed (${errText(res)})`);
-      return;
+    const res = await pagePicture(p.path, p.page, 'magwrite-page.png');
+    diag('folder', pictureFolder);
+    if (!res.path) diag('open', `page picture failed (${res.error})`);
+    else if (open && page === p) {
+      Toolbar.magSetPage(res.path, p.w, p.h, upTo);
+      if (magDiag.open.endsWith('loading the picture')) diag('open', `page ${p.page + 1}, ${p.w}×${p.h}`);
     }
-    Toolbar.magSetPage(imagePath, page.w, page.h);
   } catch (e) {
     diag('open', `page picture failed (${String(e)})`);
+  } finally {
+    refreshing = false;
+    if (refreshAgain) {
+      refreshAgain = false;
+      refreshSoon(500);
+    }
   }
 }
 
@@ -132,8 +162,28 @@ function refreshSoon(ms = 1500) {
   if (refreshTimer) clearTimeout(refreshTimer);
   refreshTimer = setTimeout(() => {
     refreshTimer = null;
-    void enqueue(refreshPicture);
+    void refreshPicture();
   }, ms);
+}
+
+/**
+ * NOTE adds the strokes but may not show them until something else changes: turn to the same
+ * page again so it redraws (if that fails, reload the note).
+ */
+async function redrawNote(p: { page: number } | null, why: string) {
+  if (!p || !dirty) return;
+  dirty = false;
+  try {
+    const j: any = await PluginCommAPI.jumpToPage(p.page);
+    if (j?.success && j.result !== false) {
+      diag('redraw', `turned to the same page (${why})`);
+      return;
+    }
+    const r: any = await PluginCommAPI.reloadFile();
+    diag('redraw', r?.success && r.result !== false ? `reloaded the note (${why})` : `failed (${errText(j)}; ${errText(r)})`);
+  } catch (e) {
+    diag('redraw', `failed (${String(e)})`);
+  }
 }
 
 /** Look at one of the page's strokes to tell how points and pressures are stored. */
@@ -160,7 +210,15 @@ async function checkPointFormat() {
       // no pressures
     }
     if (pmax > 0 && pmax <= 1.001) pressureMax = 1;
-    diag('points', `${emr ? 'pen grid (EMR)' : 'page pixels'}; pressure up to ${pmax || '?'} (penType ${st.stroke.penType}, thickness ${st.thickness})`);
+    // Each different kind of stroke on the page: pen type / color code / thickness.
+    const kinds: string[] = [];
+    for (const e of list) {
+      if (e?.type !== 0 || !e.stroke) continue;
+      const k = `${e.stroke.penType}/${e.stroke.penColor}/${e.thickness}`;
+      if (!kinds.includes(k)) kinds.push(k);
+      if (kinds.length >= 12) break;
+    }
+    diag('points', `${emr ? 'pen grid (EMR)' : 'page pixels'}; pressure up to ${pmax || '?'}; strokes (type/color/thickness): ${kinds.join(', ')}`);
   } catch (e) {
     diag('points', `check failed (${String(e)})`);
   }
@@ -225,8 +283,9 @@ async function addStroke(xyp: number[]) {
     if (!res?.success || res.result === false) {
       diag('write', `NOTE refused the stroke (${errText(res)})`);
     } else {
-      diag('write', `added a stroke of ${pts.length} points`);
+      diag('write', `added a stroke of ${pts.length} points (type ${pen.type}, color ${pen.color}, thickness ${pen.width})`);
       strokeCache = null; // the page changed
+      dirty = true;
     }
     try {
       await el.recycle();
@@ -307,7 +366,10 @@ async function erase(xy: number[], region: boolean) {
     }
     const res: any = await PluginCommAPI.deletePageElements(hit.map(s => s.num), page.page, null);
     if (!res?.success || res.result === false) diag('erase', `NOTE refused (${errText(res)})`);
-    else diag('erase', `erased ${hit.length} stroke${hit.length === 1 ? '' : 's'}`);
+    else {
+      diag('erase', `erased ${hit.length} stroke${hit.length === 1 ? '' : 's'}`);
+      dirty = true;
+    }
     strokeCache = null;
   } catch (e) {
     diag('erase', `failed (${String(e)})`);
@@ -318,10 +380,22 @@ async function erase(xy: number[], region: boolean) {
 // ------------------------------------------------------------------ wiring
 
 function onEvent(e: MagEvent) {
-  if (e.kind === 'stroke') void enqueue(() => addStroke(e.points));
+  if (e.kind === 'stroke') {
+    strokesSeen++;
+    const no = strokesSeen;
+    void enqueue(async () => {
+      await addStroke(e.points);
+      strokesDone = Math.max(strokesDone, no);
+    });
+  } else if (e.kind === 'moved') {
+    const p = page;
+    void enqueue(() => redrawNote(p, 'box moved'));
+  }
   else if (e.kind === 'erase') void enqueue(() => erase(e.points, e.region));
   else if (e.kind === 'prefs') updateSettings({ magZoom: e.zoom, magRegion: e.region });
   else if (e.kind === 'closed') {
+    const p = page;
+    if (e.why === 'closed' || e.why === '') void enqueue(() => redrawNote(p, 'box closed'));
     open = false;
     page = null;
     strokeCache = null;
@@ -349,5 +423,6 @@ export function startMagWrite() {
       last = key;
       configure(s);
     }
+    if (open) sendPen(s);
   });
 }

@@ -39,6 +39,8 @@ final class ToolbarView extends View {
         void onHoldSettings();
         /** The pen is hovering over (or touching) the toolbar, or has left it. */
         void onPenNear(boolean near);
+        /** The pen is over the drag tab (hovering or on it): block ink everywhere, so a drag can't ink. */
+        void onPenOnTab(boolean on);
     }
 
     private static final float[] SCALES = {0.8f, 1.0f, 1.25f};
@@ -168,6 +170,12 @@ final class ToolbarView extends View {
     private boolean tabShown = false;
     private final RectF tabRect = new RectF(); // the tab's box; its top part is hidden in the outline
     private boolean downOnTab = false;
+    private boolean penDrag = false; // the pen went down on the tab
+
+    /** The drag in progress is the pen's (from the tab): no ink anywhere until it ends. */
+    boolean penDragging() {
+        return penDrag && dragging;
+    }
 
     /** on: show the tab. corner: the toolbar is in a top corner, so the tab goes under its lowest part. */
     void setDragTab(boolean on, boolean corner) {
@@ -299,8 +307,37 @@ final class ToolbarView extends View {
         return pen.eventCount();
     }
 
+    // The pen over the drag tab: ink is blocked everywhere from the moment it hovers there, so a
+    // pen drag from the tab never leaves a line (the block is already on when the pen touches).
+    private boolean penOnTab = false;
+    private final Runnable tabLeft = () -> setPenOnTab(false);
+
+    private void setPenOnTab(boolean on) {
+        if (penOnTab == on) return;
+        penOnTab = on;
+        listener.onPenOnTab(on);
+    }
+
     @Override
     public boolean onHoverEvent(MotionEvent ev) {
+        int tool = ev.getToolType(0);
+        if (tool == MotionEvent.TOOL_TYPE_STYLUS) {
+            int a = ev.getActionMasked();
+            if (a == MotionEvent.ACTION_HOVER_ENTER || a == MotionEvent.ACTION_HOVER_MOVE) {
+                boolean on = tabShown && tabRect.contains(ev.getX(), ev.getY()) && buttonAt(ev.getX(), ev.getY()) == null;
+                if (on) {
+                    main.removeCallbacks(tabLeft);
+                    setPenOnTab(true);
+                } else if (!penDrag) {
+                    main.removeCallbacks(tabLeft);
+                    setPenOnTab(false);
+                }
+            } else if (a == MotionEvent.ACTION_HOVER_EXIT && penOnTab) {
+                // A touch-down follows HOVER_EXIT at once: wait before letting go.
+                main.removeCallbacks(tabLeft);
+                main.postDelayed(tabLeft, 250);
+            }
+        }
         return pen.onHover(ev) || super.onHoverEvent(ev);
     }
 
@@ -383,6 +420,14 @@ final class ToolbarView extends View {
     /** Clear space between the view's edge and the outer edge of its outline, in pixels. */
     int edgeInset() {
         return Math.max(0, Math.round(2 * dp - 0.75f * dp));
+    }
+
+    /**
+     * A small gap kept between the screen edges and the outline, so the whole outline line shows
+     * (also the thicker one while dragging) and none of it goes past an edge.
+     */
+    int edgeGap() {
+        return Math.max(3, Math.round(1.5f * dp));
     }
 
     /**
@@ -705,6 +750,8 @@ final class ToolbarView extends View {
     protected void onDetachedFromWindow() {
         super.onDetachedFromWindow();
         insetsHooked = false; // a new window gets a new ViewTreeObserver
+        main.removeCallbacks(tabLeft);
+        setPenOnTab(false);
     }
 
     /** "outline only" when the touch region works, else why not (for Diagnostics). */
@@ -1068,8 +1115,26 @@ final class ToolbarView extends View {
         float slop = (finger ? 12 : 6) * dp;
         switch (ev.getActionMasked()) {
             case MotionEvent.ACTION_DOWN:
+                penDrag = false;
+                if (tool == MotionEvent.TOOL_TYPE_STYLUS && tabShown && buttonAt(ev.getX(), ev.getY()) == null
+                        && tabRect.contains(ev.getX(), ev.getY())) {
+                    // The pen on the drag tab: it can drag the toolbar from here (and only here).
+                    penDrag = true;
+                    main.removeCallbacks(tabLeft);
+                    setPenOnTab(true);
+                    downButton = null;
+                    downOnTab = true;
+                    downInFill = false;
+                    downRawX = ev.getRawX();
+                    downRawY = ev.getRawY();
+                    downWinX = windowX;
+                    downWinY = windowY;
+                    dragging = false;
+                    moved = false;
+                    return true;
+                }
                 if (tool == MotionEvent.TOOL_TYPE_STYLUS) {
-                    // The pen never drags, so act the moment it touches: a quick, light tap that
+                    // Elsewhere the pen never drags, so act the moment it touches: a quick, light tap that
                     // lifts at once (or skids) still counts. Only a touch inside a button's circle
                     // does anything (the outline and the space inside a corner bend don't).
                     downButton = null;
@@ -1102,7 +1167,7 @@ final class ToolbarView extends View {
                 } else if (!moved && dx * dx + dy * dy > slop * slop) {
                     moved = true;
                     main.removeCallbacks(startDrag);
-                    if (finger && !downInFill && (moveMode == MOVE_DRAG || downOnTab)) {
+                    if ((finger && !downInFill && (moveMode == MOVE_DRAG || downOnTab)) || penDrag) {
                         beginDrag();
                         listener.onDragMove(downWinX + Math.round(dx), downWinY + Math.round(dy));
                     }
@@ -1111,6 +1176,12 @@ final class ToolbarView extends View {
             }
             case MotionEvent.ACTION_UP:
                 main.removeCallbacks(startDrag);
+                if (penDrag) {
+                    penDrag = false;
+                    // Stay blocked a moment: the pen usually hovers on over the tab after lifting.
+                    main.removeCallbacks(tabLeft);
+                    main.postDelayed(tabLeft, 500);
+                }
                 main.removeCallbacks(holdFired);
                 if (dragging) {
                     dragging = false;
@@ -1125,6 +1196,12 @@ final class ToolbarView extends View {
                 return true;
             case MotionEvent.ACTION_CANCEL:
                 main.removeCallbacks(startDrag);
+                if (penDrag) {
+                    penDrag = false;
+                    // Stay blocked a moment: the pen usually hovers on over the tab after lifting.
+                    main.removeCallbacks(tabLeft);
+                    main.postDelayed(tabLeft, 500);
+                }
                 main.removeCallbacks(holdFired);
                 if (dragging) {
                     dragging = false;

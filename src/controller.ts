@@ -1,5 +1,6 @@
 // What the toolbar buttons do. Runs in the plugin's background JS runtime.
 import { toggleMagWrite } from './magwrite';
+import { pagePicture, templatePicture } from './pictures';
 import { PluginCommAPI, PluginFileAPI, PluginManager, PluginNoteAPI } from 'sn-plugin-lib';
 import {
   Toolbar,
@@ -344,14 +345,7 @@ async function runPageAction(action: CustomButton['action']): Promise<string | n
   const cur = await currentPage();
   if (!cur) return pageError;
   notePage(cur.path, cur.page, true);
-  if (action === 'backPage') {
-    const h = pageHistory;
-    if (!h || h.path !== cur.path || h.prev === null) return 'No previous page yet.';
-    const res: any = await PluginCommAPI.jumpToPage(h.prev);
-    if (!res?.success || res.result === false) return sdkError(res);
-    notePage(cur.path, h.prev, true);
-    return null;
-  }
+  if (action === 'backPage') return goBack(cur);
   if (action === 'insertPage') return insertPageAfter(cur);
   const totalRes: any = await PluginFileAPI.getNoteTotalPageNum(cur.path);
   const total = totalRes?.success && typeof totalRes.result === 'number' ? totalRes.result : -1;
@@ -373,21 +367,43 @@ async function runPageAction(action: CustomButton['action']): Promise<string | n
 }
 
 /**
- * Insert page: save the note, add a page after this one with the same template (when it can be
- * read), reload the note so NOTE shows it, and turn to it.
+ * Insert page: save the note, add a page after this one with the same background, reload the
+ * note so NOTE shows it, and turn to it. NOTE wants the background as a file, so these are tried
+ * in turn until one is accepted: a picture of this page's background, the page's template name,
+ * then the matching built-in template (its name, then its picture).
  */
 async function insertPageAfter(cur: { path: string; page: number }): Promise<string | null> {
   if (!(await ensureWrite())) return NO_PERMISSION;
   await PluginNoteAPI.saveCurrentNote();
-  let template = '';
+  const tries: string[] = [];
+  const bg = await templatePicture(cur.path, cur.page, 'insert-template.png');
+  if (bg.path) tries.push(bg.path);
+  let name = '';
   try {
     const t: any = await PluginFileAPI.getNotePageTemplate(cur.path, cur.page);
-    if (t?.success && t.result?.name) template = t.result.name;
+    if (t?.success && t.result?.name) name = String(t.result.name);
   } catch {
-    // no template name: the insert call picks NOTE's default
+    // no template name
   }
-  const res: any = await PluginFileAPI.insertNotePage({ notePath: cur.path, page: cur.page + 1, template });
-  if (!res?.success || res.result === false) return sdkError(res);
+  if (name) tries.push(name);
+  try {
+    const sys: any = await PluginCommAPI.getNoteSystemTemplates();
+    const list: any[] = Array.isArray(sys) ? sys : Array.isArray(sys?.result) ? sys.result : [];
+    const base = name.replace(/\.[a-z]+$/i, '').toLowerCase();
+    const match = list.find(x => String(x?.name ?? '').replace(/\.[a-z]+$/i, '').toLowerCase() === base) ?? list[0];
+    if (match) for (const v of [match.name, match.vUri]) if (v && !tries.includes(String(v))) tries.push(String(v));
+  } catch {
+    // no built-in list
+  }
+  let res: any = null;
+  const failed: string[] = [];
+  for (const template of tries) {
+    res = await PluginFileAPI.insertNotePage({ notePath: cur.path, page: cur.page + 1, template });
+    if (res?.success && res.result !== false) break;
+    failed.push(`${template.split('/').pop()}: ${sdkError(res)}`);
+    res = null;
+  }
+  if (!res) return tries.length ? `couldn't add the page (${failed.join('; ')})` : `couldn't read the page's background (${bg.error})`;
   await PluginCommAPI.reloadFile();
   const j: any = await PluginCommAPI.jumpToPage(cur.page + 1);
   if (!j?.success || j.result === false) return `the page was added, but turning to it failed (${sdkError(j)})`;
@@ -397,31 +413,107 @@ async function insertPageAfter(cur: { path: string; page: number }): Promise<str
 
 // ------------------------------------------------------------------ page history (Back)
 // NOTE doesn't tell plugins when the page turns, so while the toolbar shows and a custom button
-// is set to Back, the page is checked every second. A page counts as "the page you came from"
-// once you've stayed on it for a check (about a second); the toolbar's own page actions count at
-// once. Per note: another note starts fresh.
+// is set to Back, the page is checked every second. A place (note and page) counts as "where you
+// came from" once you've stayed on it for a check (about a second); the toolbar's own page actions
+// count at once. One history for all notes: Back can switch notes too.
 
-let pageHistory: { path: string; page: number; prev: number | null } | null = null;
-let pendingPage: { path: string; page: number } | null = null;
+type Place = { path: string; page: number };
+let here: Place | null = null;
+let prevPlace: Place | null = null;
+let pendingPlace: Place | null = null;
+const samePlace = (a: Place | null, b: Place | null) => !!a && !!b && a.path === b.path && a.page === b.page;
 
-/** Record that `page` of `path` is showing. now: count it at once (the toolbar turned there). */
+/** Record that `page` of `path` is showing. now: count it at once (the toolbar went there). */
 function notePage(path: string, page: number, now: boolean) {
-  const h = pageHistory;
-  if (!h || h.path !== path) {
-    pageHistory = { path, page, prev: null };
-    pendingPage = null;
+  const p = { path, page };
+  if (!here) {
+    here = p;
     return;
   }
-  if (h.page === page) {
-    pendingPage = null;
+  if (samePlace(here, p)) {
+    pendingPlace = null;
     return;
   }
-  if (!now && (!pendingPage || pendingPage.path !== path || pendingPage.page !== page)) {
-    pendingPage = { path, page }; // seen once: count it if it's still showing at the next check
+  if (!now && !samePlace(pendingPlace, p)) {
+    pendingPlace = p; // seen once: count it if it's still showing at the next check
     return;
   }
-  pageHistory = { path, page, prev: h.page };
-  pendingPage = null;
+  const left = here;
+  prevPlace = left;
+  here = p;
+  pendingPlace = null;
+  if (left.path !== p.path) preparePreview(left);
+}
+
+// Instant preview: a picture of the other note's page, made soon after you leave it, shown while
+// NOTE opens that note again.
+let previewFor: Place | null = null;
+let previewPath = '';
+let previewTimer: ReturnType<typeof setTimeout> | null = null;
+
+function preparePreview(place: Place) {
+  previewFor = null;
+  if (previewTimer) clearTimeout(previewTimer);
+  // Wait a moment: NOTE saves the note it closed.
+  previewTimer = setTimeout(async () => {
+    previewTimer = null;
+    try {
+      const res = await pagePicture(place.path, place.page, 'back-preview.png');
+      if (res.path) previewPath = res.path;
+      if (res.path && samePlace(prevPlace, place)) previewFor = place;
+      else log('back preview failed', res);
+    } catch (e) {
+      log('back preview failed', e);
+    }
+  }, 1500);
+}
+
+async function goBack(cur: Place): Promise<string | null> {
+  const target = prevPlace;
+  if (!target) return 'No previous page yet.';
+  if (target.path === cur.path) {
+    const res: any = await PluginCommAPI.jumpToPage(target.page);
+    if (!res?.success || res.result === false) return sdkError(res);
+    notePage(cur.path, target.page, true);
+    return null;
+  }
+  // Another note: save this one, show the preview, and open the other at its page.
+  try {
+    await PluginNoteAPI.saveCurrentNote();
+  } catch (e) {
+    log('save before Back failed', e);
+  }
+  const preview = samePlace(previewFor, target) ? await Toolbar.previewShow(previewPath) : false;
+  const res: any = await PluginFileAPI.openFile(target.path, target.page);
+  if (!res?.success || res.result === false) {
+    Toolbar.previewHide();
+    const why = sdkError(res);
+    return /not.?(found|exist)/i.test(why) ? "That note can't be found." : `couldn't open that note (${why})`;
+  }
+  notePage(target.path, target.page, true);
+  if (preview === true) void hidePreviewWhenShown(target);
+  return null;
+}
+
+/** Take the preview away once NOTE shows the page (checked often), or after 5 s at most. */
+async function hidePreviewWhenShown(target: Place) {
+  const until = Date.now() + 5000;
+  while (Date.now() < until) {
+    await Toolbar.delay(150);
+    try {
+      const [pathRes, pageRes]: any[] = await Promise.all([
+        PluginCommAPI.getCurrentFilePath(),
+        PluginCommAPI.getCurrentPageNum(),
+      ]);
+      if (pathRes?.result === target.path && pageRes?.result === target.page) {
+        await Toolbar.delay(250); // let NOTE draw the page first
+        break;
+      }
+    } catch {
+      // still loading
+    }
+  }
+  Toolbar.previewHide();
 }
 
 function backInUse(): boolean {
@@ -459,6 +551,7 @@ function showPenMenu() {
   const same = (f: PenState) =>
     f.type === p.type && f.color === p.color && snapWidth(f.type, f.width) === snapWidth(p.type, p.width);
   const entries: MenuEntry[] = [
+    { type: 'close', id: 'menuClose' }, // the pen panel stays open after a choice: a visible way to close it
     { type: 'header', label: 'Favorites', note: "(toolbar only, not NOTE's saved pens)" },
     {
       type: 'favs',
@@ -552,40 +645,6 @@ function showEraserMenu() {
 /** NOTE's lasso log lines up to this time come from Erase All's own lasso work. */
 let ownLassoUntil = 0;
 
-/** Lasso type counts: how many non-handwriting items (pictures, text boxes, titles) are selected. */
-function otherItems(counts: any): number {
-  const n = (k: string) => (typeof counts?.[k] === 'number' ? counts[k] : 0);
-  return n('bitmapNum') + n('normalTextBoxNum') + n('digestTextBoxNum') + n('digestTextBoxEditableNum') + n('titleNum');
-}
-
-/**
- * Delete the handwriting (strokes and shapes) in NOTE's current lasso selection, keeping pictures
- * and text boxes. Returns how many items it erased ("all" when it deleted the whole selection), or
- * throws with the reason.
- */
-async function deleteSelectedHandwriting(counts: any): Promise<string> {
-  if (otherItems(counts) === 0) {
-    const del: any = await PluginCommAPI.deleteLassoElements();
-    if (!del?.success || del.result === false) throw new Error(`delete refused: ${sdkError(del)}`);
-    return 'all';
-  }
-  const cur = await currentPage();
-  if (!cur) throw new Error(pageError);
-  const res: any = await PluginCommAPI.getLassoElements();
-  const list: any[] = res?.success && Array.isArray(res.result) ? res.result : [];
-  const nums = list
-    .filter(e => e?.type === 0 || e?.type === 700)
-    .map(e => e.numInPage)
-    .filter((x): x is number => typeof x === 'number' && x >= 0);
-  if (nums.length) {
-    await ensureWrite();
-    const del: any = await PluginCommAPI.deletePageElements(nums, cur.page);
-    if (!del?.success || del.result === false) throw new Error(`delete refused: ${sdkError(del)}`);
-  }
-  await PluginCommAPI.setLassoBoxState(2); // remove the lasso box from what's left
-  return String(nums.length);
-}
-
 /** After an erase, make sure the lasso box is gone (NOTE treats pen strokes in a box as moving it). */
 async function clearLassoBox(): Promise<void> {
   try {
@@ -595,33 +654,12 @@ async function clearLassoBox(): Promise<void> {
   }
 }
 
-/** Element types that Erase All keeps: titles, pictures and text boxes. */
-const KEPT_TYPES = new Set([100, 200, 500, 501, 502]);
-
-/** Whether the page has pictures, text boxes or titles (then Erase All can't be undone). */
-async function pageHasKeptItems(): Promise<boolean> {
-  try {
-    if (!(await ensureRead())) return false;
-    const cur = await currentPage();
-    if (!cur) return false;
-    const res: any = await PluginFileAPI.getElements(cur.page, cur.path);
-    return res?.success && Array.isArray(res.result) && res.result.some((e: any) => KEPT_TYPES.has(e?.type));
-  } catch (e) {
-    log('erase all: page check failed', e);
-    return false;
-  }
-}
-
 async function showEraseConfirm() {
   const direct = getSettings().eraseAllMode === 'direct';
-  const kept = !direct && (await pageHasKeptItems());
-  const warning = direct
-    ? "This can't be undone (Erase All is set to Direct in the toolbar's Settings)."
-    : kept
-      ? "This page has pictures or text boxes. They're kept, but erasing the handwriting around them can't be undone."
-      : '';
+  // Like NOTE's own erase page: everything goes (handwriting, text boxes, pictures, titles).
+  const warning = direct ? "This can't be undone (Erase All is set to Direct in the toolbar's Settings)." : '';
   showMenu([
-    { type: 'header', label: 'Erase everything written on this page?' },
+    { type: 'header', label: 'Erase everything on this page?' },
     ...(warning ? [{ type: 'note' as const, label: warning }] : []),
     { type: 'item', id: 'eraseAllYes', label: 'Erase page' },
     { type: 'item', id: 'eraseAllNo', label: 'Cancel' },
@@ -842,8 +880,7 @@ async function eraseAll(): Promise<string | null> {
     const res: any = await PluginFileAPI.getElements(cur.page, cur.path);
     if (res?.success && Array.isArray(res.result)) {
       const nums = (res.result as any[])
-        .filter(e => e?.type === 0 || e?.type === 700) // strokes and geometry, like NOTE's own Erase All
-        .map(e => e.numInPage)
+        .map(e => e?.numInPage) // everything, like NOTE's own erase page
         .filter((n): n is number => typeof n === 'number' && n >= 0);
       if (nums.length === 0) return 'Nothing on this page to erase.';
       await ensureWrite();
@@ -877,12 +914,14 @@ async function eraseAllByLasso(): Promise<string | null> {
     const res: any = await PluginCommAPI.getLassoElementTypeCounts();
     const counts = res?.success ? res.result : null;
     const total = counts ? Object.values(counts).reduce<number>((a, v) => a + (typeof v === 'number' ? v : 0), 0) : 0;
-    if (!counts || total === otherItems(counts)) {
+    if (!counts || total === 0) {
       await PluginCommAPI.setLassoBoxState(2);
       return 'Nothing on this page to erase.';
     }
-    const erased = await deleteSelectedHandwriting(counts);
-    eraseAllRoute = erased === 'all' ? 'with the lasso (undoable)' : `${erased} strokes by number (not undoable: pictures or text boxes kept)`;
+    // Everything selected, deleted the way NOTE's lasso deletes: NOTE's undo brings it back.
+    const del: any = await PluginCommAPI.deleteLassoElements();
+    if (!del?.success || del.result === false) throw new Error(`delete refused: ${sdkError(del)}`);
+    eraseAllRoute = 'with the lasso (undoable)';
     return null;
   } catch (e) {
     return String(e instanceof Error ? e.message : e);
@@ -940,6 +979,10 @@ async function onButton(button: ButtonId): Promise<void> {
 }
 
 async function onMenuOption(id: string): Promise<void> {
+  if (id === 'menuClose') {
+    closeMenu();
+    return;
+  }
   if (id.startsWith('type:') || id.startsWith('size:') || id.startsWith('color:')) {
     const p = { ...pen() };
     const v = Number(id.split(':')[1]);

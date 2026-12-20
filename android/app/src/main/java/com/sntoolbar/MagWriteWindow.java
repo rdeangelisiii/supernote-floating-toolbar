@@ -44,6 +44,8 @@ final class MagWriteWindow extends View {
         void onCloseTapped();
         /** The zoom or erase mode changed (to remember). */
         void onPrefs(float zoom, boolean regionErase);
+        /** The box was dragged to a new place (NOTE may need a redraw under the old place). */
+        void onMoved();
         /** The box moved or changed size: its screen rect (for the no-ink area). */
         void onRect(Rect r);
     }
@@ -69,6 +71,12 @@ final class MagWriteWindow extends View {
 
     /** Strokes written since the last page picture, in screen pixels (drawn until it refreshes). */
     private final List<float[]> pending = new ArrayList<>();
+    /** Each pending stroke's number (1, 2, 3, ... since the box opened). */
+    private final List<Integer> pendingNo = new ArrayList<>();
+    private int strokeNo = 0;
+    /** The pen in use: its width on screen in pixels (unzoomed) and its color. */
+    private float penPx = 0;
+    private int penArgb = 0xFF000000;
     private final List<Float> cur = new ArrayList<>(); // the stroke being drawn (screen x, y)
     private boolean drawing = false, erasing = false;
     private final List<Float> curP = new ArrayList<>(); // pressures
@@ -159,11 +167,24 @@ final class MagWriteWindow extends View {
         }
         attached = false;
         pending.clear();
+        pendingNo.clear();
+        strokeNo = 0;
         EinkFast.set(getContext(), false);
     }
 
-    /** A new page picture (PNG) for a page of pageW x pageH page pixels. Clears the drawn strokes. */
-    void setPage(String pngPath, float pageW, float pageH) {
+    /** The pen in use: width in mm on the page and its color (shown in the box at that width × zoom). */
+    void setPen(float mm, int argb) {
+        DisplayMetrics m = getResources().getDisplayMetrics();
+        penPx = mm > 0 ? mm / 25.4f * m.xdpi : 0;
+        penArgb = argb;
+        invalidate();
+    }
+
+    /**
+     * A new page picture (PNG) for a page of pageW x pageH page pixels. Drops the drawn strokes
+     * numbered up to upTo (they're in the picture now); later ones stay drawn.
+     */
+    void setPage(String pngPath, float pageW, float pageH, int upTo) {
         Bitmap b = BitmapFactory.decodeFile(pngPath);
         if (b == null) return;
         if (page != null) page.recycle();
@@ -171,7 +192,12 @@ final class MagWriteWindow extends View {
         this.pageW = pageW > 0 ? pageW : b.getWidth();
         this.pageH = pageH > 0 ? pageH : b.getHeight();
         k = this.pageW / screenW;
-        pending.clear();
+        for (int i = pending.size() - 1; i >= 0; i--) {
+            if (pendingNo.get(i) <= upTo) {
+                pending.remove(i);
+                pendingNo.remove(i);
+            }
+        }
         invalidate();
     }
 
@@ -231,7 +257,8 @@ final class MagWriteWindow extends View {
         } else {
             c.drawText("Loading the page…", boxW / 2f, barH + (boxH - barH) / 2f, text);
         }
-        ink.setStrokeWidth(Math.max(1.5f * dp, 0.6f * dp * zoom));
+        ink.setColor(penArgb);
+        ink.setStrokeWidth(penPx > 0 ? Math.max(1f, penPx * zoom) : Math.max(1.5f * dp, 0.6f * dp * zoom));
         for (float[] p : pending) drawPolyline(c, p, ink);
         if (!cur.isEmpty()) {
             float[] p = new float[cur.size()];
@@ -353,7 +380,10 @@ final class MagWriteWindow extends View {
                 invalidate();
             } else if (downButton == B_MOVE) {
                 EinkFast.set(getContext(), false);
-                if (moved) listener.onRect(rect());
+                if (moved) {
+                    listener.onRect(rect());
+                    listener.onMoved();
+                }
             } else if (up && downButton >= 0 && buttonAt(x, y) == downButton) {
                 tapButton(downButton);
             }
@@ -388,6 +418,7 @@ final class MagWriteWindow extends View {
             xyp[3 * i + 2] = curP.get(i);
         }
         pending.add(screenPts);
+        pendingNo.add(++strokeNo);
         listener.onStroke(xyp);
     }
 
