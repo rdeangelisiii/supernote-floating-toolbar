@@ -4,11 +4,13 @@ Draws the pictures on the Settings > Shapes tab and writes them into src/shapePi
 The geometry copies ToolbarView.java (relayout, layoutDiamond, cornerCenters, armCenters,
 layoutTetris and buildOutline): if a shape's layout changes there, change it here too and run
     python3 tools/make_shape_pictures.py
-Needs numpy and Pillow. The Pen's button is shaded so the picture shows which way the shape goes.
+Needs numpy and Pillow. Buttons are lettered and shaded: P Pen (dark), L Lasso and E Eraser (mid),
+S Settings (light), 1 and 2 the custom buttons (white). The button order copies
+ToolbarView.buildOrder and coreFirst.
 """
 import base64, io, math, os
 import numpy as np
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageFont
 
 D, PAD = 46.0, 5.0
 R = D / 2 + PAD            # outline radius around each button (hullR)
@@ -17,29 +19,48 @@ H, V = D / 2 + 3, D * 0.92  # diamond offsets
 PX = 1.2                   # picture pixels per layout unit (shown at half size)
 
 RT = math.sqrt(3) / 2
+FONT = ImageFont.load_default(size=24)
 FAMILIES = ['diamond', 'diamondWide', 'block', 'line', 'corner', 'l', 'j', 'tetris']
 
 def neighbour_links(pts):
     return [(i, j) for i in range(len(pts)) for j in range(i + 1, len(pts))
             if math.dist(pts[i], pts[j]) < STEP * 1.02]
 
-def diamond(wide, n):
-    """Returns (points, pen index, polygon count, links), before turning. Pen is point 0."""
-    if n < 4:
-        pts = [(-V/2, 0), (V/2, -H), (V/2, H)] if wide else [(0, -V/2), (H, V/2), (-H, V/2)]
-        return pts, 0, 3, []
-    links = []
+FILL = {'P': 150, 'L': 205, 'E': 205, 'S': 235}  # P dark, L and E mid, S light, customs white
+
+def order_line(ex):
+    """ToolbarView.buildOrder: (custom 1) Pen Lasso Eraser (Settings) (custom 2 or the one custom)."""
+    cs = [x for x in ex if x != 'S']
+    o = ([cs[0]] if len(cs) >= 2 else []) + ['P', 'L', 'E'] + (['S'] if 'S' in ex else [])
+    return o + ([cs[1]] if len(cs) >= 2 else cs)
+
+def core_first(ex):
+    """ToolbarView.coreFirst: Pen Lasso Eraser, then Settings and the custom buttons."""
+    return ['P', 'L', 'E'] + list(ex)
+
+def diamond(wide, ex):
+    """ToolbarView.layoutDiamond: returns (labelled points, polygon count, links)."""
+    if not ex:
+        pts = [(-V/2, 0, 'P'), (V/2, -H, 'L'), (V/2, H, 'E')] if wide else \
+              [(0, -V/2, 'P'), (H, V/2, 'E'), (-H, V/2, 'L')]
+        return pts, 3, []
+    rest = list(ex); fourth = 'S' if 'S' in rest else rest[0]; rest.remove(fourth)
     if wide:
-        pts = [(-V, 0), (0, -H), (V, 0), (0, H)]
-        if n >= 5: pts.append((V + STEP, 0)); links.append((2, 4))
-        if n >= 6: pts.append((-V - STEP, 0)); links.append((0, 5))
-    else:
-        pts = [(0, -V), (H, 0), (0, V), (-H, 0)]
-        if n == 5: pts.append((0, V + STEP)); links.append((2, 4))
-        if n >= 6:
-            pts += [(-STEP / 2, V + STEP * RT), (STEP / 2, V + STEP * RT)]
-            links += [(2, 4), (2, 5), (4, 5)]
-    return pts, 0, 4, links
+        pts = [(-V, 0, 'P'), (0, -H, 'L'), (V, 0, fourth), (0, H, 'E')]
+        links = []
+        if len(rest) == 1: pts.append((V + STEP, 0, rest[0])); links.append((2, 4))
+        if len(rest) >= 2:
+            pts.append((V + STEP, 0, rest[1])); links.append((2, 4))
+            pts.append((-V - STEP, 0, rest[0])); links.append((0, 5))
+        return pts, 4, links
+    if len(rest) >= 2:  # the long diamond, rows of 1, 2, 2 and 1
+        y1 = STEP * RT; y2 = y1 + STEP; y3 = y2 + STEP * RT
+        return [(0, 0, 'P'), (STEP/2, y1, 'E'), (STEP/2, y2, rest[0]), (0, y3, rest[1]),
+                (-STEP/2, y2, fourth), (-STEP/2, y1, 'L')], 6, []
+    pts = [(0, -V, 'P'), (H, 0, 'E'), (0, V, fourth), (-H, 0, 'L')]
+    links = []
+    if rest: pts.append((0, V + STEP, rest[0])); links.append((2, 4))
+    return pts, 4, links
 
 def corner(n):
     c, m = [], n // 2
@@ -59,35 +80,43 @@ def arms(n, l):
         else: c.append((k * STEP, 0) if k <= 0 else (0, -k * STEP))
     return c
 
-def tetris(n):
+def tetris(ex):
+    names = core_first(ex); n = len(names)
     top = max(1, n - 4); bot = n - top
-    dy = -STEP * RT if (bot - top) % 2 else -STEP
-    pts = [((j - (bot - 1) / 2) * STEP, 0) for j in range(bot)]
-    pts += [((j - (top - 1) / 2) * STEP, dy) for j in range(top)]
-    return pts, bot  # the Pen is first in the top row
+    if n == 3: B, T = ['L', 'E'], ['P']
+    else: B, T = names[:bot], names[bot:]
+    b, t = len(B), len(T)
+    dy = -STEP * RT if (b - t) % 2 else -STEP
+    return [((j - (b - 1) / 2) * STEP, 0, B[j]) for j in range(b)] + \
+           [((j - (t - 1) / 2) * STEP, dy, T[j]) for j in range(t)]
 
-def layout(fam, turn, n):
-    poly, links, pen = 0, [], 0
+def layout(fam, turn, ex):
+    poly, links = 0, []
     if fam in (0, 1):
-        pts, pen, poly, links = diamond(fam == 1, n)
+        pts, poly, links = diamond(fam == 1, ex)
     elif fam == 2:
-        pts = [((i % 2) * STEP, (i // 2) * STEP) for i in range(n)]; links = neighbour_links(pts)
+        names = core_first(ex)
+        pts = [((i % 2) * STEP, (i // 2) * STEP, l) for i, l in enumerate(names)]
+        links = neighbour_links([p[:2] for p in pts])
     elif fam == 7:
-        pts, pen = tetris(n); links = neighbour_links(pts)
+        pts = tetris(ex); links = neighbour_links([p[:2] for p in pts])
     else:
-        pts = [(i * STEP, 0) for i in range(n)] if fam == 3 else corner(n) if fam == 4 else arms(n, fam == 5)
+        names = order_line(ex); n = len(names)
+        c = [(i * STEP, 0) for i in range(n)] if fam == 3 else corner(n) if fam == 4 else arms(n, fam == 5)
+        pts = [(x, y, l) for (x, y), l in zip(c, names)]
         links = [(i, i + 1) for i in range(n - 1)]
     out = []
-    for x, y in pts:
+    for x, y, l in pts:
         if fam == 4:
             x = -x if turn in (1, 2) else x; y = -y if turn >= 2 else y
         else:
             for _ in range(turn): x, y = -y, x
-        out.append((x, y))
-    return out, pen, poly, links
+        out.append((x, y, l))
+    return out, poly, links
 
-def render(fam, turn, n):
-    pts, pen, poly, links = layout(fam, turn, n)
+def render(fam, turn, ex):
+    lab, poly, links = layout(fam, turn, ex)
+    pts = [p[:2] for p in lab]
     xs = [p[0] for p in pts]; ys = [p[1] for p in pts]
     m = R + 4
     ox, oy = -min(xs) + m, -min(ys) + m
@@ -120,19 +149,23 @@ def render(fam, turn, n):
         for dx in (-k, 0, k): inner &= np.roll(np.roll(mask, dy, 0), dx, 1)
     img = np.full((Hh, W), 255, np.uint8); img[mask & ~inner] = 0
     im = Image.fromarray(img); dr = ImageDraw.Draw(im)
-    for i, (x, y) in enumerate(P):
+    for (x, y), (_, _, l) in zip(P, lab):
         X, Y, r = x * PX, y * PX, D / 2 * PX
-        dr.ellipse([X - r, Y - r, X + r, Y + r], fill=170 if i == pen else 255, outline=0, width=2)
+        dr.ellipse([X - r, Y - r, X + r, Y + r], fill=FILL.get(l, 255), outline=0, width=2)
+        dr.text((X, Y), l, fill=0, font=FONT, anchor='mm')
     buf = io.BytesIO(); im.save(buf, 'PNG', optimize=True)
     return base64.b64encode(buf.getvalue()).decode(), round(w / 2), round(h / 2)
 
 out = ['// Generated by tools/make_shape_pictures.py: pictures for Settings > Shapes. Do not edit.',
        'export const SHAPE_PICTURES: Record<string, { uri: string; w: number; h: number }> = {']
-for n in (3, 4, 5, 6):
+# One picture per shape, turn and set of extra buttons (S Settings, 1 and 2 the custom buttons),
+# keyed like 'line_0_S12'; the plain three-button toolbar is 'line_0_'.
+CONFIGS = ['', 'S', '1', '2', 'S1', 'S2', '12', 'S12']
+for ex in CONFIGS:
     for fam, name in enumerate(FAMILIES):
       for turn in range(4):
-        b64, w, h = render(fam, turn, n)
-        key = f'{name}_{turn}_{n}'
+        b64, w, h = render(fam, turn, ex)
+        key = f'{name}_{turn}_{ex}'
         out.append(f"  '{key}': {{ uri: 'data:image/png;base64,{b64}', w: {w}, h: {h} }},")
 out.append('};')
 here = os.path.dirname(os.path.abspath(__file__))

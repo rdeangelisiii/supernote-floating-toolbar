@@ -9,6 +9,21 @@ export interface PenState {
   color: number; // raw color (0 black, -101 dark gray, -102 light gray, 254 white)
 }
 
+/** What a Capture gesture switches to. */
+export type CaptureTool =
+  | 'off'
+  | 'pen'
+  | 'lasso'
+  | 'eraser'
+  | 'region'
+  | 'stroke'
+  | 'fav1'
+  | 'fav2'
+  | 'fav3'
+  | 'fav4'
+  | 'fav5'
+  | 'previous';
+
 export interface Settings {
   size: SizeLevel;
   showAtStartup: boolean;
@@ -27,35 +42,46 @@ export interface Settings {
   holdForSettings: boolean; // a 3 s finger hold on the toolbar opens Settings
   shapeChoice: ShapeChoice; // 'auto' (changes near edges and corners) or a fixed shape family
   shapeTurn: number; // a fixed shape's quarter turns clockwise, 0-3
+  autoTurn: number; // Automatic: the middle shape's quarter turns clockwise, 0-3
+  // Capture (test bed for a future plugin): screen-wide gestures that switch NOTE's tool.
+  captureOn: boolean;
+  captureMap: Record<string, CaptureTool>; // gesture id (src/capture.ts CAPTURE_EVENTS) -> tool
+  captureSeen: string[]; // gesture ids seen on this device
+  captureReturn: boolean; // back to the previous tool when the pen leaves the screen
+  captureSub?: string; // the Capture sub-tab last open
+  magOn: boolean; // MagWrite (Settings > MagWrite)
+  magThree: boolean; // open/close with a three-finger spread/pinch
+  magTwo: boolean; // ... and with two fingers
+  magZoom: number; // 1.5, 2, 3 or 4
+  magSize: 0 | 1 | 2; // small, medium, large
+  magRegion: boolean; // the box's eraser: region (loop) instead of stroke
   autoAlt: boolean; // Automatic uses the alternate shapes (wide diamond, Tetris, L/J)
   shapeMode: 'released' | 'live'; // Automatic: change when released, or while dragging
   magnet: boolean; // a toolbar released near an edge or corner clicks against it
+  topGap: boolean; // keep a small space above the toolbar (so drags don't open Supernote's menu)
+  dragTab: boolean; // a drag tab under the toolbar while it sits at the top
   shape: number; // Automatic: its shape where it was left (native family * 4 + turn)
   customButtons: CustomButton[]; // the two user-set buttons
 }
 
 /** What a custom button does when tapped. */
 export type CustomAction =
-  | 'pen' | 'eraser' | 'favorite'
-  | 'prevPage' | 'nextPage' | 'firstPage' | 'lastPage'
-  | 'addPage' | 'star' | 'save' | 'rotate';
+  | 'eraser' | 'favorite'
+  | 'prevPage' | 'nextPage' | 'firstPage' | 'lastPage' | 'backPage' | 'insertPage' | 'magwrite'
+  | 'rotate';
 
 export interface CustomButton {
   enabled: boolean;
   action: CustomAction;
-  pen: PenState | null; // for 'pen' (null: the default pen)
   eraser: 'spot' | 'stroke' | 'region'; // for 'eraser'
   slot: number; // for 'favorite': 0-4
-  position: 'afterPen' | 'afterLasso' | 'afterEraser' | 'end'; // where it sits in the toolbar
 }
 
 export const DEFAULT_CUSTOM: CustomButton = {
   enabled: false,
-  action: 'pen',
-  pen: null,
+  action: 'favorite',
   eraser: 'spot',
   slot: 0,
-  position: 'end',
 };
 
 /** How many buttons the toolbar has: Pen, Lasso, Eraser, the custom ones turned on, Settings. */
@@ -67,7 +93,7 @@ export const MAX_FAVORITES = 5;
 
 /** Shape families chosen in Settings, with the native family numbers (ToolbarView.FAM_*). */
 export const SHAPE_FAMILIES = {
-  diamond: 0, // Pen on top; with 3 tools a triangle
+  diamond: 0, // Diamond Fish: Pen on top; with 3 tools a triangle
   diamondWide: 1, // Pen on the left
   block: 2, // two across
   line: 3, // a row (turned once: a column)
@@ -114,9 +140,22 @@ export const DEFAULTS: Settings = {
   holdForSettings: true,
   shapeChoice: 'auto',
   shapeTurn: 0,
+  autoTurn: 0,
+  captureOn: false,
+  captureMap: { arriveHeld: 'stroke', btnClick2: 'region', btnClick1: 'lasso', fTap3: 'lasso' },
+  captureSeen: [],
+  captureReturn: false,
+  magOn: false,
+  magThree: true,
+  magTwo: false,
+  magZoom: 2,
+  magSize: 1,
+  magRegion: false,
   autoAlt: false,
   shapeMode: 'released',
   magnet: false,
+  topGap: false,
+  dragTab: true,
   shape: 0,
   customButtons: [{ ...DEFAULT_CUSTOM }, { ...DEFAULT_CUSTOM }],
 };
@@ -154,7 +193,7 @@ export async function loadSettings(): Promise<Settings> {
       }
       if (current.shapeChoice !== 'auto' && !(current.shapeChoice in SHAPE_FAMILIES)) current.shapeChoice = 'auto';
       const cb = Array.isArray(current.customButtons) ? current.customButtons : [];
-      current.customButtons = [0, 1].map(i => ({ ...DEFAULT_CUSTOM, ...(cb[i] ?? {}) }));
+      current.customButtons = [0, 1].map(i => migrateCustom({ ...DEFAULT_CUSTOM, ...(cb[i] ?? {}) }, current.favorites));
       void strokesUnderToolbar;
       void activeFavorite;
     }
@@ -162,6 +201,29 @@ export async function loadSettings(): Promise<Settings> {
     console.warn('[toolbar] could not read settings', e);
   }
   return current;
+}
+
+/**
+ * Before 0.5.13 a custom button could hold its own pen, add a page, draw a star or save the note.
+ * A pen button becomes a favorite slot: the slot with the same pen, else the pen is saved into the
+ * first empty slot, else slot 1. The page actions that were removed become Next page.
+ */
+function migrateCustom(c: CustomButton & { pen?: PenState | null; position?: string }, favorites: (PenState | null)[]): CustomButton {
+  // Before 0.5.14 a custom button also had a position; now custom 1 and 2 always sit at the ends.
+  const { pen, position, ...rest } = c;
+  void position;
+  const action = rest.action as string;
+  if (action === 'pen') {
+    const p = pen ?? null;
+    let slot = p ? favorites.findIndex(f => f && f.type === p.type && f.width === p.width && f.color === p.color) : -1;
+    if (slot < 0 && p) {
+      slot = favorites.findIndex(f => !f);
+      if (slot >= 0) favorites[slot] = { ...p };
+    }
+    return { ...rest, action: 'favorite', slot: Math.max(0, slot) };
+  }
+  if (action === 'addPage' || action === 'star' || action === 'save') return { ...rest, action: 'nextPage' };
+  return rest;
 }
 
 export function getSettings(): Settings {

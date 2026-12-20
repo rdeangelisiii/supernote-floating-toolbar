@@ -21,6 +21,6 @@ public class ToolbarPackage implements ReactPackage {
     @NonNull
     @Override
     public List<ViewManager> createViewManagers(@NonNull ReactApplicationContext context) {
-        return Collections.emptyList();
+        return Collections.singletonList(new TestPadManager());
     }
 }

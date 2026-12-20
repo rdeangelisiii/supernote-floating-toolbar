@@ -15,7 +15,7 @@ import org.json.JSONObject;
 /**
  * The small options panel that opens beside the toolbar on a second tap.
  * Built from a JSON list sent by JS:
- *   {type:"header", label}
+ *   {type:"header", label, note?}
  *   {type:"item", id, label, checked?, enabled?}
  *   {type:"row", options:[{id, label, checked?}]}   (chips side by side)
  *   {type:"note", label}                            (small grey text)
@@ -103,8 +103,23 @@ final class OptionMenu extends LinearLayout {
         switch (type) {
             case "header": {
                 TextView t = label(o.optString("label"), 13 * scale, true);
-                t.setPadding(0, px(6 * scale), 0, px(4 * scale));
-                addView(t);
+                String note = o.optString("note", "");
+                if (note.isEmpty()) {
+                    t.setPadding(0, px(6 * scale), 0, px(4 * scale));
+                    addView(t);
+                } else {
+                    // A small grey note right of the header.
+                    LinearLayout row = new LinearLayout(getContext());
+                    row.setOrientation(HORIZONTAL);
+                    row.setGravity(android.view.Gravity.BOTTOM);
+                    row.setPadding(0, px(6 * scale), 0, px(4 * scale));
+                    row.addView(t);
+                    TextView n = label(note, 10 * scale, false);
+                    n.setTextColor(0xFF666666);
+                    n.setPadding(px(8 * scale), 0, 0, px(1 * scale));
+                    row.addView(n);
+                    addView(row);
+                }
                 break;
             }
             case "stroke": {

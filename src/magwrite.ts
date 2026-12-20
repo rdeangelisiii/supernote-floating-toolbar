@@ -1,0 +1,353 @@
+/**
+ * MagWrite: a magnifying box for writing small. The box (android/.../MagWriteWindow.java) shows
+ * the page under it enlarged; strokes written in it come here in page pixels, are turned into
+ * NOTE strokes and added to the page. Erasing in the box removes the page's strokes it touches
+ * (stroke eraser) or that lie inside the loop (region eraser).
+ *
+ * Kept apart from the toolbar (it only reads the pen in use), so it can become its own plugin.
+ * Everything here is through the official plugin library, except the gestures (Capture's input
+ * monitor) and the no-ink area under the box.
+ */
+import { PluginCommAPI, PluginFileAPI, PluginNoteAPI, PointUtils } from 'sn-plugin-lib';
+import { onMagEvent, onMagGesture, Toolbar, type MagEvent } from './native';
+import { getSettings, subscribeSettings, updateSettings, type Settings } from './settings';
+import { defaultPen } from './pens';
+
+type Pt = { x: number; y: number };
+
+/** Last results, for the MagWrite tab. */
+export const magDiag = {
+  open: 'not opened yet',
+  write: 'nothing written yet',
+  erase: 'nothing erased yet',
+  points: 'not checked yet',
+  gesture: 'none yet',
+};
+const diagListeners = new Set<() => void>();
+function diag(key: keyof typeof magDiag, text: string) {
+  magDiag[key] = text;
+  diagListeners.forEach(l => l());
+}
+export function watchMagDiag(cb: () => void): () => void {
+  diagListeners.add(cb);
+  return () => diagListeners.delete(cb);
+}
+
+function errText(res: any): string {
+  if (!res) return 'no answer';
+  if (res.error) return `code ${res.error.code ?? '?'}: ${res.error.message ?? 'no message'}`;
+  if (res.success && res.result === false) return 'it answered false';
+  return JSON.stringify(res).slice(0, 120);
+}
+
+// ------------------------------------------------------------------ state
+
+let open = false;
+let page: { path: string; page: number; w: number; h: number } | null = null;
+let imagePath = '';
+/** Stroke points in the note: EMR (the pen's own large grid, the usual) or page pixels. */
+let emr = true;
+/** Pressure scale of the note's strokes (NOTE's own use 0..4095; checked on open). */
+let pressureMax = 4095;
+
+// One page change at a time, in order.
+let queue: Promise<unknown> = Promise.resolve();
+function enqueue<T>(job: () => Promise<T>): Promise<T> {
+  const next = queue.then(job, job);
+  queue = next.catch(() => {});
+  return next;
+}
+
+// ------------------------------------------------------------------ open / close
+
+/** Open the box centred at x, y (screen; -1: the default place), or close it if it's open. */
+export async function toggleMagWrite(x = -1, y = -1): Promise<string | null> {
+  if (open || (await Toolbar.magIsOpen())) {
+    closeMagWrite();
+    return null;
+  }
+  return openMagWrite(x, y);
+}
+
+export async function openMagWrite(x = -1, y = -1): Promise<string | null> {
+  const s = getSettings();
+  const [pathRes, pageRes]: any[] = await Promise.all([PluginCommAPI.getCurrentFilePath(), PluginCommAPI.getCurrentPageNum()]);
+  if (!pathRes?.success || !pathRes.result || !pageRes?.success || typeof pageRes.result !== 'number') {
+    diag('open', `no note open (${errText(pathRes)})`);
+    return 'MagWrite works in a note.';
+  }
+  const path: string = pathRes.result;
+  const num: number = pageRes.result;
+  const sizeRes: any = await PluginFileAPI.getPageSize(path, num);
+  const w = sizeRes?.success && sizeRes.result?.width > 0 ? sizeRes.result.width : 0;
+  const h = sizeRes?.success && sizeRes.result?.height > 0 ? sizeRes.result.height : 0;
+  if (!w || !h) {
+    diag('open', `couldn't read the page size (${errText(sizeRes)})`);
+    return "MagWrite couldn't read the page size.";
+  }
+  page = { path, page: num, w, h };
+  const shown = await Toolbar.magOpen(x, y, s.magSize ?? 1, s.magZoom ?? 2, !!s.magRegion);
+  if (shown !== true) {
+    diag('open', String(shown));
+    return String(shown);
+  }
+  open = true;
+  diag('open', `page ${num + 1}, ${w}×${h}`);
+  imagePath = imagePath || (await Toolbar.magImagePath());
+  void enqueue(refreshPicture);
+  void enqueue(checkPointFormat);
+  return null;
+}
+
+export function closeMagWrite() {
+  open = false;
+  Toolbar.magClose();
+}
+
+/** Save the note and show its current picture in the box. */
+async function refreshPicture() {
+  if (!open || !page) return;
+  try {
+    await PluginNoteAPI.saveCurrentNote();
+    const res: any = await PluginFileAPI.generateNotePng({
+      notePath: page.path,
+      page: page.page,
+      times: 1,
+      pngPath: imagePath,
+      type: 1,
+    } as any);
+    if (!res?.success || res.result === false) {
+      diag('open', `page picture failed (${errText(res)})`);
+      return;
+    }
+    Toolbar.magSetPage(imagePath, page.w, page.h);
+  } catch (e) {
+    diag('open', `page picture failed (${String(e)})`);
+  }
+}
+
+let refreshTimer: ReturnType<typeof setTimeout> | null = null;
+/** Refresh the picture once writing pauses (each refresh saves the note and redraws). */
+function refreshSoon(ms = 1500) {
+  if (refreshTimer) clearTimeout(refreshTimer);
+  refreshTimer = setTimeout(() => {
+    refreshTimer = null;
+    void enqueue(refreshPicture);
+  }, ms);
+}
+
+/** Look at one of the page's strokes to tell how points and pressures are stored. */
+async function checkPointFormat() {
+  if (!page) return;
+  try {
+    const res: any = await PluginFileAPI.getElements(page.page, page.path);
+    const list: any[] = res?.success && Array.isArray(res.result) ? res.result : [];
+    const st = list.find(e => e?.type === 0 && e.stroke?.points);
+    if (!st) {
+      diag('points', 'no strokes on this page to check; assuming the pen grid (EMR)');
+      return;
+    }
+    const n = Math.min(await st.stroke.points.size(), 50);
+    const pts: Pt[] = await st.stroke.points.getRange(0, n);
+    const maxX = Math.max(...pts.map(p => p.x)), maxY = Math.max(...pts.map(p => p.y));
+    emr = maxX > page.w * 1.2 || maxY > page.h * 1.2;
+    let pmax = 0;
+    try {
+      const pn = Math.min(await st.stroke.pressures.size(), 50);
+      const pr: number[] = await st.stroke.pressures.getRange(0, pn);
+      pmax = Math.max(0, ...pr);
+    } catch {
+      // no pressures
+    }
+    if (pmax > 0 && pmax <= 1.001) pressureMax = 1;
+    diag('points', `${emr ? 'pen grid (EMR)' : 'page pixels'}; pressure up to ${pmax || '?'} (penType ${st.stroke.penType}, thickness ${st.thickness})`);
+  } catch (e) {
+    diag('points', `check failed (${String(e)})`);
+  }
+}
+
+// ------------------------------------------------------------------ coordinates
+
+function toNote(p: Pt): Pt {
+  if (!emr || !page) return p;
+  return PointUtils.androidPoint2Emr(p, { width: page.w, height: page.h });
+}
+
+function fromNote(p: Pt): Pt {
+  if (!emr || !page) return p;
+  return PointUtils.emrPoint2Android(p, { width: page.w, height: page.h });
+}
+
+// ------------------------------------------------------------------ writing
+
+async function addStroke(xyp: number[]) {
+  if (!page) return;
+  const pen = getSettings().lastPen ?? defaultPen();
+  const pts: Pt[] = [];
+  const pressures: number[] = [];
+  for (let i = 0; i + 2 < xyp.length; i += 3) {
+    pts.push(toNote({ x: xyp[i], y: xyp[i + 1] }));
+    pressures.push(Math.round(Math.max(0.05, Math.min(1, xyp[i + 2])) * pressureMax));
+  }
+  if (pts.length === 0) return;
+  if (pts.length === 1) {
+    pts.push({ x: pts[0].x + 1, y: pts[0].y });
+    pressures.push(pressures[0]);
+  }
+  try {
+    const made: any = await PluginCommAPI.createElement(0);
+    const el = made?.success ? made.result : null;
+    if (!el?.stroke) {
+      diag('write', `couldn't create a stroke (${errText(made)})`);
+      return;
+    }
+    el.type = 0;
+    el.pageNum = page.page;
+    el.thickness = pen.width;
+    el.stroke.penType = pen.type;
+    el.stroke.penColor = pen.color;
+    if (emr) {
+      el.maxX = PointUtils.getRealMaxX({ width: page.w, height: page.h });
+      el.maxY = PointUtils.getRealMaxY({ width: page.w, height: page.h });
+    } else {
+      el.maxX = page.w;
+      el.maxY = page.h;
+    }
+    const okP = await el.stroke.points.setRange(0, pts.length, pts);
+    if (!okP) for (let i = 0; i < pts.length; i++) await el.stroke.points.add(i, pts[i]);
+    try {
+      const okR = await el.stroke.pressures.setRange(0, pressures.length, pressures);
+      if (!okR) for (let i = 0; i < pressures.length; i++) await el.stroke.pressures.add(i, pressures[i]);
+    } catch {
+      // pressures optional
+    }
+    const res: any = await PluginCommAPI.insertPageElements([el], page.page, null);
+    if (!res?.success || res.result === false) {
+      diag('write', `NOTE refused the stroke (${errText(res)})`);
+    } else {
+      diag('write', `added a stroke of ${pts.length} points`);
+      strokeCache = null; // the page changed
+    }
+    try {
+      await el.recycle();
+    } catch {
+      // nothing to free
+    }
+  } catch (e) {
+    diag('write', `failed (${String(e)})`);
+  }
+  refreshSoon();
+}
+
+// ------------------------------------------------------------------ erasing
+
+/** The page's strokes in page pixels, read once and kept until the page changes. */
+let strokeCache: { num: number; pts: Pt[] }[] | null = null;
+
+async function pageStrokes(): Promise<{ num: number; pts: Pt[] }[]> {
+  if (strokeCache) return strokeCache;
+  if (!page) return [];
+  await PluginNoteAPI.saveCurrentNote();
+  const res: any = await PluginFileAPI.getElements(page.page, page.path);
+  const list: any[] = res?.success && Array.isArray(res.result) ? res.result : [];
+  const out: { num: number; pts: Pt[] }[] = [];
+  for (const e of list) {
+    if (e?.type !== 0 || !e.stroke?.points || typeof e.numInPage !== 'number') continue;
+    try {
+      const n = await e.stroke.points.size();
+      const pts: Pt[] = await e.stroke.points.getRange(0, n);
+      out.push({ num: e.numInPage, pts: pts.map(fromNote) });
+    } catch {
+      // unreadable stroke: skip
+    }
+  }
+  strokeCache = out;
+  return out;
+}
+
+function distToSegment(p: Pt, a: Pt, b: Pt): number {
+  const dx = b.x - a.x, dy = b.y - a.y;
+  const len2 = dx * dx + dy * dy;
+  const t = len2 ? Math.max(0, Math.min(1, ((p.x - a.x) * dx + (p.y - a.y) * dy) / len2)) : 0;
+  return Math.hypot(p.x - (a.x + t * dx), p.y - (a.y + t * dy));
+}
+
+function inside(p: Pt, poly: Pt[]): boolean {
+  let c = false;
+  for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+    const a = poly[i], b = poly[j];
+    if (a.y > p.y !== b.y > p.y && p.x < ((b.x - a.x) * (p.y - a.y)) / (b.y - a.y) + a.x) c = !c;
+  }
+  return c;
+}
+
+async function erase(xy: number[], region: boolean) {
+  if (!page) return;
+  const path: Pt[] = [];
+  for (let i = 0; i + 1 < xy.length; i += 2) path.push({ x: xy[i], y: xy[i + 1] });
+  if (path.length === 0) return;
+  try {
+    const strokes = await pageStrokes();
+    const radius = Math.max(3, page.w / 400); // about 1.5 screen pixels' reach at 2× on a Manta page
+    const hit = strokes.filter(s => {
+      if (region) {
+        if (path.length < 3) return false;
+        const inCount = s.pts.filter(p => inside(p, path)).length;
+        return s.pts.length > 0 && inCount / s.pts.length >= 0.9;
+      }
+      return s.pts.some(p => {
+        if (path.length === 1) return Math.hypot(p.x - path[0].x, p.y - path[0].y) <= radius;
+        for (let i = 1; i < path.length; i++) if (distToSegment(p, path[i - 1], path[i]) <= radius) return true;
+        return false;
+      });
+    });
+    if (hit.length === 0) {
+      diag('erase', 'nothing under the eraser');
+      return;
+    }
+    const res: any = await PluginCommAPI.deletePageElements(hit.map(s => s.num), page.page, null);
+    if (!res?.success || res.result === false) diag('erase', `NOTE refused (${errText(res)})`);
+    else diag('erase', `erased ${hit.length} stroke${hit.length === 1 ? '' : 's'}`);
+    strokeCache = null;
+  } catch (e) {
+    diag('erase', `failed (${String(e)})`);
+  }
+  refreshSoon(300);
+}
+
+// ------------------------------------------------------------------ wiring
+
+function onEvent(e: MagEvent) {
+  if (e.kind === 'stroke') void enqueue(() => addStroke(e.points));
+  else if (e.kind === 'erase') void enqueue(() => erase(e.points, e.region));
+  else if (e.kind === 'prefs') updateSettings({ magZoom: e.zoom, magRegion: e.region });
+  else if (e.kind === 'closed') {
+    open = false;
+    page = null;
+    strokeCache = null;
+  }
+}
+
+function configure(s: Settings) {
+  Toolbar.magConfig(!!s.magOn, !!s.magTwo, s.magThree !== false);
+}
+
+/** Start listening (called once from index.js). */
+export function startMagWrite() {
+  onMagEvent(onEvent);
+  onMagGesture(g => {
+    diag('gesture', `${g.gesture === 'open' ? 'spread' : 'pinch'} at ${g.x}, ${g.y}`);
+    if (!getSettings().magOn) return;
+    if (g.gesture === 'open' && !open) void openMagWrite(g.x, g.y);
+    else if (g.gesture === 'close' && open) closeMagWrite();
+  });
+  configure(getSettings());
+  let last = '';
+  subscribeSettings(s => {
+    const key = `${s.magOn}|${s.magTwo}|${s.magThree}`;
+    if (key !== last) {
+      last = key;
+      configure(s);
+    }
+  });
+}

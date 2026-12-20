@@ -7,6 +7,8 @@ import App from './App';
 import { name as appName } from './app.json';
 import { PluginManager } from 'sn-plugin-lib';
 import { startToolbar, toggleShown } from './src/controller';
+import { startCapture } from './src/capture';
+import { startMagWrite } from './src/magwrite';
 
 AppRegistry.registerComponent(appName, () => App);
 
@@ -32,6 +34,8 @@ async function start() {
     },
   });
   await startToolbar();
+  startCapture(); // Settings > Capture (test bed)
+  startMagWrite(); // Settings > MagWrite
 }
 
 start().catch(e => console.warn('[toolbar] start failed', e));

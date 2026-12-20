@@ -222,6 +222,9 @@ android {
 }
 
 dependencies {
+    // Compile-only stand-ins for hidden Android classes (InputChannel, InputEventReceiver) used by
+    // CaptureMonitor; never packaged. Rebuild from stubs/src with javac if they change.
+    compileOnly files('stubs/hidden-stubs.jar')
     // The version of react-native is set by the React Native Gradle Plugin
     implementation("com.facebook.react:react-android")
 

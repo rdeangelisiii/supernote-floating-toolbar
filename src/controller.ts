@@ -1,4 +1,5 @@
 // What the toolbar buttons do. Runs in the plugin's background JS runtime.
+import { toggleMagWrite } from './magwrite';
 import { PluginCommAPI, PluginFileAPI, PluginManager, PluginNoteAPI } from 'sn-plugin-lib';
 import {
   Toolbar,
@@ -98,7 +99,10 @@ function pushConfig(s: Settings = getSettings()) {
     shapeMode: s.shapeMode === 'live' ? 2 : 1,
     fixedShape: s.shapeChoice === 'auto' ? -1 : shapeNumber(s.shapeChoice, s.shapeTurn),
     autoAlt: s.autoAlt,
+    autoTurn: s.autoTurn ?? 0,
     magnet: s.magnet,
+    topGap: s.topGap,
+    dragTab: s.dragTab,
     shape: s.shape,
     customs: customsForToolbar(s),
     penLabel: sizeLabel(p.type, p.width),
@@ -251,10 +255,6 @@ function customOf(id: 'custom1' | 'custom2'): CustomButton | undefined {
 function customTool(id: 'custom1' | 'custom2') {
   const c = customOf(id);
   if (!c) return null;
-  if (c.action === 'pen') {
-    const p = c.pen ?? defaultPen();
-    return { ...p, width: snapWidth(p.type, p.width) };
-  }
   if (c.action === 'eraser') return eraserFor(c.eraser);
   if (c.action === 'favorite') {
     const f = (getSettings().favorites ?? [])[c.slot];
@@ -267,18 +267,21 @@ function customTool(id: 'custom1' | 'custom2') {
 function customsForToolbar(s: Settings): string {
   const symbols: Record<string, string> = {
     prevPage: '\u25C0', nextPage: '\u25B6', firstPage: '|\u25C0', lastPage: '\u25B6|',
-    addPage: '+', star: '\u2605', save: 'Save', rotate: '\u27F3',
+    backPage: '\u21B6', insertPage: '+\u25A1',
   };
   const list = (s.customButtons ?? []).flatMap<Record<string, unknown>>((c, i) => {
     if (!c.enabled) return [];
-    const base = { id: i === 0 ? 'custom1' : 'custom2', position: c.position };
-    if (c.action === 'pen' || c.action === 'favorite') {
-      const p = c.action === 'pen' ? c.pen ?? defaultPen() : (s.favorites ?? [])[c.slot];
+    const base = { id: i === 0 ? 'custom1' : 'custom2' };
+    if (c.action === 'favorite') {
+      const p = (s.favorites ?? [])[c.slot];
       if (!p) return [{ ...base, icon: 'text', text: `\u2606${c.slot + 1}` }]; // empty favorite slot
       return [{ ...base, icon: 'pen', penType: p.type, penColor: p.color, label: sizeLabel(p.type, p.width) }];
     }
     if (c.action === 'eraser') return [{ ...base, icon: 'eraser', eraser: c.eraser }];
     if (c.action === 'rotate') return [{ ...base, icon: 'rotate' }];
+    if (c.action === 'backPage') return [{ ...base, icon: 'back' }];
+    if (c.action === 'insertPage') return [{ ...base, icon: 'insert' }];
+    if (c.action === 'magwrite') return [{ ...base, icon: 'magnify' }];
     return [{ ...base, icon: 'text', text: symbols[c.action] ?? '?' }];
   });
   return JSON.stringify(list);
@@ -293,7 +296,7 @@ function showNote(text: string) {
 async function onCustom(id: 'custom1' | 'custom2'): Promise<void> {
   const c = customOf(id);
   if (!c?.enabled) return;
-  if (c.action === 'pen' || c.action === 'eraser' || c.action === 'favorite') {
+  if (c.action === 'eraser' || c.action === 'favorite') {
     if (activeTool === id) return; // a second tap does nothing
     if (!customTool(id)) {
       showNote(`Favorite slot ${c.slot + 1} is empty. Save a pen there in the pen panel first.`);
@@ -302,11 +305,23 @@ async function onCustom(id: 'custom1' | 'custom2'): Promise<void> {
     await selectTool(id);
     return;
   }
+  if (c.action === 'magwrite') {
+    if (!getSettings().magOn) {
+      showNote('MagWrite is off. Turn it on in Settings > MagWrite.');
+      return;
+    }
+    const why = await toggleMagWrite();
+    if (why) showNote(why);
+    return;
+  }
   if (c.action === 'rotate') {
-    // Fixed shape: a quarter turn clockwise. Automatic: switch between the normal and alternate shapes.
+    // Fixed shape: a quarter turn clockwise. Automatic: in the middle a quarter turn; along an edge
+    // it jumps to the opposite edge, in a corner to the other corner on the same edge (native).
     const s = getSettings();
-    if (s.shapeChoice === 'auto') updateSettings({ autoAlt: !s.autoAlt });
-    else updateSettings({ shapeTurn: (s.shapeTurn + 1) % 4 });
+    if (s.shapeChoice === 'auto') {
+      const r = await Toolbar.autoRotate();
+      if (r === 'middle') updateSettings({ autoTurn: ((s.autoTurn ?? 0) + 1) % 4 });
+    } else updateSettings({ shapeTurn: (s.shapeTurn + 1) % 4 });
     return;
   }
   let why: string | null;
@@ -321,44 +336,25 @@ async function onCustom(id: 'custom1' | 'custom2'): Promise<void> {
 
 const ACTION_NAMES: Record<string, string> = {
   prevPage: 'Previous page', nextPage: 'Next page', firstPage: 'First page', lastPage: 'Last page',
-  addPage: 'Add page', star: 'Star mark', save: 'Save note', rotate: 'Rotate',
+  backPage: 'Back', insertPage: 'Insert page', magwrite: 'MagWrite', rotate: 'Rotate',
 };
 
 /** Page actions through the plugin SDK. Returns null when done, or why it didn't work. */
 async function runPageAction(action: CustomButton['action']): Promise<string | null> {
-  if (action === 'save') {
-    const res: any = await PluginNoteAPI.saveCurrentNote();
-    return res && res.success === false ? sdkError(res) : null;
-  }
   const cur = await currentPage();
   if (!cur) return pageError;
-  if (action === 'star') {
-    // A small five-point star near the top right of the page (5 points of a pentagram plus the first again).
-    let width = screen.width, height = screen.height;
-    const sizeRes: any = await PluginFileAPI.getPageSize(cur.path, cur.page);
-    if (sizeRes?.success && sizeRes.result?.width > 0) {
-      width = sizeRes.result.width;
-      height = sizeRes.result.height;
-    }
-    const r = Math.round(Math.min(width, height) * 0.025);
-    const cx = Math.round(width * 0.9), cy = Math.round(height * 0.05);
-    const pts = [0, 2, 4, 1, 3, 0].map(k => {
-      const a = -Math.PI / 2 + (k * 2 * Math.PI) / 5;
-      return { x: Math.round(cx + r * Math.cos(a)), y: Math.round(cy + r * Math.sin(a)) };
-    });
-    const res: any = await PluginCommAPI.insertFiveStar(pts);
-    return !res?.success || res.result === false ? sdkError(res) : null;
+  notePage(cur.path, cur.page, true);
+  if (action === 'backPage') {
+    const h = pageHistory;
+    if (!h || h.path !== cur.path || h.prev === null) return 'No previous page yet.';
+    const res: any = await PluginCommAPI.jumpToPage(h.prev);
+    if (!res?.success || res.result === false) return sdkError(res);
+    notePage(cur.path, h.prev, true);
+    return null;
   }
+  if (action === 'insertPage') return insertPageAfter(cur);
   const totalRes: any = await PluginFileAPI.getNoteTotalPageNum(cur.path);
   const total = totalRes?.success && typeof totalRes.result === 'number' ? totalRes.result : -1;
-  if (action === 'addPage') {
-    const tpl: any = await PluginFileAPI.getNotePageTemplate(cur.path, cur.page);
-    const template = tpl?.success && typeof tpl.result === 'string' ? tpl.result : tpl?.result?.name ?? '';
-    const res: any = await PluginFileAPI.insertNotePage({ notePath: cur.path, page: cur.page + 1, template });
-    if (!res?.success || res.result === false) return sdkError(res);
-    const jump: any = await PluginCommAPI.jumpToPage(cur.page + 1);
-    return !jump?.success || jump.result === false ? `added, but couldn't open it (${sdkError(jump)})` : null;
-  }
   let to = cur.page;
   if (action === 'prevPage') to = cur.page - 1;
   else if (action === 'nextPage') to = cur.page + 1;
@@ -371,7 +367,80 @@ async function runPageAction(action: CustomButton['action']): Promise<string | n
   if (total > 0 && to >= total) return 'This is the last page.';
   if (to === cur.page) return null;
   const res: any = await PluginCommAPI.jumpToPage(to);
-  return !res?.success || res.result === false ? sdkError(res) : null;
+  if (!res?.success || res.result === false) return sdkError(res);
+  notePage(cur.path, to, true);
+  return null;
+}
+
+/**
+ * Insert page: save the note, add a page after this one with the same template (when it can be
+ * read), reload the note so NOTE shows it, and turn to it.
+ */
+async function insertPageAfter(cur: { path: string; page: number }): Promise<string | null> {
+  if (!(await ensureWrite())) return NO_PERMISSION;
+  await PluginNoteAPI.saveCurrentNote();
+  let template = '';
+  try {
+    const t: any = await PluginFileAPI.getNotePageTemplate(cur.path, cur.page);
+    if (t?.success && t.result?.name) template = t.result.name;
+  } catch {
+    // no template name: the insert call picks NOTE's default
+  }
+  const res: any = await PluginFileAPI.insertNotePage({ notePath: cur.path, page: cur.page + 1, template });
+  if (!res?.success || res.result === false) return sdkError(res);
+  await PluginCommAPI.reloadFile();
+  const j: any = await PluginCommAPI.jumpToPage(cur.page + 1);
+  if (!j?.success || j.result === false) return `the page was added, but turning to it failed (${sdkError(j)})`;
+  notePage(cur.path, cur.page + 1, true);
+  return null;
+}
+
+// ------------------------------------------------------------------ page history (Back)
+// NOTE doesn't tell plugins when the page turns, so while the toolbar shows and a custom button
+// is set to Back, the page is checked every second. A page counts as "the page you came from"
+// once you've stayed on it for a check (about a second); the toolbar's own page actions count at
+// once. Per note: another note starts fresh.
+
+let pageHistory: { path: string; page: number; prev: number | null } | null = null;
+let pendingPage: { path: string; page: number } | null = null;
+
+/** Record that `page` of `path` is showing. now: count it at once (the toolbar turned there). */
+function notePage(path: string, page: number, now: boolean) {
+  const h = pageHistory;
+  if (!h || h.path !== path) {
+    pageHistory = { path, page, prev: null };
+    pendingPage = null;
+    return;
+  }
+  if (h.page === page) {
+    pendingPage = null;
+    return;
+  }
+  if (!now && (!pendingPage || pendingPage.path !== path || pendingPage.page !== page)) {
+    pendingPage = { path, page }; // seen once: count it if it's still showing at the next check
+    return;
+  }
+  pageHistory = { path, page, prev: h.page };
+  pendingPage = null;
+}
+
+function backInUse(): boolean {
+  return (getSettings().customButtons ?? []).some(c => c.enabled && c.action === 'backPage');
+}
+
+async function checkPage() {
+  if (!backInUse()) return;
+  try {
+    const [pathRes, pageRes]: any[] = await Promise.all([
+      PluginCommAPI.getCurrentFilePath(),
+      PluginCommAPI.getCurrentPageNum(),
+    ]);
+    if (pathRes?.success && pathRes.result && pageRes?.success && typeof pageRes.result === 'number') {
+      notePage(pathRes.result, pageRes.result, false);
+    }
+  } catch {
+    // not in a note right now
+  }
 }
 
 function closeMenu() {
@@ -390,7 +459,7 @@ function showPenMenu() {
   const same = (f: PenState) =>
     f.type === p.type && f.color === p.color && snapWidth(f.type, f.width) === snapWidth(p.type, p.width);
   const entries: MenuEntry[] = [
-    { type: 'header', label: 'Favorites' },
+    { type: 'header', label: 'Favorites', note: "(toolbar only, not NOTE's saved pens)" },
     {
       type: 'favs',
       options: Array.from({ length: MAX_FAVORITES }, (_, i) => {
@@ -979,6 +1048,64 @@ let lastTap = { fingers: 0, at: 0 };
 
 let tapFingers = new Set<number>(); // finger counts whose double tap toggles the toolbar
 
+/** Test menu: sees every event of the screen-wide listener while it's open. */
+let testListener: ((ev: any) => void) | null = null;
+export function setTestListener(fn: ((ev: any) => void) | null) {
+  testListener = fn;
+}
+
+// Test menu recording of the screen-wide listener. It keeps going while you're in a note (JS timers
+// don't run then, so raw lines are sent in batches from the listener itself).
+let testRecording = false;
+let rawBuf: string[] = [];
+let rawSentAt = 0;
+let screenEvents = 0;
+export function setTestRecording(on: boolean) {
+  testRecording = on;
+  if (!on) flushRaw();
+}
+export function getScreenEventCount() {
+  return screenEvents;
+}
+function flushRaw() {
+  if (rawBuf.length) Toolbar.testRaw(rawBuf);
+  rawBuf = [];
+  rawSentAt = Date.now();
+}
+
+// ------------------------------------------------------------------ Capture (test bed)
+
+/**
+ * Capture: switch NOTE's tool. tool: pen, lasso, eraser, region, stroke, fav1-fav5, or a toolbar
+ * tool from before (null: the Pen). Returns the tool in use before, for "previous".
+ */
+export async function captureSelect(tool: string | null): Promise<ToolId | null> {
+  const before = activeTool;
+  const t = tool ?? 'pen';
+  if (t === 'pen' || t === 'lasso' || t === 'eraser' || t === 'custom1' || t === 'custom2') {
+    await selectTool(t);
+  } else if (t === 'region' || t === 'stroke') {
+    const e = eraserFor(t);
+    if (await Toolbar.setPen(e.type, e.width, e.color)) {
+      setActive('eraser');
+      toolbarToolInUse = true;
+    }
+  } else if (t.startsWith('fav')) {
+    const f = (getSettings().favorites ?? [])[Number(t.slice(3)) - 1];
+    if (!f) return before; // an empty favorite slot does nothing
+    const p = { type: f.type, width: snapWidth(f.type, f.width), color: f.color };
+    updateSettings({ lastPen: p });
+    Toolbar.setPenDisplay(sizeLabel(p.type, p.width), p.type, p.color);
+    await selectTool('pen');
+  }
+  return before;
+}
+
+/** Capture: back to a tool from before (null: the Pen). */
+export async function captureRestore(tool: ToolId | null): Promise<void> {
+  await selectTool(tool ?? 'pen');
+}
+
 function setFingerTaps(s: Settings) {
   tapFingers = new Set<number>();
   if (s.threeFingerToggle) tapFingers.add(3);
@@ -1009,6 +1136,18 @@ function listenToTouches() {
   if (!motionSub) {
     motionSub = PluginManager.registerMotionListener(1, {
       onMsg(ev: any) {
+        screenEvents++;
+        if (testRecording) {
+          try {
+            rawBuf.push(JSON.stringify(ev));
+          } catch {}
+          if (rawBuf.length >= 40 || Date.now() - rawSentAt > 250) flushRaw();
+        }
+        if (testListener) {
+          try {
+            testListener(ev);
+          } catch {}
+        }
         const action = (ev?.action ?? -1) & 0xff;
         if (action === 0) lastTouchAt = Date.now();
         if (tapFingers.size === 0 || ev?.toolType !== 1) return;
@@ -1066,7 +1205,13 @@ export async function startToolbar(): Promise<void> {
 
   // Keep the pen size label current while the toolbar is on screen.
   let pollTimer: ReturnType<typeof setInterval> | null = null;
+  let pageTimer: ReturnType<typeof setInterval> | null = null;
   onVisible(e => {
+    if (e.visible && !pageTimer) pageTimer = setInterval(() => void checkPage(), 1000);
+    else if (!e.visible && pageTimer) {
+      clearInterval(pageTimer);
+      pageTimer = null;
+    }
     if (e.visible) checkPermissionsOnce().catch(err => log('permission check failed', err));
     if (e.visible && !pollTimer) {
       readHostPen();

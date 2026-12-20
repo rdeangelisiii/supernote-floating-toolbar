@@ -62,7 +62,7 @@ public class ToolbarModule extends ReactContextBaseJavaModule {
     private WindowManager.LayoutParams menuParams;
 
     private boolean enabled;
-    private boolean noteInFront;
+    private volatile boolean noteInFront;
     private int sizeLevel = 1;
     private boolean showSettings = true;
     private int moveMode = ToolbarView.MOVE_DRAG;
@@ -73,10 +73,13 @@ public class ToolbarModule extends ReactContextBaseJavaModule {
     private int fixedShape = -1;
     /** Automatic uses the alternate shapes: wide diamond, Tetris and L/J instead of diamond, line and corner. */
     private boolean autoAlt = false;
+    private int autoTurn = 0; // Automatic: the middle shape's quarter turns
     /** The custom buttons as JS describes them (JSON list, see ToolbarView.setCustoms). */
     private String customsJson = "[]";
     /** Magnet: a toolbar released near an edge or corner clicks against it. */
     private boolean magnet = false;
+    private boolean topGap = false;  // keep TOP_GAP_MM between the toolbar and the top edge
+    private boolean dragTabOn = true; // a drag tab under the toolbar while it sits at the top
     /** The toolbar's current Automatic shape (ToolbarView.shapeOf), remembered with its position. */
     private int shape = ToolbarView.SHAPE_DIAMOND;
     /** Toolbar size when the drag started: the zones are judged by this box under the finger. */
@@ -150,8 +153,11 @@ public class ToolbarModule extends ReactContextBaseJavaModule {
         if (cfg.hasKey("shapeMode")) shapeMode = cfg.getInt("shapeMode");
         if (cfg.hasKey("fixedShape")) fixedShape = cfg.getInt("fixedShape");
         if (cfg.hasKey("autoAlt")) autoAlt = cfg.getBoolean("autoAlt");
+        if (cfg.hasKey("autoTurn")) autoTurn = cfg.getInt("autoTurn") & 3;
         if (cfg.hasKey("customs")) customsJson = cfg.getString("customs");
         if (cfg.hasKey("magnet")) magnet = cfg.getBoolean("magnet");
+        if (cfg.hasKey("topGap")) topGap = cfg.getBoolean("topGap");
+        if (cfg.hasKey("dragTab")) dragTabOn = cfg.getBoolean("dragTab");
         if (cfg.hasKey("shape")) shape = cfg.getInt("shape");
         penLabel = cfg.hasKey("penLabel") ? cfg.getString("penLabel") : penLabel;
         if (cfg.hasKey("penType")) penType = cfg.getInt("penType");
@@ -310,42 +316,282 @@ public class ToolbarModule extends ReactContextBaseJavaModule {
         prefs().edit().putString("json", json).apply();
     }
 
-    // ------------------------------------------------------------------ undo/redo capture (temporary)
+    // ------------------------------------------------------------------ Test menu
 
+    /**
+     * The Rotate custom button on Automatic. Middle of the screen: resolves "middle" (JS turns the
+     * shape). Along an edge: jumps to the opposite edge. In a corner: to the other corner on the
+     * same (top or bottom) edge. The shape follows the new spot as if dropped there.
+     */
     @ReactMethod
-    public void startCapture() {
-        Capture.start();
-    }
-
-    @ReactMethod
-    public void isCapturing(Promise p) {
-        p.resolve(Capture.isActive());
-    }
-
-    /** Resolves {lines: number of log lines, saved: path or error, matches: lines about undo/redo}. */
-    @ReactMethod
-    public void stopCapture(Promise p) {
-        new Thread(() -> {
-            try {
-                List<String> lines = Capture.stop();
-                String saved = Capture.save(lines);
-                com.facebook.react.bridge.WritableArray hits = Arguments.createArray();
-                for (String l : lines) {
-                    String low = l.toLowerCase(java.util.Locale.US);
-                    if ((low.contains("undo") || low.contains("redo") || low.contains("revoke")
-                            || low.contains("recover") || low.contains("gesture")) && hits.size() < 60) {
-                        hits.pushString(l);
-                    }
-                }
-                WritableMap m = Arguments.createMap();
-                m.putInt("lines", lines.size());
-                m.putString("saved", saved);
-                m.putArray("matches", hits);
-                p.resolve(m);
-            } catch (Exception e) {
-                p.reject("capture", e);
+    public void autoRotate(Promise p) {
+        main.post(() -> {
+            if (!toolbarAttached || toolbar == null) {
+                p.resolve("hidden");
+                return;
             }
-        }, "toolbar-capture").start();
+            int[] s = screenSize();
+            int zone = mm(EDGE_ZONE_MM);
+            Rect r = toolbarRect();
+            boolean left = r.left < zone, right = s[0] - r.right < zone;
+            boolean top = r.top < zone, bottom = s[1] - r.bottom < zone;
+            boolean side = left || right, end = top || bottom;
+            if (!side && !end) {
+                p.resolve("middle");
+                return;
+            }
+            int x = r.left, y = r.top;
+            if (side) x = s[0] - r.right;          // corner or side edge: mirror left <-> right
+            else y = s[1] - r.bottom;              // top or bottom edge: mirror top <-> bottom
+            closeMenu();
+            reshape(new Rect(x, y, x + r.width(), y + r.height()), true);
+            try {
+                wm().updateViewLayout(toolbar, toolbarParams);
+            } catch (Exception e) {
+                Log.w(TAG, "rotate move: " + e);
+            }
+            posX = toolbarParams.x;
+            posY = toolbarParams.y;
+            updateDisabledAreas();
+            WritableMap m = Arguments.createMap();
+            m.putInt("x", posX);
+            m.putInt("y", posY);
+            m.putInt("shape", shape);
+            emit("ftMoved", m);
+            p.resolve("moved");
+        });
+    }
+
+    @ReactMethod
+    public void testRecordStart() {
+        TestRecorder.start();
+        startWatching();
+        main.post(this::updateMonitor);
+    }
+
+    /** Stop recording and save; resolves with the file path (or "not saved (...)"). */
+    @ReactMethod
+    public void testRecordStop(Promise p) {
+        new Thread(() -> {
+            String r = TestRecorder.stopAndSave();
+            main.post(this::updateMonitor);
+            p.resolve(r);
+        }, "test-save").start();
+    }
+
+    /** When the running recording started (ms), or 0: the Test menu shows it again on return. */
+    @ReactMethod
+    public void testRecordState(Promise p) {
+        p.resolve((double) TestRecorder.startedAt());
+    }
+
+    // ------------------------------------------------------------------ Capture (test bed)
+    // A screen-wide input monitor for gestures (see CaptureMonitor); kept apart from the toolbar
+    // so it can move into its own plugin later. Runs while Capture is on, or while recording.
+
+    private boolean captureOn = false;
+    private CaptureMonitor capture;
+    private SideBarWatcher sideBar;
+    private java.util.Set<String> captureEnabled = new java.util.HashSet<>();
+
+    /** on: Capture on or off. enabled: comma-separated gesture ids set to do something. */
+    @ReactMethod
+    public void captureConfig(boolean on, String enabled) {
+        main.post(() -> {
+            captureOn = on;
+            captureEnabled = new java.util.HashSet<>(java.util.Arrays.asList(enabled.split(",")));
+            if (on) startWatching(); // knows when NOTE is in front, even with the toolbar off
+            updateMonitor();
+            if (capture != null) capture.enabled = captureEnabled;
+            if (on && sideBar == null) {
+                sideBar = new SideBarWatcher((g, words) -> {
+                    if (!captureOn || !noteInFront) return;
+                    WritableMap m = Arguments.createMap();
+                    m.putString("gesture", g);
+                    m.putString("words", words);
+                    emit("ftCapture", m);
+                });
+                sideBar.start();
+            } else if (!on && sideBar != null) {
+                sideBar.stop();
+                sideBar = null;
+            }
+            if (sideBar != null) sideBar.enabled = captureEnabled;
+        });
+    }
+
+    // ------------------------------------------------------------------ MagWrite
+    // The box itself is MagWriteWindow; the page picture and page changes are in src/magwrite.ts.
+
+    private MagWriteWindow magWin;
+    private volatile boolean magOn = false, magTwo = false, magThree = true;
+    private Rect magRect = null;
+
+    @ReactMethod
+    public void magConfig(boolean on, boolean two, boolean three) {
+        main.post(() -> {
+            magOn = on;
+            magTwo = two;
+            magThree = three;
+            if (!on && magWin != null && magWin.isOpen()) closeMag("turned off");
+            updateMonitor();
+        });
+    }
+
+    /** Where JS can write the page picture. */
+    @ReactMethod
+    public void magImagePath(Promise p) {
+        java.io.File d = ctx().getExternalCacheDir();
+        if (d == null) d = ctx().getCacheDir();
+        p.resolve(new java.io.File(d, "magwrite-page.png").getAbsolutePath());
+    }
+
+    @ReactMethod
+    public void magOpen(double cx, double cy, double size, double zoom, boolean regionErase, Promise p) {
+        main.post(() -> {
+            try {
+                if (magWin == null) magWin = new MagWriteWindow(ctx(), magListener);
+                magWin.open((int) cx, (int) cy, (int) size, (float) zoom, regionErase);
+                p.resolve(true);
+            } catch (Exception e) {
+                p.resolve("could not show the box: " + e);
+            }
+        });
+    }
+
+    @ReactMethod
+    public void magSetPage(String path, double pageW, double pageH) {
+        main.post(() -> {
+            if (magWin != null && magWin.isOpen()) magWin.setPage(path, (float) pageW, (float) pageH);
+        });
+    }
+
+    @ReactMethod
+    public void magClose() {
+        main.post(() -> closeMag(null));
+    }
+
+    @ReactMethod
+    public void magIsOpen(Promise p) {
+        main.post(() -> p.resolve(magWin != null && magWin.isOpen()));
+    }
+
+    private void closeMag(String why) {
+        boolean was = magWin != null && magWin.isOpen();
+        if (magWin != null) magWin.close();
+        magRect = null;
+        lastAreas = null;
+        if (toolbarAttached) updateDisabledAreas();
+        else areas.execute(HostPen::clearDisabledAreas);
+        if (was) {
+            WritableMap m = Arguments.createMap();
+            m.putString("kind", "closed");
+            m.putString("why", why == null ? "" : why);
+            emit("mwEvent", m);
+        }
+    }
+
+    private final MagWriteWindow.Listener magListener = new MagWriteWindow.Listener() {
+        private com.facebook.react.bridge.WritableArray arr(float[] v) {
+            com.facebook.react.bridge.WritableArray a = Arguments.createArray();
+            for (float f : v) a.pushDouble(f);
+            return a;
+        }
+
+        @Override
+        public void onStroke(float[] xyp) {
+            WritableMap m = Arguments.createMap();
+            m.putString("kind", "stroke");
+            m.putArray("points", arr(xyp));
+            emit("mwEvent", m);
+        }
+
+        @Override
+        public void onErase(float[] xy, boolean region) {
+            WritableMap m = Arguments.createMap();
+            m.putString("kind", "erase");
+            m.putArray("points", arr(xy));
+            m.putBoolean("region", region);
+            emit("mwEvent", m);
+        }
+
+        @Override
+        public void onCloseTapped() {
+            closeMag("closed");
+        }
+
+        @Override
+        public void onPrefs(float zoom, boolean regionErase) {
+            WritableMap m = Arguments.createMap();
+            m.putString("kind", "prefs");
+            m.putDouble("zoom", zoom);
+            m.putBoolean("region", regionErase);
+            emit("mwEvent", m);
+        }
+
+        @Override
+        public void onRect(Rect r) {
+            magRect = new Rect(r);
+            lastAreas = null;
+            updateDisabledAreas();
+        }
+    };
+
+    @ReactMethod
+    public void captureStats(Promise p) {
+        main.post(() -> p.resolve((capture != null ? capture.stats() : "Input monitor: off")
+                + "\nSide bar: " + (sideBar != null ? sideBar.status : "off")
+                + "\nToolbar touch area: " + ToolbarView.touchRegionStatus));
+    }
+
+    private void updateMonitor() {
+        boolean want = captureOn || magOn || TestRecorder.isActive();
+        if (want && capture == null) {
+            capture = new CaptureMonitor(ctx(), new CaptureMonitor.Listener() {
+                @Override
+                public void onGesture(String gesture, String words) {
+                    if (gesture.endsWith("Spread") || gesture.endsWith("Pinch")) {
+                        boolean two = gesture.startsWith("f2");
+                        if (magOn && noteInFront && (two ? magTwo : magThree)) {
+                            WritableMap g = Arguments.createMap();
+                            g.putString("gesture", gesture.endsWith("Spread") ? "open" : "close");
+                            String[] xy = words.split(",");
+                            g.putInt("x", xy.length == 2 ? Integer.parseInt(xy[0]) : -1);
+                            g.putInt("y", xy.length == 2 ? Integer.parseInt(xy[1]) : -1);
+                            emit("mwGesture", g);
+                        }
+                        return;
+                    }
+                    if (!captureOn) return;
+                    WritableMap m = Arguments.createMap();
+                    m.putString("gesture", gesture);
+                    m.putString("words", words);
+                    emit("ftCapture", m);
+                }
+
+                @Override
+                public boolean noteInFront() {
+                    return noteInFront;
+                }
+            });
+        }
+        if (capture == null) return;
+        capture.enabled = captureEnabled;
+        if (want && !capture.isRunning()) capture.start();
+        else if (!want && capture.isRunning()) capture.stop();
+    }
+
+    /** Raw lines from the screen-wide plugin listener (JS), for the recording. */
+    @ReactMethod
+    public void testRaw(com.facebook.react.bridge.ReadableArray lines) {
+        for (int i = 0; i < lines.size(); i++) TestRecorder.add("SCREEN", lines.getString(i));
+    }
+
+    @ReactMethod
+    public void testPadClear() {
+        main.post(() -> {
+            if (TestPadView.current != null) TestPadView.current.clear();
+        });
     }
 
     @ReactMethod
@@ -403,6 +649,7 @@ public class ToolbarModule extends ReactContextBaseJavaModule {
                     Log.i(TAG, "front: " + pkg + "/" + act);
                     main.post(() -> {
                         noteInFront = note;
+                        if (!note && magWin != null && magWin.isOpen()) closeMag("left NOTE");
                         frontPkg = fp;
                         frontActivity = fa;
                         syncVisibility();
@@ -437,14 +684,18 @@ public class ToolbarModule extends ReactContextBaseJavaModule {
     /** The shape settings last applied, to notice a turn or a switch of the Automatic rules. */
     private int appliedFixed = -2;
     private boolean appliedAlt = false;
+    private boolean appliedGap = false;
+    private int appliedTurn = 0;
 
     private void applyConfig() {
         if (toolbar == null) return;
         Rect before = toolbarAttached ? toolbarRect() : null;
         int oldShape = toolbar.shape();
-        boolean shapeSettingsChanged = fixedShape != appliedFixed || autoAlt != appliedAlt;
+        boolean shapeSettingsChanged = fixedShape != appliedFixed || autoAlt != appliedAlt || topGap != appliedGap || autoTurn != appliedTurn;
         appliedFixed = fixedShape;
         appliedAlt = autoAlt;
+        appliedGap = topGap;
+        appliedTurn = autoTurn;
         toolbar.setPenType(penType);
         toolbar.setPenColor(penColor);
         toolbar.setHoldForSettings(holdSettings);
@@ -453,6 +704,7 @@ public class ToolbarModule extends ReactContextBaseJavaModule {
         toolbar.setShape(fixedShape >= 0 ? fixedShape : shape);
         toolbar.configure(sizeLevel, showSettings, moveMode, penLabel);
         if (!toolbarAttached) return;
+        toolbar.setDragTab(dragTabOn && atTop(toolbarParams.y), atSide(toolbarParams.x));
         boolean resized = before.width() != toolbar.viewWidth() || before.height() != toolbar.viewHeight();
         if (posX != UNSET && (shapeSettingsChanged || resized || oldShape != toolbar.shape())) {
             // Turned, switched rules or changed size: choose the shape again for where it sits,
@@ -555,6 +807,10 @@ public class ToolbarModule extends ReactContextBaseJavaModule {
                         | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS, // may sit flush with the edge
                 PixelFormat.TRANSLUCENT);
         toolbarParams.gravity = Gravity.TOP | Gravity.START;
+        toolbar.setDragTab(dragTabOn && posY != UNSET && atTop(posY), posX != UNSET && atSide(posX));
+        boolean fill = topGap && posY != UNSET && posY <= mm(TOP_GAP_MM) - toolbar.edgeInset() + 1;
+        toolbar.setTopFill(fill ? mm(TOP_GAP_MM) : 0);
+        if (fill) posY = -toolbar.edgeInset();
         if (posY != UNSET && fixedShape < 0) toolbar.setTailUp(posY + toolbar.viewHeight() / 2 > screenSize()[1] / 2);
         placeToolbar(posX, posY);
         try {
@@ -591,6 +847,8 @@ public class ToolbarModule extends ReactContextBaseJavaModule {
     // release in a zone moves it flush against the edge(s): its outline touches the screen edge.
 
     private static final float EDGE_ZONE_MM = 15f;
+    /** "Space at the top": Supernote's pull-down menu opens on swipes that start at the very top. */
+    private static final float TOP_GAP_MM = 4f;
     private int toolbarDragX, toolbarDragY;
 
     private int mm(float v) {
@@ -609,6 +867,9 @@ public class ToolbarModule extends ReactContextBaseJavaModule {
     private void reshape(Rect r, boolean snap) {
         int[] s = screenSize();
         int zone = mm(EDGE_ZONE_MM);
+        // With the top fill showing, judge by the toolbar itself, below the fill.
+        int oldFill = toolbar.topFill();
+        if (oldFill > 0) r = new Rect(r.left, r.top + oldFill, r.right, r.bottom);
         boolean left = r.left < zone, right = s[0] - r.right < zone;
         boolean top = r.top < zone, bottom = s[1] - r.bottom < zone;
         int next = autoShape(left, right, top, bottom, s[1] >= s[0]);
@@ -621,17 +882,27 @@ public class ToolbarModule extends ReactContextBaseJavaModule {
         // A compact shape's tail of extra buttons points toward the middle of the screen (set on
         // release only, so it doesn't flip while dragging).
         if (snap && fixedShape < 0) toolbar.setTailUp(r.centerY() > s[1] / 2);
+        // The drag tab shows only at the top; decided on release, so it stays under the finger
+        // that is dragging it.
+        if (snap) toolbar.setDragTab(dragTabOn && top, left || right);
+        // Top fill: "Space at the top" on, and the toolbar against the top (the magnet, or dropped
+        // within the space).
+        int in0 = toolbar.edgeInset(), gapY = mm(TOP_GAP_MM) - in0;
+        if (snap) toolbar.setTopFill(topGap && top && (magnet || r.top <= gapY) ? mm(TOP_GAP_MM) : 0);
         toolbar.setShape(next);
-        int w = toolbar.viewWidth(), h = toolbar.viewHeight();
+        int fillNow = toolbar.topFill();
+        int w = toolbar.viewWidth(), h = toolbar.viewHeight() - fillNow; // h: the toolbar below any fill
         int x = left ? r.left : right ? r.right - w : r.centerX() - w / 2;
         int y = top ? r.top : bottom ? r.bottom - h : r.centerY() - h / 2;
         if (snap && magnet) {
             int in = toolbar.edgeInset(); // the window's clear border, so the outline itself touches
             if (left) x = -in;
             else if (right) x = s[0] - w + in;
-            if (top) y = -in;
+            if (top) y = -toolbar.topInset();
             else if (bottom) y = s[1] - h + in;
         }
+        // With the fill, x/y so far place the toolbar itself; the window starts the fill higher.
+        if (fillNow > 0) y = (snap ? Math.max(y, gapY) : y) - fillNow;
         placeToolbar(x, y);
     }
 
@@ -663,7 +934,7 @@ public class ToolbarModule extends ReactContextBaseJavaModule {
             return autoAlt ? ToolbarView.shapeOf(ToolbarView.FAM_TETRIS, top ? 2 : 0)
                     : ToolbarView.shapeOf(ToolbarView.FAM_LINE, 0);
         }
-        return ToolbarView.shapeOf(autoAlt ? ToolbarView.FAM_WIDE : ToolbarView.FAM_DIAMOND, 0);
+        return ToolbarView.shapeOf(autoAlt ? ToolbarView.FAM_WIDE : ToolbarView.FAM_DIAMOND, autoTurn);
     }
 
     /** Position the window at x/y (or the default spot), kept fully on screen. */
@@ -678,10 +949,24 @@ public class ToolbarModule extends ReactContextBaseJavaModule {
         // The window may hang over the screen edge by its clear border, so the outline can touch it.
         int in = toolbar.edgeInset();
         x = Math.max(-in, Math.min(s[0] - w + in, x));
-        y = Math.max(-in, Math.min(s[1] - h + in, y));
+        // At the top: the whole outline line stays on screen (topInset); with the bubble the
+        // window itself starts at the edge.
+        int minY = toolbar.topFill() > 0 ? -in : topGap ? mm(TOP_GAP_MM) - in : -toolbar.topInset();
+        y = Math.max(minY, Math.min(s[1] - h + in, y));
         toolbarParams.x = x;
         toolbarParams.y = y;
         toolbar.setWindowPosition(x, y);
+    }
+
+    /** A window at x is against the left or right edge (in a top corner, with atTop). */
+    private boolean atSide(int x) {
+        int zone = mm(EDGE_ZONE_MM), in = toolbar.edgeInset();
+        return x + in < zone || screenSize()[0] - (x + toolbar.viewWidth() - in) < zone;
+    }
+
+    /** A window at y is at the top of the screen (its outline within the top edge zone). */
+    private boolean atTop(int y) {
+        return y + toolbar.edgeInset() < mm(EDGE_ZONE_MM);
     }
 
     // ------------------------------------------------------------------ dragging (main thread)
@@ -738,12 +1023,20 @@ public class ToolbarModule extends ReactContextBaseJavaModule {
 
     /** Tell NOTE not to ink under the toolbar (and the open menu). */
     private void updateDisabledAreas() {
-        if (!toolbarAttached) return;
+        if (!toolbarAttached && magRect == null) return;
         final List<Rect> rects = new ArrayList<>();
+        if (magRect != null) rects.add(new Rect(magRect)); // MagWrite's box: always, while open
         // Only a stroke that starts on the toolbar or a panel is stopped: each area turns on while
         // the pen hovers over it, so a line drawn from the page keeps inking underneath.
-        if (penOverToolbar) rects.add(toolbarRect());
-        if (menu != null && penOverMenu) rects.add(new Rect(menuRect));
+        // One square per button (NOTE takes rectangles only), plus the tab and the top bubble, so
+        // the empty parts of the toolbar's window stay writable.
+        if (toolbarAttached && penOverToolbar) {
+            for (Rect r : toolbar.noInkRects()) {
+                r.offset(toolbarParams.x, toolbarParams.y);
+                rects.add(r);
+            }
+        }
+        if (toolbarAttached && menu != null && penOverMenu) rects.add(new Rect(menuRect));
         String key = rects.toString();
         if (key.equals(lastAreas)) return;
         lastAreas = key;
@@ -871,9 +1164,14 @@ public class ToolbarModule extends ReactContextBaseJavaModule {
     @Override
     public void invalidate() {
         watching = false;
+        main.post(() -> {
+            if (capture != null) capture.stop();
+            if (sideBar != null) sideBar.stop();
+        });
         if (hostLog != null) hostLog.stop();
         main.post(() -> {
             if (toolbarAttached) detachToolbar();
+            if (magWin != null) magWin.close();
         });
         super.invalidate();
     }

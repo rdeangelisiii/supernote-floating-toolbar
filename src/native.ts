@@ -1,5 +1,5 @@
 // Typed wrapper around the native FloatingToolbar module (android/.../ToolbarModule.java).
-import { NativeEventEmitter, NativeModules } from 'react-native';
+import { DeviceEventEmitter, NativeEventEmitter, NativeModules, requireNativeComponent, ViewStyle } from 'react-native';
 
 interface NativeToolbar {
   configure(cfg: {
@@ -10,7 +10,10 @@ interface NativeToolbar {
     shapeMode: number; // Automatic shape changes: 1 when released, 2 while dragging
     fixedShape: number; // a shape chosen in Settings (family * 4 + turn), or -1 for Automatic
     autoAlt: boolean; // Automatic uses the alternate shapes
+    autoTurn: number; // Automatic: the middle shape's quarter turns
     magnet: boolean; // a release near an edge or corner clicks against it
+    topGap: boolean; // keep a small space above the toolbar
+    dragTab: boolean; // drag tab under the toolbar while it's at the top
     shape: number; // the saved Automatic shape (family * 4 + turn), with x/y
     customs: string; // JSON list of the custom buttons turned on (see ToolbarView.setCustoms)
     penLabel: string;
@@ -29,23 +32,74 @@ interface NativeToolbar {
   openPluginPage(pluginId: string): Promise<string>;
   isEnabled(): Promise<boolean>;
   canDrawOverlays(): Promise<boolean>;
+  /** Rotate custom button on Automatic: 'middle' (JS turns it) or 'moved' (to the opposite edge/corner). */
+  autoRotate(): Promise<string>;
   setPen(type: number, width: number, color: number): Promise<boolean>;
   showMenu(json: string): void;
   hideMenu(): void;
   getPrefs(): Promise<string | null>;
   setPrefs(json: string): void;
-  /** Temporary undo/redo research: record the system log between start and stop. Read-only. */
-  startCapture(): void;
-  isCapturing(): Promise<boolean>;
-  stopCapture(): Promise<{ lines: number; saved: string; matches: string[] }>;
   /** Pen hover events the toolbar has seen, for Diagnostics. */
   hoverStats(): Promise<{ events: number; near: boolean; fast?: string }>;
+  /** Test menu: record raw events and the system log, then save to EXPORT. */
+  testRecordStart(): void;
+  testRecordStop(): Promise<string>;
+  testRaw(lines: string[]): void;
+  testPadClear(): void;
+  testRecordState(): Promise<number>;
+  /** Capture: start/stop the screen-wide input monitor; waitForDouble delays single clicks. */
+  captureConfig(on: boolean, enabled: string): void;
+  captureStats(): Promise<string>;
   deviceInfo(): Promise<{ model: string; board: string; density: number; width: number; height: number }>;
+  /** MagWrite (src/magwrite.ts): gestures on/off, the box, its page picture. */
+  magConfig(on: boolean, two: boolean, three: boolean): void;
+  magImagePath(): Promise<string>;
+  magOpen(cx: number, cy: number, size: number, zoom: number, regionErase: boolean): Promise<true | string>;
+  magSetPage(path: string, pageW: number, pageH: number): void;
+  magClose(): void;
+  magIsOpen(): Promise<boolean>;
 }
 
 export const Toolbar: NativeToolbar = NativeModules.FloatingToolbar;
 
 const emitter = new NativeEventEmitter(NativeModules.FloatingToolbar);
+
+/** The Test menu's pad (android/.../TestPadView.java). */
+export const TestPad = requireNativeComponent<{ style?: ViewStyle }>('FTTestPad');
+
+export interface TestLine {
+  t: number;
+  text: string;
+  cat: 'pen' | 'finger' | 'button' | 'proximity' | 'unknown' | 'screen';
+  unknown: boolean;
+  count?: number;
+}
+
+export type MagEvent =
+  | { kind: 'stroke'; points: number[] }
+  | { kind: 'erase'; points: number[]; region: boolean }
+  | { kind: 'prefs'; zoom: number; region: boolean }
+  | { kind: 'closed'; why: string };
+
+/** MagWrite: something happened in the box. */
+export function onMagEvent(cb: (e: MagEvent) => void) {
+  return emitter.addListener('mwEvent', cb);
+}
+
+/** MagWrite: a spread (open) or pinch (close), x/y its centre on screen. */
+export function onMagGesture(cb: (e: { gesture: 'open' | 'close'; x: number; y: number }) => void) {
+  return emitter.addListener('mwGesture', cb);
+}
+
+/** Capture: a screen-wide gesture (arriveHeld, click, doubleClick, fingerTriple, away). */
+export function onCapture(cb: (e: { gesture: string; words: string }) => void) {
+  return emitter.addListener('ftCapture', cb);
+}
+
+/** What the test pad saw, in words, at most every 200 ms. */
+export function onTestEvent(cb: (e: { status?: string; lines?: TestLine[] }) => void) {
+  return DeviceEventEmitter.addListener('ftTest', cb);
+}
 
 export type ButtonId = 'pen' | 'lasso' | 'eraser' | 'settings' | 'settingsHold' | 'custom1' | 'custom2';
 
@@ -84,7 +138,7 @@ export function onHostTool(cb: (e: HostToolEvent) => void) {
 
 /** Menu entries for Toolbar.showMenu (see OptionMenu.java). */
 export type MenuEntry =
-  | { type: 'header'; label: string }
+  | { type: 'header'; label: string; note?: string }
   | { type: 'note'; label: string }
   | { type: 'stroke'; mm: number; color: number; minusId: string; plusId: string; taper?: boolean }
   | { type: 'item'; id: string; label: string; checked?: boolean; enabled?: boolean }
