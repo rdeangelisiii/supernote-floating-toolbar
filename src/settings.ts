@@ -32,7 +32,8 @@ export interface Settings {
   fourFingerToggle: boolean;
   moveMode: 'drag' | 'longPress' | 'locked'; // how a finger moves the toolbar
   hideDuringSettings: boolean; // hide the toolbar while this Settings screen is open
-  eraseAllMode: 'undoable' | 'direct'; // Erase All through the lasso (undoable) or by number
+  eraseAllMode: 'undoable' | 'hidden' | 'direct'; // Erase All: the lasso (undoable), the lasso hidden, or by number
+  eraseBackup: 'off' | 'memory' | 'file'; // keep a copy of the page before Erase All, for Restore page
   x: number; // -1 = default spot
   y: number;
   lastPen: PenState | null;
@@ -59,15 +60,19 @@ export interface Settings {
   shapeMode: 'released' | 'live'; // Automatic: change when released, or while dragging
   magnet: boolean; // a toolbar released near an edge or corner clicks against it
   topGap: boolean; // keep a small space above the toolbar (so drags don't open Supernote's menu)
-  dragTab: boolean; // a drag tab under the toolbar while it sits at the top
+  dragTab: boolean; // a pull tab under the toolbar while it sits at the top
+  pullTab: boolean; // the pull tab always showing (toward the middle of the screen)
   shape: number; // Automatic: its shape where it was left (native family * 4 + turn)
-  customButtons: CustomButton[]; // the two user-set buttons
+  customButtons: CustomButton[]; // the three user-set buttons
+  /** User design: per number of buttons ('3'..'7'), [x, y] for each button (Pen, Lasso, Eraser, Settings, customs), in button steps. */
+  userDesign: Record<string, [number, number][]>;
+  userMagnet: boolean; // User design editor: buttons click into place touching another, 16 directions
 }
 
 /** What a custom button does when tapped. */
 export type CustomAction =
   | 'eraser' | 'favorite'
-  | 'prevPage' | 'nextPage' | 'firstPage' | 'lastPage' | 'backPage' | 'insertPage' | 'magwrite'
+  | 'prevPage' | 'nextPage' | 'firstPage' | 'lastPage' | 'backPage' | 'insertPage' | 'insert' | 'magwrite'
   | 'rotate';
 
 export interface CustomButton {
@@ -101,6 +106,7 @@ export const SHAPE_FAMILIES = {
   l: 5, // the Pen at the end of the long arm
   j: 6, // the Pen at the end of the short arm
   tetris: 7, // pointing up, right, down, left
+  user: 8, // User design: the user's own arrangement for each number of buttons
 } as const;
 export type ShapeChoice = 'auto' | keyof typeof SHAPE_FAMILIES;
 
@@ -131,6 +137,7 @@ export const DEFAULTS: Settings = {
   moveMode: 'drag',
   hideDuringSettings: false,
   eraseAllMode: 'undoable',
+  eraseBackup: 'off',
   x: -1,
   y: -1,
   lastPen: null,
@@ -156,8 +163,11 @@ export const DEFAULTS: Settings = {
   magnet: false,
   topGap: false,
   dragTab: true,
+  pullTab: false,
   shape: 0,
-  customButtons: [{ ...DEFAULT_CUSTOM }, { ...DEFAULT_CUSTOM }],
+  customButtons: [{ ...DEFAULT_CUSTOM }, { ...DEFAULT_CUSTOM }, { ...DEFAULT_CUSTOM }],
+  userDesign: {},
+  userMagnet: true,
 };
 
 let current: Settings = { ...DEFAULTS };
@@ -193,7 +203,7 @@ export async function loadSettings(): Promise<Settings> {
       }
       if (current.shapeChoice !== 'auto' && !(current.shapeChoice in SHAPE_FAMILIES)) current.shapeChoice = 'auto';
       const cb = Array.isArray(current.customButtons) ? current.customButtons : [];
-      current.customButtons = [0, 1].map(i => migrateCustom({ ...DEFAULT_CUSTOM, ...(cb[i] ?? {}) }, current.favorites));
+      current.customButtons = [0, 1, 2].map(i => migrateCustom({ ...DEFAULT_CUSTOM, ...(cb[i] ?? {}) }, current.favorites));
       void strokesUnderToolbar;
       void activeFavorite;
     }

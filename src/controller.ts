@@ -1,6 +1,7 @@
 // What the toolbar buttons do. Runs in the plugin's background JS runtime.
-import { toggleMagWrite } from './magwrite';
-import { pagePicture, templatePicture } from './pictures';
+import { magToolChanged, toggleMagWrite } from './magwrite';
+import { pagePicture, pluginFolder, templatePicture } from './pictures';
+import { insertDiag, runInsert } from './insert';
 import { PluginCommAPI, PluginFileAPI, PluginManager, PluginNoteAPI } from 'sn-plugin-lib';
 import {
   Toolbar,
@@ -51,7 +52,8 @@ const FILE_READ = 'plugin.permission.FILE:READ';
 const FILE_WRITE = 'plugin.permission.FILE:WRITE';
 
 /** A tool button: Pen, Lasso, Eraser, or a custom button set to a pen, eraser or favorite. */
-type ToolId = Tool | 'custom1' | 'custom2';
+type ToolId = Tool | CustomId;
+type CustomId = 'custom1' | 'custom2' | 'custom3';
 let activeTool: ToolId | null = null;
 
 /** Remember the tool in use and ring its button. */
@@ -59,6 +61,7 @@ function setActive(tool: ToolId | null) {
   if (tool === activeTool) return;
   activeTool = tool;
   Toolbar.setActiveTool(tool ?? '');
+  magToolChanged(tool);
 }
 let openMenu: 'pen' | 'lasso' | 'eraser' | 'eraseConfirm' | 'note' | null = null;
 let shown = false; // what the user asked for: toolbar on or off
@@ -68,6 +71,7 @@ export function setSettingsOpen(open: boolean) {
   // Closing Settings brings NOTE back, and NOTE then re-sends its own tool: don't follow that.
   if (settingsOpen && !open) refreshUntil = Date.now() + REFRESH_WINDOW_MS;
   settingsOpen = open;
+  Toolbar.setSettingsInkBlock(open);
   applyVisibility();
 }
 
@@ -104,8 +108,10 @@ function pushConfig(s: Settings = getSettings()) {
     magnet: s.magnet,
     topGap: s.topGap,
     dragTab: s.dragTab,
+    pullTab: !!s.pullTab,
     shape: s.shape,
     customs: customsForToolbar(s),
+    userDesign: JSON.stringify(s.userDesign ?? {}),
     penLabel: sizeLabel(p.type, p.width),
     penType: p.type,
     penColor: p.color,
@@ -244,16 +250,16 @@ function eraserFor(mode: 'spot' | 'stroke' | 'region') {
 }
 
 // ------------------------------------------------------------------ custom buttons
-// Two buttons the user sets up in Settings. A pen, eraser or favorite button selects that tool
+// Three buttons the user sets up in Settings. A pen, eraser or favorite button selects that tool
 // (and gets the ring, like Pen/Lasso/Eraser); the others run an action at once. They have no
 // options panel.
 
-function customOf(id: 'custom1' | 'custom2'): CustomButton | undefined {
-  return getSettings().customButtons?.[id === 'custom1' ? 0 : 1];
+function customOf(id: CustomId): CustomButton | undefined {
+  return getSettings().customButtons?.[Number(id.slice(6)) - 1];
 }
 
 /** Pen-service values for a custom button that selects a tool, or null (not a tool, or empty). */
-function customTool(id: 'custom1' | 'custom2') {
+function customTool(id: CustomId) {
   const c = customOf(id);
   if (!c) return null;
   if (c.action === 'eraser') return eraserFor(c.eraser);
@@ -272,7 +278,7 @@ function customsForToolbar(s: Settings): string {
   };
   const list = (s.customButtons ?? []).flatMap<Record<string, unknown>>((c, i) => {
     if (!c.enabled) return [];
-    const base = { id: i === 0 ? 'custom1' : 'custom2' };
+    const base = { id: `custom${i + 1}` };
     if (c.action === 'favorite') {
       const p = (s.favorites ?? [])[c.slot];
       if (!p) return [{ ...base, icon: 'text', text: `\u2606${c.slot + 1}` }]; // empty favorite slot
@@ -282,6 +288,7 @@ function customsForToolbar(s: Settings): string {
     if (c.action === 'rotate') return [{ ...base, icon: 'rotate' }];
     if (c.action === 'backPage') return [{ ...base, icon: 'back' }];
     if (c.action === 'insertPage') return [{ ...base, icon: 'insert' }];
+    if (c.action === 'insert') return [{ ...base, icon: 'tray' }];
     if (c.action === 'magwrite') return [{ ...base, icon: 'magnify' }];
     return [{ ...base, icon: 'text', text: symbols[c.action] ?? '?' }];
   });
@@ -294,7 +301,7 @@ function showNote(text: string) {
   openMenu = 'note';
 }
 
-async function onCustom(id: 'custom1' | 'custom2'): Promise<void> {
+async function onCustom(id: CustomId): Promise<void> {
   const c = customOf(id);
   if (!c?.enabled) return;
   if (c.action === 'eraser' || c.action === 'favorite') {
@@ -313,6 +320,18 @@ async function onCustom(id: 'custom1' | 'custom2'): Promise<void> {
     }
     const why = await toggleMagWrite();
     if (why) showNote(why);
+    return;
+  }
+  if (c.action === 'insert') {
+    closeMenu();
+    let why: string | null;
+    try {
+      why = await runInsert(screen);
+    } catch (e) {
+      why = String(e instanceof Error ? e.message : e);
+    }
+    actionDiag.custom = `insert: ${insertDiag.last}`;
+    if (why) showNote(`Insert didn't work: ${why}`);
     return;
   }
   if (c.action === 'rotate') {
@@ -337,7 +356,7 @@ async function onCustom(id: 'custom1' | 'custom2'): Promise<void> {
 
 const ACTION_NAMES: Record<string, string> = {
   prevPage: 'Previous page', nextPage: 'Next page', firstPage: 'First page', lastPage: 'Last page',
-  backPage: 'Back', insertPage: 'Insert page', magwrite: 'MagWrite', rotate: 'Rotate',
+  backPage: 'Back', insertPage: 'Insert page', insert: 'Insert', magwrite: 'MagWrite', rotate: 'Rotate',
 };
 
 /** Page actions through the plugin SDK. Returns null when done, or why it didn't work. */
@@ -627,17 +646,123 @@ function showLassoMenu() {
   openMenu = 'lasso';
 }
 
-function showEraserMenu() {
+function showEraserMenu(restore = false) {
   const mode = getSettings().eraserMode;
   showMenu([
     { type: 'item', id: 'spot', label: 'Spot Eraser', checked: mode === 'spot' },
     { type: 'item', id: 'stroke', label: 'Stroke Eraser', checked: mode === 'stroke' },
     { type: 'item', id: 'region', label: 'Region Eraser', checked: mode === 'region' },
     { type: 'item', id: 'eraseAll', label: 'Erase All' },
+    ...(restore ? [{ type: 'item' as const, id: 'restorePage', label: 'Restore page' }] : []),
     ...(eraserNote ? [{ type: 'note' as const, label: eraserNote }] : []),
   ]);
   eraserNote = '';
   openMenu = 'eraser';
+  // Restore page shows once a backup of this page is found (checked after the panel opens).
+  if (!restore) {
+    void (async () => {
+      const cur = await currentPage();
+      if (cur && openMenu === 'eraser' && (await backupFor(cur))) showEraserMenu(true);
+    })();
+  }
+}
+
+// ------------------------------------------------------------------ Erase All backup (Restore page)
+// Before Erase All, the page can be kept: in memory (the page's elements as read from the note)
+// or as a hidden copy of the whole note file in the plugin's own folder. Restore page puts the
+// kept elements back. One backup per page: the last Erase All of it.
+
+const memoryBackups = new Map<string, any[]>();
+const pageKey = (cur: { path: string; page: number }) => `${cur.path}#${cur.page}`;
+
+/** Where the backup file of a page goes ('' if the plugin's folder is unknown). */
+async function backupFile(cur: { path: string; page: number }): Promise<string> {
+  const dir = await pluginFolder();
+  if (!dir) return '';
+  let h = 0;
+  for (let i = 0; i < cur.path.length; i++) h = (h * 31 + cur.path.charCodeAt(i)) | 0;
+  const name = cur.path.split('/').pop()!.replace(/\.note$/i, '').replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 40);
+  return Toolbar.picturePath(`${dir}/backups`, `${name}-${(h >>> 0).toString(16)}-p${cur.page}.note`);
+}
+
+/** 'memory', 'file' or null: the backup that exists for this page. */
+async function backupFor(cur: { path: string; page: number }): Promise<'memory' | 'file' | null> {
+  if (memoryBackups.has(pageKey(cur))) return 'memory';
+  const f = await backupFile(cur);
+  return f && (await Toolbar.fileExists(f)) ? 'file' : null;
+}
+
+/** Keep the page before Erase All (as set in Settings). Returns why it couldn't, or null. */
+async function backUpPage(cur: { path: string; page: number }): Promise<string | null> {
+  const how = getSettings().eraseBackup ?? 'off';
+  if (how === 'off') return null;
+  await PluginNoteAPI.saveCurrentNote();
+  if (how === 'memory') {
+    if (!(await ensureRead())) return 'no permission to read the page';
+    const res: any = await PluginFileAPI.getElements(cur.page, cur.path);
+    if (!res?.success || !Array.isArray(res.result)) return `reading the page failed (${sdkError(res)})`;
+    memoryBackups.set(pageKey(cur), res.result);
+    return null;
+  }
+  const f = await backupFile(cur);
+  if (!f) return "the plugin's folder isn't known";
+  if (!(await Toolbar.copyFile(cur.path, f))) return "the note couldn't be copied";
+  memoryBackups.delete(pageKey(cur)); // the file is the newer backup
+  return null;
+}
+
+/** Restore page: put the kept elements back on the page. */
+async function restorePage(): Promise<string | null> {
+  const cur = await currentPage();
+  if (!cur) return pageError;
+  const which = await backupFor(cur);
+  if (!which) return 'No backup of this page.';
+  let elements: any[] = [];
+  if (which === 'memory') {
+    elements = memoryBackups.get(pageKey(cur)) ?? [];
+  } else {
+    const f = await backupFile(cur);
+    const res: any = await PluginFileAPI.getElements(cur.page, f);
+    if (!res?.success || !Array.isArray(res.result)) return `reading the backup failed (${sdkError(res)})`;
+    elements = res.result;
+  }
+  if (elements.length === 0) return 'The backup of this page is empty.';
+  if (!(await ensureWrite())) return NO_PERMISSION;
+  // One insert per layer; if a layer's insert is refused, its elements go one at a time.
+  const byLayer = new Map<number, any[]>();
+  for (const e of elements) {
+    const l = typeof e?.layerNum === 'number' ? e.layerNum : 0;
+    if (!byLayer.has(l)) byLayer.set(l, []);
+    byLayer.get(l)!.push(e);
+  }
+  let put = 0, failed = 0, lastErr = '';
+  for (const [layer, list] of byLayer) {
+    const res: any = await PluginCommAPI.insertPageElements(list, cur.page, layer);
+    if (res?.success && res.result !== false) {
+      put += list.length;
+      continue;
+    }
+    lastErr = sdkError(res);
+    for (const e of list) {
+      const one: any = await PluginCommAPI.insertPageElements([e], cur.page, layer);
+      if (one?.success && one.result !== false) put++;
+      else {
+        failed++;
+        lastErr = sdkError(one);
+      }
+    }
+  }
+  log('restore page', which, put, failed, lastErr);
+  actionDiag.restore = `${which}: put back ${put}, failed ${failed}${failed ? ` (${lastErr})` : ''}`;
+  if (put === 0) return `nothing could be put back (${lastErr})`;
+  if (which === 'memory') memoryBackups.delete(pageKey(cur));
+  try {
+    await PluginCommAPI.reloadFile();
+    await PluginCommAPI.jumpToPage(cur.page);
+  } catch {
+    // shown at the next redraw
+  }
+  return failed ? `Put back ${put}; ${failed} couldn't be (${lastErr}).` : null;
 }
 
 // ------------------------------------------------------------------ lasso helpers (Erase All, Select All)
@@ -803,6 +928,7 @@ const actionDiag = {
   custom: 'not used yet',
   selectAll: 'not used yet',
   eraseAll: 'not used yet',
+  restore: 'not used yet',
   permission: 'not asked yet',
   writePermission: 'not asked yet',
 };
@@ -868,6 +994,11 @@ async function selectAll(): Promise<string | null> {
  */
 async function eraseAll(): Promise<string | null> {
   eraseAllRoute = '';
+  const here = await currentPage();
+  if (here && (getSettings().eraseBackup ?? 'off') !== 'off') {
+    const why = await backUpPage(here);
+    if (why) return `the backup failed (${why}), so nothing was erased`;
+  }
   // "Undoable" (default): select the whole page and use the lasso's delete, which NOTE records in
   // its undo history. With pictures or text boxes on the page, only the handwriting is deleted, by
   // number, which can't be undone.
@@ -911,6 +1042,8 @@ async function eraseAllByLasso(): Promise<string | null> {
     const rect = { left: 0, top: 0, right: Math.max(1, screen.width), bottom: Math.max(1, screen.height) };
     const sel: any = await PluginCommAPI.lassoElements(rect);
     if (!sel?.success || sel.result === false) return `NOTE refused the lasso (${sdkError(sel)}).`;
+    // "Undoable, hidden": hide the selection box at once, to shorten the flash.
+    if (getSettings().eraseAllMode === 'hidden') await PluginCommAPI.setLassoBoxState(1);
     const res: any = await PluginCommAPI.getLassoElementTypeCounts();
     const counts = res?.success ? res.result : null;
     const total = counts ? Object.values(counts).reduce<number>((a, v) => a + (typeof v === 'number' ? v : 0), 0) : 0;
@@ -921,7 +1054,7 @@ async function eraseAllByLasso(): Promise<string | null> {
     // Everything selected, deleted the way NOTE's lasso deletes: NOTE's undo brings it back.
     const del: any = await PluginCommAPI.deleteLassoElements();
     if (!del?.success || del.result === false) throw new Error(`delete refused: ${sdkError(del)}`);
-    eraseAllRoute = 'with the lasso (undoable)';
+    eraseAllRoute = getSettings().eraseAllMode === 'hidden' ? 'with the hidden lasso (undoable)' : 'with the lasso (undoable)';
     return null;
   } catch (e) {
     return String(e instanceof Error ? e.message : e);
@@ -940,7 +1073,7 @@ async function onButton(button: ButtonId): Promise<void> {
     }
     return;
   }
-  if (button === 'custom1' || button === 'custom2') {
+  if (button === 'custom1' || button === 'custom2' || button === 'custom3') {
     closeMenu();
     await onCustom(button);
     return;
@@ -1046,6 +1179,20 @@ async function onMenuOption(id: string): Promise<void> {
     case 'eraseAll':
       await showEraseConfirm();
       return;
+    case 'restorePage': {
+      closeMenu();
+      let why: string | null;
+      try {
+        why = await restorePage();
+      } catch (e) {
+        why = `it failed: ${String(e)}`;
+      }
+      if (why) {
+        eraserNote = why.startsWith('Put back') || why.startsWith('No backup') ? why : `Restore page didn't work: ${why}`;
+        showEraserMenu();
+      }
+      return;
+    }
     case 'eraseAllYes': {
       closeMenu();
       let why: string | null;
@@ -1125,7 +1272,7 @@ function flushRaw() {
 export async function captureSelect(tool: string | null): Promise<ToolId | null> {
   const before = activeTool;
   const t = tool ?? 'pen';
-  if (t === 'pen' || t === 'lasso' || t === 'eraser' || t === 'custom1' || t === 'custom2') {
+  if (t === 'pen' || t === 'lasso' || t === 'eraser' || t === 'custom1' || t === 'custom2' || t === 'custom3') {
     await selectTool(t);
   } else if (t === 'region' || t === 'stroke') {
     const e = eraserFor(t);

@@ -90,9 +90,9 @@ Settings, in groups:
   the very top, so a quick drag on a toolbar touching the top edge can open it. Space at the top
   (off by default) keeps a 4 mm gap above the toolbar, which makes it less likely; a thin
   see-through bubble outline sits in the gap along the top edge (looks only: touches there do
-  nothing). Drag tab at the
+  nothing). Pull tab at the
   top (on by default) hangs a small tab, one button wide, with a four-way arrow under the toolbar while it's at the
-  top (under its middle along the top edge, under its lowest button in a top corner); drag the tab
+  top (under its middle along the top edge, under its lowest button in a top corner); drag the pull tab
   to move it. With both off, hold the toolbar a moment and drag slowly.
 - **Test menu** (third tab, for development): a pad that describes pen taps, drawing, finger taps
   and drags, hovering and stylus button changes in plain words (unknown events marked "?"), with

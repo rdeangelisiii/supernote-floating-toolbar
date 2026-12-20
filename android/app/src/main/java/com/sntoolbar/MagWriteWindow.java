@@ -24,11 +24,12 @@ import java.util.ArrayList;
 import java.util.List;
 
 /**
- * MagWrite: a box that shows the page under it magnified (like a magnifying glass). Writing in
- * the box is shrunk and added to the page; erasing in it removes the page's strokes it touches
- * (or, for the region eraser, those inside the loop). The page picture and the page changes are
- * handled in JS (src/magwrite.ts); this class only draws the box and reports strokes, in page
- * pixels.
+ * MagWrite: a box that shows the page under it magnified (like a magnifying glass). It follows
+ * the tool selected (on the toolbar or in NOTE): with a pen, writing in the box is shrunk and
+ * added to the page; with an eraser it removes the page's strokes it touches (or, for the region
+ * eraser, those inside the loop); with the lasso, a loop selects a rectangle around it. The bar
+ * (move, zoom, close) is along the bottom. The page picture and the page changes are handled in
+ * JS (src/magwrite.ts); this class only draws the box and reports strokes, in page pixels.
  *
  * Kept on its own (no toolbar code), so it can move to a separate plugin later.
  */
@@ -40,9 +41,11 @@ final class MagWriteWindow extends View {
         void onStroke(float[] xyp);
         /** An eraser path in page pixels (x, y pairs). region: a loop (erase what's inside). */
         void onErase(float[] xy, boolean region);
+        /** A lasso loop in page pixels (x, y pairs). */
+        void onLasso(float[] xy);
         /** The ✕ button. */
         void onCloseTapped();
-        /** The zoom or erase mode changed (to remember). */
+        /** The zoom changed (to remember). */
         void onPrefs(float zoom, boolean regionErase);
         /** The box was dragged to a new place (NOTE may need a redraw under the old place). */
         void onMoved();
@@ -51,7 +54,8 @@ final class MagWriteWindow extends View {
     }
 
     static final float[] ZOOMS = {1.5f, 2f, 3f, 4f};
-    private static final long LONG_MS = 600;
+    /** How far the box's eraser reaches from its path, in mm on the page (JS uses the same). */
+    static final float ERASE_REACH_MM = 1.5f;
 
     private Listener listener; // set in the constructor (not final: a field lambda reads it)
     private final WindowManager wm;
@@ -63,14 +67,18 @@ final class MagWriteWindow extends View {
 
     private int boxW, boxH, barH;
     private float zoom = 2f;
-    private boolean eraseButton = false;   // ⌫ chosen on the bar
-    private boolean regionErase = false;   // erase mode: region (loop) or stroke
+    static final int MODE_PEN = 0, MODE_ERASE = 1, MODE_REGION = 2, MODE_LASSO = 3;
+    private int mode = MODE_PEN;           // the tool selected (sent from JS)
+    private boolean regionErase = false;   // kept for the prefs event only
     private Bitmap page;                    // the page picture
     private float pageW, pageH;             // page size in page pixels
     private float k = 1;                    // page pixels per screen pixel
 
     /** Strokes written since the last page picture, in screen pixels (drawn until it refreshes). */
     private final List<float[]> pending = new ArrayList<>();
+    /** Each pending stroke's width (screen px, unzoomed) and color: the pen it was written with. */
+    private final List<float[]> pendingPen = new ArrayList<>();
+    private final List<Integer> pendingColor = new ArrayList<>();
     /** Each pending stroke's number (1, 2, 3, ... since the box opened). */
     private final List<Integer> pendingNo = new ArrayList<>();
     private int strokeNo = 0;
@@ -79,10 +87,11 @@ final class MagWriteWindow extends View {
     private int penArgb = 0xFF000000;
     private final List<Float> cur = new ArrayList<>(); // the stroke being drawn (screen x, y)
     private boolean drawing = false, erasing = false;
+    private int strokeMode = MODE_PEN; // the mode of the stroke being drawn
     private final List<Float> curP = new ArrayList<>(); // pressures
 
     private final Paint white = new Paint(), line = new Paint(Paint.ANTI_ALIAS_FLAG), ink = new Paint(Paint.ANTI_ALIAS_FLAG),
-            dash = new Paint(Paint.ANTI_ALIAS_FLAG), text = new Paint(Paint.ANTI_ALIAS_FLAG), bmp = new Paint(Paint.FILTER_BITMAP_FLAG);
+            dash = new Paint(Paint.ANTI_ALIAS_FLAG), rub = new Paint(Paint.ANTI_ALIAS_FLAG), text = new Paint(Paint.ANTI_ALIAS_FLAG), bmp = new Paint(Paint.FILTER_BITMAP_FLAG);
 
     MagWriteWindow(Context ctx, Listener listener) {
         super(ctx);
@@ -105,6 +114,11 @@ final class MagWriteWindow extends View {
         dash.setStyle(Paint.Style.STROKE);
         dash.setStrokeWidth(1.5f * dp);
         dash.setPathEffect(new DashPathEffect(new float[]{6 * dp, 4 * dp}, 0));
+        // The eraser's path: a wide grey band, like an eraser (not a lasso's dashes).
+        rub.setColor(0xFFAAAAAA);
+        rub.setStyle(Paint.Style.STROKE);
+        rub.setStrokeCap(Paint.Cap.ROUND);
+        rub.setStrokeJoin(Paint.Join.ROUND);
         text.setColor(0xFF000000);
         text.setTextAlign(Paint.Align.CENTER);
         text.setTextSize(15 * dp);
@@ -141,7 +155,6 @@ final class MagWriteWindow extends View {
         boxH = Math.round(screenH * hf[size]) + barH;
         this.zoom = zoom > 1 ? zoom : 2f;
         this.regionErase = regionErase;
-        eraseButton = false;
         if (cx < 0 || cy < 0) {
             cx = screenW / 2;
             cy = Math.round(screenH * 0.4f);
@@ -167,9 +180,17 @@ final class MagWriteWindow extends View {
         }
         attached = false;
         pending.clear();
+        pendingPen.clear();
+        pendingColor.clear();
         pendingNo.clear();
         strokeNo = 0;
         EinkFast.set(getContext(), false);
+    }
+
+    /** The tool selected: MODE_PEN, MODE_ERASE, MODE_REGION or MODE_LASSO. */
+    void setMode(int m) {
+        mode = m;
+        invalidate();
     }
 
     /** The pen in use: width in mm on the page and its color (shown in the box at that width × zoom). */
@@ -195,6 +216,8 @@ final class MagWriteWindow extends View {
         for (int i = pending.size() - 1; i >= 0; i--) {
             if (pendingNo.get(i) <= upTo) {
                 pending.remove(i);
+                pendingPen.remove(i);
+                pendingColor.remove(i);
                 pendingNo.remove(i);
             }
         }
@@ -214,25 +237,25 @@ final class MagWriteWindow extends View {
 
     /** The content area's centre on screen: the point the magnifier is centred on. */
     private float ccx() { return lp.x + boxW / 2f; }
-    private float ccy() { return lp.y + barH + (boxH - barH) / 2f; }
+    private float ccy() { return lp.y + (boxH - barH) / 2f; }
 
     /** View point in the content -> screen point it magnifies. */
     private float toScreenX(float vx) { return ccx() + (vx - boxW / 2f) / zoom; }
-    private float toScreenY(float vy) { return ccy() + (vy - barH - (boxH - barH) / 2f) / zoom; }
+    private float toScreenY(float vy) { return ccy() + (vy - (boxH - barH) / 2f) / zoom; }
     private float toViewX(float sx) { return (sx - ccx()) * zoom + boxW / 2f; }
-    private float toViewY(float sy) { return (sy - ccy()) * zoom + barH + (boxH - barH) / 2f; }
+    private float toViewY(float sy) { return (sy - ccy()) * zoom + (boxH - barH) / 2f; }
 
-    // Bar buttons, left to right: move, pen, eraser, −, zoom, +, and ✕ at the right end.
-    private static final int B_MOVE = 0, B_PEN = 1, B_ERASE = 2, B_MINUS = 3, B_ZOOM = 4, B_PLUS = 5, B_CLOSE = 6;
+    // Bar buttons along the bottom, left to right: move, −, zoom, +, and ✕ at the right end.
+    private static final int B_MOVE = 0, B_MINUS = 1, B_ZOOM = 2, B_PLUS = 3, B_CLOSE = 4;
 
     private RectF button(int b) {
-        float w = barH * 1.2f;
-        if (b == B_CLOSE) return new RectF(boxW - w, 0, boxW, barH);
-        return new RectF(b * w, 0, (b + 1) * w, barH);
+        float w = barH * 1.2f, top = boxH - barH;
+        if (b == B_CLOSE) return new RectF(boxW - w, top, boxW, boxH);
+        return new RectF(b * w, top, (b + 1) * w, boxH);
     }
 
     private int buttonAt(float x, float y) {
-        if (y > barH) return -1;
+        if (y < boxH - barH) return -1;
         for (int b = B_MOVE; b <= B_CLOSE; b++) if (button(b).contains(x, y)) return b;
         return -1;
     }
@@ -244,10 +267,10 @@ final class MagWriteWindow extends View {
         c.drawRect(0, 0, boxW, boxH, white);
         // The magnified page.
         c.save();
-        c.clipRect(0, barH, boxW, boxH);
+        c.clipRect(0, 0, boxW, boxH - barH);
         if (page != null) {
             c.save();
-            c.translate(boxW / 2f, barH + (boxH - barH) / 2f);
+            c.translate(boxW / 2f, (boxH - barH) / 2f);
             c.scale(zoom, zoom);
             c.translate(-ccx(), -ccy());
             float s = screenW / (float) page.getWidth(); // picture pixels -> screen pixels
@@ -255,23 +278,39 @@ final class MagWriteWindow extends View {
             c.drawBitmap(page, 0, 0, bmp);
             c.restore();
         } else {
-            c.drawText("Loading the page…", boxW / 2f, barH + (boxH - barH) / 2f, text);
+            c.drawText("Loading the page…", boxW / 2f, (boxH - barH) / 2f, text);
         }
-        ink.setColor(penArgb);
-        ink.setStrokeWidth(penPx > 0 ? Math.max(1f, penPx * zoom) : Math.max(1.5f * dp, 0.6f * dp * zoom));
-        for (float[] p : pending) drawPolyline(c, p, ink);
+        for (int i = 0; i < pending.size(); i++) {
+            float[] pen = pendingPen.get(i);
+            ink.setColor(pendingColor.get(i));
+            ink.setStrokeWidth(pen[0] > 0 ? Math.max(1f, pen[0] * zoom) : Math.max(1.5f * dp, 0.6f * dp * zoom));
+            drawPolyline(c, pending.get(i), ink);
+        }
         if (!cur.isEmpty()) {
             float[] p = new float[cur.size()];
             for (int i = 0; i < p.length; i++) p[i] = cur.get(i);
-            drawPolyline(c, p, erasing ? dash : ink);
+            if (strokeMode == MODE_ERASE) {
+                rub.setStrokeWidth(Math.max(6 * dp, ERASE_REACH_MM / 25.4f * getResources().getDisplayMetrics().xdpi * 2 * zoom));
+                drawPolyline(c, p, rub);
+            } else if (strokeMode == MODE_REGION) {
+                line.setStrokeWidth(2 * dp);
+                line.setColor(0xFF777777);
+                drawPolyline(c, p, line);
+                line.setColor(0xFF000000);
+                line.setStrokeWidth(1.5f * dp);
+            } else if (strokeMode == MODE_LASSO) {
+                drawPolyline(c, p, dash);
+            } else {
+                ink.setColor(penArgb);
+                ink.setStrokeWidth(penPx > 0 ? Math.max(1f, penPx * zoom) : Math.max(1.5f * dp, 0.6f * dp * zoom));
+                drawPolyline(c, p, ink);
+            }
         }
         c.restore();
         // Bar and frame.
-        c.drawLine(0, barH, boxW, barH, line);
+        c.drawLine(0, boxH - barH, boxW, boxH - barH, line);
         c.drawRoundRect(new RectF(0.75f * dp, 0.75f * dp, boxW - 0.75f * dp, boxH - 0.75f * dp), 8 * dp, 8 * dp, line);
         drawButton(c, B_MOVE, "\u2725", false);
-        drawButton(c, B_PEN, "\u270E", !eraseButton);
-        drawButton(c, B_ERASE, regionErase ? "\u232B R" : "\u232B", eraseButton);
         drawButton(c, B_MINUS, "\u2212", false);
         drawButton(c, B_ZOOM, zoomLabel(), false);
         drawButton(c, B_PLUS, "+", false);
@@ -310,14 +349,6 @@ final class MagWriteWindow extends View {
     private boolean moved = false;
     private float downRawX, downRawY;
     private int downLpX, downLpY;
-    private final Runnable longErase = () -> {
-        if (downButton != B_ERASE) return;
-        regionErase = !regionErase;
-        eraseButton = true;
-        downButton = -1; // handled: the release does nothing more
-        listener.onPrefs(zoom, regionErase);
-        invalidate();
-    };
 
     @SuppressLint("ClickableViewAccessibility")
     @Override
@@ -333,11 +364,11 @@ final class MagWriteWindow extends View {
             downRawY = ev.getRawY();
             downLpX = lp.x;
             downLpY = lp.y;
-            if (downButton == B_ERASE) main.postDelayed(longErase, LONG_MS);
             if (downButton == B_MOVE) EinkFast.set(getContext(), true);
-            if (downButton < 0 && y > barH && pen) {
+            if (downButton < 0 && y < boxH - barH && pen) {
                 drawing = true;
-                erasing = tool == MotionEvent.TOOL_TYPE_ERASER || eraseButton;
+                strokeMode = tool == MotionEvent.TOOL_TYPE_ERASER ? MODE_ERASE : mode;
+                erasing = strokeMode != MODE_PEN;
                 cur.clear();
                 curP.clear();
                 addPoint(x, y, ev.getPressure());
@@ -363,13 +394,11 @@ final class MagWriteWindow extends View {
                     invalidate();
                 }
             } else if (downButton >= 0 && buttonAt(x, y) != downButton) {
-                main.removeCallbacks(longErase);
                 downButton = -1; // slid off the button
             }
             return true;
         }
         if (a == MotionEvent.ACTION_UP || a == MotionEvent.ACTION_CANCEL) {
-            main.removeCallbacks(longErase);
             boolean up = a == MotionEvent.ACTION_UP;
             if (drawing) {
                 drawing = false;
@@ -405,7 +434,8 @@ final class MagWriteWindow extends View {
         if (erasing) {
             float[] xy = new float[n * 2];
             for (int i = 0; i < n * 2; i++) xy[i] = cur.get(i) * k;
-            listener.onErase(xy, regionErase);
+            if (strokeMode == MODE_LASSO) listener.onLasso(xy);
+            else listener.onErase(xy, strokeMode == MODE_REGION);
             return;
         }
         float[] screenPts = new float[n * 2];
@@ -418,14 +448,14 @@ final class MagWriteWindow extends View {
             xyp[3 * i + 2] = curP.get(i);
         }
         pending.add(screenPts);
+        pendingPen.add(new float[]{penPx});
+        pendingColor.add(penArgb);
         pendingNo.add(++strokeNo);
         listener.onStroke(xyp);
     }
 
     private void tapButton(int b) {
         switch (b) {
-            case B_PEN: eraseButton = false; break;
-            case B_ERASE: eraseButton = true; break;
             case B_MINUS: zoom = step(-1); listener.onPrefs(zoom, regionErase); break;
             case B_PLUS: zoom = step(1); listener.onPrefs(zoom, regionErase); break;
             case B_CLOSE: listener.onCloseTapped(); return;

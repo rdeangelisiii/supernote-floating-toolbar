@@ -11,6 +11,17 @@ let good = 0; // index of the folder that worked last
 /** The folder in use, for the MagWrite tab. */
 export let pictureFolder = 'not tried yet';
 
+/** The folders pictures can be written to, best first. */
+export async function pictureFolders(): Promise<string[]> {
+  const list = await folders();
+  return [...list.slice(good), ...list.slice(0, good)];
+}
+
+/** The plugin's own folder ('' if unknown). */
+export async function pluginFolder(): Promise<string> {
+  return (await folders())[0]?.startsWith('/sdcard/EXPORT') ? '' : (await folders())[0] ?? '';
+}
+
 async function folders(): Promise<string[]> {
   if (dirs) return dirs;
   let own = '';

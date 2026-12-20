@@ -5,6 +5,8 @@ import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
 import android.graphics.PixelFormat;
 import android.graphics.Rect;
 import android.os.Build;
@@ -77,10 +79,13 @@ public class ToolbarModule extends ReactContextBaseJavaModule {
     private int autoTurn = 0; // Automatic: the middle shape's quarter turns
     /** The custom buttons as JS describes them (JSON list, see ToolbarView.setCustoms). */
     private String customsJson = "[]";
+    /** The user's own shapes (JSON, see ToolbarView.setUserDesign). */
+    private String userDesignJson = "{}";
     /** Magnet: a toolbar released near an edge or corner clicks against it. */
     private boolean magnet = false;
     private boolean topGap = false;  // keep TOP_GAP_MM between the toolbar and the top edge
-    private boolean dragTabOn = true; // a drag tab under the toolbar while it sits at the top
+    private boolean dragTabOn = true; // a pull tab under the toolbar while it sits at the top
+    private boolean pullTabAlways = false; // the pull tab everywhere, not only at the top
     /** The toolbar's current Automatic shape (ToolbarView.shapeOf), remembered with its position. */
     private int shape = ToolbarView.SHAPE_DIAMOND;
     /** Toolbar size when the drag started: the zones are judged by this box under the finger. */
@@ -92,6 +97,7 @@ public class ToolbarModule extends ReactContextBaseJavaModule {
     private boolean penDragInkBlock = false; // the pen is dragging the toolbar from its tab
     private boolean penOnTabBlock = false;   // the pen is over the drag tab (hovering or touching)
     private boolean previewShown = false;    // Back's page preview covers the screen
+    private boolean settingsInkBlock = false; // the Settings screen is open: no ink on the note under it
     private String penLabel = "";
     private int penType = ToolbarView.PEN_NEEDLE;
     private int penColor = 0;
@@ -159,9 +165,11 @@ public class ToolbarModule extends ReactContextBaseJavaModule {
         if (cfg.hasKey("autoAlt")) autoAlt = cfg.getBoolean("autoAlt");
         if (cfg.hasKey("autoTurn")) autoTurn = cfg.getInt("autoTurn") & 3;
         if (cfg.hasKey("customs")) customsJson = cfg.getString("customs");
+        if (cfg.hasKey("userDesign")) userDesignJson = cfg.getString("userDesign");
         if (cfg.hasKey("magnet")) magnet = cfg.getBoolean("magnet");
         if (cfg.hasKey("topGap")) topGap = cfg.getBoolean("topGap");
         if (cfg.hasKey("dragTab")) dragTabOn = cfg.getBoolean("dragTab");
+        if (cfg.hasKey("pullTab")) pullTabAlways = cfg.getBoolean("pullTab");
         if (cfg.hasKey("shape")) shape = cfg.getInt("shape");
         penLabel = cfg.hasKey("penLabel") ? cfg.getString("penLabel") : penLabel;
         if (cfg.hasKey("penType")) penType = cfg.getInt("penType");
@@ -221,6 +229,7 @@ public class ToolbarModule extends ReactContextBaseJavaModule {
                 toolbar.setPenType(penType);
                 toolbar.setPenColor(penColor);
                 toolbar.setHoldForSettings(holdSettings);
+                toolbar.setUserDesign(userDesignJson);
                 toolbar.setCustoms(customsJson);
                 toolbar.setShape(fixedShape >= 0 ? fixedShape : shape);
                 toolbar.configure(sizeLevel, showSettings, moveMode, penLabel);
@@ -512,9 +521,21 @@ public class ToolbarModule extends ReactContextBaseJavaModule {
         if (previewShown) {
             previewShown = false;
             lastAreas = null;
-            if (toolbarAttached || magRect != null) updateDisabledAreas();
+            if (toolbarAttached || magRect != null || settingsInkBlock) updateDisabledAreas();
             else areas.execute(HostPen::clearDisabledAreas);
         }
+    }
+
+    /** Settings open: block ink on the whole screen (NOTE's own block can be replaced by ours). */
+    @ReactMethod
+    public void setSettingsInkBlock(boolean on) {
+        main.post(() -> {
+            if (settingsInkBlock == on) return;
+            settingsInkBlock = on;
+            lastAreas = null;
+            if (toolbarAttached || magRect != null || previewShown || settingsInkBlock) updateDisabledAreas();
+            else areas.execute(HostPen::clearDisabledAreas);
+        });
     }
 
     // ------------------------------------------------------------------ MagWrite
@@ -522,7 +543,7 @@ public class ToolbarModule extends ReactContextBaseJavaModule {
 
     private MagWriteWindow magWin;
     private volatile boolean magOn = false, magTwo = false, magThree = true;
-    private Rect magRect = null;
+    private volatile Rect magRect = null;
 
     @ReactMethod
     public void magConfig(boolean on, boolean two, boolean three) {
@@ -533,6 +554,196 @@ public class ToolbarModule extends ReactContextBaseJavaModule {
             if (!on && magWin != null && magWin.isOpen()) closeMag("turned off");
             updateMonitor();
         });
+    }
+
+    // ------------------------------------------------------------------ Insert
+    // Pictures for Insert: any image Android can read (PNG, JPG, WEBP, BMP, GIF's first frame,
+    // HEIC where supported) is shrunk to fit and saved as a PNG; PDF pages are drawn with
+    // Android's PDF renderer. The page chooser is PagePickerWindow.
+
+    private PagePickerWindow picker;
+    private boolean pickerShown = false;
+
+    private static Bitmap fitBitmap(Bitmap b, int maxW, int maxH) {
+        float s = Math.min(1f, Math.min(maxW / (float) b.getWidth(), maxH / (float) b.getHeight()));
+        if (s >= 1f) return b;
+        Bitmap out = Bitmap.createScaledBitmap(b, Math.max(1, Math.round(b.getWidth() * s)), Math.max(1, Math.round(b.getHeight() * s)), true);
+        if (out != b) b.recycle();
+        return out;
+    }
+
+    private static String savePng(Bitmap b, String dst) throws java.io.IOException {
+        java.io.File f = new java.io.File(dst);
+        java.io.File dir = f.getParentFile();
+        if (dir != null && !dir.isDirectory()) dir.mkdirs();
+        // White behind see-through parts, so they don't print black on the page.
+        Bitmap flat = Bitmap.createBitmap(b.getWidth(), b.getHeight(), Bitmap.Config.ARGB_8888);
+        android.graphics.Canvas c = new android.graphics.Canvas(flat);
+        c.drawColor(0xFFFFFFFF);
+        c.drawBitmap(b, 0, 0, null);
+        try (java.io.FileOutputStream out = new java.io.FileOutputStream(f)) {
+            flat.compress(Bitmap.CompressFormat.PNG, 100, out);
+        } finally {
+            flat.recycle();
+        }
+        return f.getAbsolutePath();
+    }
+
+    /** An image file, shrunk to fit maxW x maxH, saved as PNG at dst. Resolves dst or "error: …". */
+    @ReactMethod
+    public void prepareImage(String src, String dst, double maxW, double maxH, Promise p) {
+        new Thread(() -> {
+            try {
+                Bitmap b = null;
+                if (Build.VERSION.SDK_INT >= 28) {
+                    try {
+                        android.graphics.ImageDecoder.Source source = android.graphics.ImageDecoder.createSource(new java.io.File(src));
+                        b = android.graphics.ImageDecoder.decodeBitmap(source, (decoder, info, s) -> {
+                            decoder.setAllocator(android.graphics.ImageDecoder.ALLOCATOR_SOFTWARE);
+                            int w = info.getSize().getWidth(), h = info.getSize().getHeight();
+                            float k = Math.min(1f, Math.min((float) (maxW * 2) / w, (float) (maxH * 2) / h));
+                            if (k < 1f) decoder.setTargetSize(Math.max(1, Math.round(w * k)), Math.max(1, Math.round(h * k)));
+                        });
+                    } catch (Exception e) {
+                        b = null;
+                    }
+                }
+                if (b == null) {
+                    BitmapFactory.Options o = new BitmapFactory.Options();
+                    o.inJustDecodeBounds = true;
+                    BitmapFactory.decodeFile(src, o);
+                    int sample = 1;
+                    while (o.outWidth / (sample * 2) >= maxW && o.outHeight / (sample * 2) >= maxH) sample *= 2;
+                    o = new BitmapFactory.Options();
+                    o.inSampleSize = sample;
+                    b = BitmapFactory.decodeFile(src, o);
+                }
+                if (b == null) {
+                    p.resolve("error: this picture can't be read");
+                    return;
+                }
+                b = fitBitmap(b, (int) maxW, (int) maxH);
+                p.resolve(savePng(b, dst));
+                b.recycle();
+            } catch (Throwable e) {
+                p.resolve("error: " + e.getMessage());
+            }
+        }).start();
+    }
+
+    /** How many pages a PDF has (0 if it can't be opened). */
+    @ReactMethod
+    public void pdfPageCount(String path, Promise p) {
+        try (android.os.ParcelFileDescriptor fd = android.os.ParcelFileDescriptor.open(new java.io.File(path), android.os.ParcelFileDescriptor.MODE_READ_ONLY);
+             android.graphics.pdf.PdfRenderer r = new android.graphics.pdf.PdfRenderer(fd)) {
+            p.resolve(r.getPageCount());
+        } catch (Throwable e) {
+            p.resolve(0);
+        }
+    }
+
+    /** Draw a PDF page to fit maxW x maxH, saved as PNG at dst. Resolves dst or "error: …". */
+    @ReactMethod
+    public void renderPdfPage(String path, double page, String dst, double maxW, double maxH, Promise p) {
+        new Thread(() -> {
+            try (android.os.ParcelFileDescriptor fd = android.os.ParcelFileDescriptor.open(new java.io.File(path), android.os.ParcelFileDescriptor.MODE_READ_ONLY);
+                 android.graphics.pdf.PdfRenderer r = new android.graphics.pdf.PdfRenderer(fd)) {
+                try (android.graphics.pdf.PdfRenderer.Page pg = r.openPage((int) page)) {
+                    float s = (float) Math.min(maxW / pg.getWidth(), maxH / pg.getHeight());
+                    Bitmap b = Bitmap.createBitmap(Math.max(1, Math.round(pg.getWidth() * s)), Math.max(1, Math.round(pg.getHeight() * s)), Bitmap.Config.ARGB_8888);
+                    b.eraseColor(0xFFFFFFFF);
+                    pg.render(b, null, null, android.graphics.pdf.PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY);
+                    p.resolve(savePng(b, dst));
+                    b.recycle();
+                }
+            } catch (Throwable e) {
+                p.resolve("error: " + e.getMessage());
+            }
+        }).start();
+    }
+
+    /** A text file's contents (at most 20 000 characters). */
+    @ReactMethod
+    public void readTextFile(String path, Promise p) {
+        try (java.io.Reader in = new java.io.InputStreamReader(new java.io.FileInputStream(path), java.nio.charset.StandardCharsets.UTF_8)) {
+            StringBuilder sb = new StringBuilder();
+            char[] buf = new char[4096];
+            int n;
+            while ((n = in.read(buf)) > 0 && sb.length() < 20000) sb.append(buf, 0, n);
+            p.resolve(sb.length() > 20000 ? sb.substring(0, 20000) : sb.toString());
+        } catch (Throwable e) {
+            p.reject("read", e.getMessage());
+        }
+    }
+
+    @ReactMethod
+    public void pickerOpen(String title, double count, double start) {
+        main.post(() -> {
+            if (picker == null) {
+                picker = new PagePickerWindow(ctx(), new PagePickerWindow.Listener() {
+                    private void send(String kind, int page) {
+                        WritableMap m = Arguments.createMap();
+                        m.putString("kind", kind);
+                        m.putInt("page", page);
+                        emit("pkEvent", m);
+                    }
+                    @Override public void onWantPage(int page) { send("page", page); }
+                    @Override public void onPick(int page) { send("pick", page); }
+                    @Override public void onCancel() { send("cancel", -1); }
+                });
+            }
+            try {
+                picker.open(title, (int) count, (int) start);
+                pickerShown = true;
+                lastAreas = null;
+                updateDisabledAreas();
+            } catch (Exception e) {
+                WritableMap m = Arguments.createMap();
+                m.putString("kind", "cancel");
+                m.putInt("page", -1);
+                emit("pkEvent", m);
+            }
+        });
+    }
+
+    @ReactMethod
+    public void pickerSetPicture(double page, String path) {
+        main.post(() -> {
+            if (picker != null && picker.isOpen()) picker.setPicture((int) page, path);
+        });
+    }
+
+    @ReactMethod
+    public void pickerClose() {
+        main.post(() -> {
+            if (picker != null) picker.close();
+            if (!pickerShown) return;
+            pickerShown = false;
+            lastAreas = null;
+            if (toolbarAttached || magRect != null || previewShown || settingsInkBlock) updateDisabledAreas();
+            else areas.execute(HostPen::clearDisabledAreas);
+        });
+    }
+
+    /** Copy a file (Erase All's backup of a note). Resolves true when done. */
+    @ReactMethod
+    public void copyFile(String src, String dst, Promise p) {
+        new Thread(() -> {
+            try (java.io.InputStream in = new java.io.FileInputStream(src);
+                 java.io.OutputStream out = new java.io.FileOutputStream(dst)) {
+                byte[] buf = new byte[65536];
+                int n;
+                while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+                p.resolve(true);
+            } catch (Exception e) {
+                p.resolve(false);
+            }
+        }).start();
+    }
+
+    @ReactMethod
+    public void fileExists(String path, Promise p) {
+        p.resolve(new java.io.File(path).isFile());
     }
 
     /** Make folder dir if needed and give the full path of file name in it ("" if it can't be made). */
@@ -567,6 +778,22 @@ public class ToolbarModule extends ReactContextBaseJavaModule {
         });
     }
 
+    /** The tool the box follows: "pen", "erase", "region" or "lasso". */
+    @ReactMethod
+    public void magSetTool(String tool) {
+        int m = "erase".equals(tool) ? MagWriteWindow.MODE_ERASE : "region".equals(tool) ? MagWriteWindow.MODE_REGION
+                : "lasso".equals(tool) ? MagWriteWindow.MODE_LASSO : MagWriteWindow.MODE_PEN;
+        main.post(() -> {
+            if (magWin != null) magWin.setMode(m);
+        });
+    }
+
+    /** Whether Capture's input monitor is running (MagWrite refreshes on its own without it). */
+    @ReactMethod
+    public void monitorRunning(Promise p) {
+        p.resolve(capture != null && capture.isRunning());
+    }
+
     /** The pen MagWrite draws with: width in mm and NOTE color code. */
     @ReactMethod
     public void magSetPen(double mm, double color) {
@@ -590,7 +817,7 @@ public class ToolbarModule extends ReactContextBaseJavaModule {
         if (magWin != null) magWin.close();
         magRect = null;
         lastAreas = null;
-        if (toolbarAttached) updateDisabledAreas();
+        if (toolbarAttached || previewShown || settingsInkBlock) updateDisabledAreas();
         else areas.execute(HostPen::clearDisabledAreas);
         if (was) {
             WritableMap m = Arguments.createMap();
@@ -621,6 +848,14 @@ public class ToolbarModule extends ReactContextBaseJavaModule {
             m.putString("kind", "erase");
             m.putArray("points", arr(xy));
             m.putBoolean("region", region);
+            emit("mwEvent", m);
+        }
+
+        @Override
+        public void onLasso(float[] xy) {
+            WritableMap m = Arguments.createMap();
+            m.putString("kind", "lasso");
+            m.putArray("points", arr(xy));
             emit("mwEvent", m);
         }
 
@@ -683,6 +918,17 @@ public class ToolbarModule extends ReactContextBaseJavaModule {
                     m.putString("gesture", gesture);
                     m.putString("words", words);
                     emit("ftCapture", m);
+                }
+
+                @Override
+                public void onPenUp(int x, int y) {
+                    // MagWrite: the page was written on outside the box, so its picture is out of date.
+                    Rect r = magRect;
+                    if (r != null && !r.contains(x, y)) {
+                        WritableMap m = Arguments.createMap();
+                        m.putString("kind", "outside");
+                        emit("mwEvent", m);
+                    }
                 }
 
                 @Override
@@ -815,12 +1061,14 @@ public class ToolbarModule extends ReactContextBaseJavaModule {
         toolbar.setPenType(penType);
         toolbar.setPenColor(penColor);
         toolbar.setHoldForSettings(holdSettings);
+        toolbar.setUserDesign(userDesignJson);
         toolbar.setCustoms(customsJson);
         if (fixedShape >= 0) toolbar.setTailUp(false);
         toolbar.setShape(fixedShape >= 0 ? fixedShape : shape);
         toolbar.configure(sizeLevel, showSettings, moveMode, penLabel);
         if (!toolbarAttached) return;
-        toolbar.setDragTab(dragTabOn && atTop(toolbarParams.y), atSide(toolbarParams.x));
+        applyTab(new Rect(toolbarParams.x, toolbarParams.y + toolbar.topFill(),
+                toolbarParams.x + toolbar.viewWidth(), toolbarParams.y + toolbar.viewHeight()), false);
         boolean resized = before.width() != toolbar.viewWidth() || before.height() != toolbar.viewHeight();
         if (posX != UNSET && (shapeSettingsChanged || resized || oldShape != toolbar.shape())) {
             // Turned, switched rules or changed size: choose the shape again for where it sits,
@@ -919,6 +1167,7 @@ public class ToolbarModule extends ReactContextBaseJavaModule {
         toolbar.setEraserRegion(eraserRegion);
         toolbar.setActiveTool(activeTool);
         toolbar.setHoldForSettings(holdSettings);
+        toolbar.setUserDesign(userDesignJson);
         toolbar.setCustoms(customsJson);
         toolbar.setShape(fixedShape >= 0 ? fixedShape : shape);
         toolbar.configure(sizeLevel, showSettings, moveMode, penLabel);
@@ -933,7 +1182,11 @@ public class ToolbarModule extends ReactContextBaseJavaModule {
                         | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS, // may sit flush with the edge
                 PixelFormat.TRANSLUCENT);
         toolbarParams.gravity = Gravity.TOP | Gravity.START;
-        toolbar.setDragTab(dragTabOn && posY != UNSET && atTop(posY), posX != UNSET && atSide(posX));
+        if (posX != UNSET && posY != UNSET) {
+            applyTab(new Rect(posX, posY, posX + toolbar.viewWidth(), posY + toolbar.viewHeight()), false);
+        } else {
+            toolbar.setTab(pullTabAlways ? ToolbarView.TAB_SIDE : ToolbarView.TAB_OFF, false, -1, 0);
+        }
         boolean fill = topGap && posY != UNSET && posY <= mm(TOP_GAP_MM) - toolbar.edgeInset() + 1;
         toolbar.setTopFill(fill ? mm(TOP_GAP_MM) : 0);
         if (fill) posY = -toolbar.edgeInset();
@@ -962,6 +1215,10 @@ public class ToolbarModule extends ReactContextBaseJavaModule {
         penOverToolbar = false;
         lastAreas = new ArrayList<Rect>().toString(); // the clear below leaves no areas
         areas.execute(HostPen::clearDisabledAreas); // same lane as updates, so it always comes last
+        if (magRect != null || previewShown || settingsInkBlock) {
+            lastAreas = null;
+            updateDisabledAreas(); // what still needs blocking (Settings open, the box, a preview)
+        }
     }
 
     // ------------------------------------------------------------------ shape near edges
@@ -1008,9 +1265,9 @@ public class ToolbarModule extends ReactContextBaseJavaModule {
         // A compact shape's tail of extra buttons points toward the middle of the screen (set on
         // release only, so it doesn't flip while dragging).
         if (snap && fixedShape < 0) toolbar.setTailUp(r.centerY() > s[1] / 2);
-        // The drag tab shows only at the top; decided on release, so it stays under the finger
-        // that is dragging it.
-        if (snap) toolbar.setDragTab(dragTabOn && top, left || right);
+        // The pull tab: decided on release, so it stays under the finger that is dragging it.
+        float keepCx = r.left + toolbar.buttonsCenterX(), keepCy = r.top - oldFill + toolbar.buttonsCenterY();
+        if (snap) applyTab(r, true);
         // Top fill: "Space at the top" on, and the toolbar against the top (the magnet, or dropped
         // within the space).
         int in0 = toolbar.edgeInset(), gapY = mm(TOP_GAP_MM) - in0;
@@ -1018,8 +1275,9 @@ public class ToolbarModule extends ReactContextBaseJavaModule {
         toolbar.setShape(next);
         int fillNow = toolbar.topFill();
         int w = toolbar.viewWidth(), h = toolbar.viewHeight() - fillNow; // h: the toolbar below any fill
-        int x = left ? r.left : right ? r.right - w : r.centerX() - w / 2;
-        int y = top ? r.top : bottom ? r.bottom - h : r.centerY() - h / 2;
+        // Away from the edges, keep the buttons' middle where it was (the tab may have moved sides).
+        int x = left ? r.left : right ? r.right - w : snap ? Math.round(keepCx - toolbar.buttonsCenterX()) : r.centerX() - w / 2;
+        int y = top ? r.top : bottom ? r.bottom - h : snap ? Math.round(keepCy - (toolbar.buttonsCenterY() - fillNow)) : r.centerY() - h / 2;
         if (snap && magnet) {
             int in = toolbar.edgeInset() - toolbar.edgeGap(); // the outline comes up to the edge, with a small gap
             if (left) x = -in;
@@ -1081,6 +1339,31 @@ public class ToolbarModule extends ReactContextBaseJavaModule {
         toolbarParams.x = x;
         toolbarParams.y = y;
         toolbar.setWindowPosition(x, y);
+    }
+
+    /**
+     * Where the pull tab goes for a toolbar in box r (screen): at the top, under it (if either tab
+     * setting is on); with "Pull tab" on, elsewhere toward the middle of the screen, or diagonally
+     * in a bottom corner. fillIncluded: r starts below any top fill already.
+     */
+    private void applyTab(Rect r, boolean fillIncluded) {
+        int[] s = screenSize();
+        int zone = mm(EDGE_ZONE_MM), in = toolbar.edgeInset();
+        boolean left = r.left + in < zone, right = s[0] - (r.right - in) < zone;
+        boolean top = r.top + in < zone, bottom = s[1] - (r.bottom - in) < zone;
+        if (top) {
+            toolbar.setTab(dragTabOn || pullTabAlways ? ToolbarView.TAB_TOP : ToolbarView.TAB_OFF, left || right, 0, 1);
+        } else if (!pullTabAlways) {
+            toolbar.setTab(ToolbarView.TAB_OFF, false, 0, 1);
+        } else if (bottom && (left || right)) {
+            toolbar.setTab(ToolbarView.TAB_CORNER, false, left ? 1 : -1, -1);
+        } else {
+            float dx = (s[0] / 2f - r.centerX()) / s[0], dy = (s[1] / 2f - r.centerY()) / s[1];
+            // Snap small differences, so the side doesn't flip on tiny moves.
+            dx = Math.round(dx * 100) / 100f;
+            dy = Math.round(dy * 100) / 100f;
+            toolbar.setTab(ToolbarView.TAB_SIDE, false, dx == 0 ? 1 : dx, dy == 0 ? 1 : dy);
+        }
     }
 
     /** A window at x is against the left or right edge (in a top corner, with atTop). */
@@ -1148,10 +1431,10 @@ public class ToolbarModule extends ReactContextBaseJavaModule {
 
     /** Tell NOTE not to ink under the toolbar (and the open menu). */
     private void updateDisabledAreas() {
-        if (!toolbarAttached && magRect == null && !previewShown) return;
+        if (!toolbarAttached && magRect == null && !previewShown && !settingsInkBlock && !pickerShown) return;
         final List<Rect> rects = new ArrayList<>();
         if (magRect != null) rects.add(new Rect(magRect)); // MagWrite's box: always, while open
-        if ((toolbarAttached && penOnTabBlock) || penDragInkBlock || previewShown) {
+        if ((toolbarAttached && penOnTabBlock) || penDragInkBlock || previewShown || settingsInkBlock || pickerShown) {
             int[] sz = screenSize();
             rects.add(new Rect(0, 0, sz[0], sz[1])); // pen dragging the toolbar, or a page preview showing
         }

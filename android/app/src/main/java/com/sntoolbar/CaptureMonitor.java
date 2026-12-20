@@ -35,6 +35,8 @@ import java.util.Set;
 final class CaptureMonitor {
     interface Listener {
         void onGesture(String gesture, String words);
+        /** The pen left the screen at x, y (NOTE in front). */
+        default void onPenUp(int x, int y) {}
         boolean noteInFront();
     }
 
@@ -288,6 +290,7 @@ final class CaptureMonitor {
         } else if (a == MotionEvent.ACTION_UP || a == MotionEvent.ACTION_CANCEL) {
             work.removeCallbacks(penHold);
             boolean tap = a == MotionEvent.ACTION_UP && now - penDownAt < CLICK_MS && penMaxMove < 2 * pxPerMm;
+            if (touching) listener.onPenUp(Math.round(x), Math.round(y));
             touching = false;
             if (btnInStroke) {
                 btnInStroke = false;

@@ -13,9 +13,11 @@ interface NativeToolbar {
     autoTurn: number; // Automatic: the middle shape's quarter turns
     magnet: boolean; // a release near an edge or corner clicks against it
     topGap: boolean; // keep a small space above the toolbar
-    dragTab: boolean; // drag tab under the toolbar while it's at the top
+    dragTab: boolean; // pull tab under the toolbar while it's at the top
+    pullTab: boolean; // pull tab always showing
     shape: number; // the saved Automatic shape (family * 4 + turn), with x/y
     customs: string; // JSON list of the custom buttons turned on (see ToolbarView.setCustoms)
+    userDesign: string; // JSON: the user's own shapes (see ToolbarView.setUserDesign)
     penLabel: string;
     penType: number;
     penColor: number;
@@ -55,11 +57,29 @@ interface NativeToolbar {
   /** Back: a full-screen picture of the page being opened, until previewHide (or 5 s). */
   previewShow(path: string): Promise<true | string>;
   previewHide(): void;
+  /** Settings open: no ink anywhere on the note under it. */
+  setSettingsInkBlock(on: boolean): void;
   magConfig(on: boolean, two: boolean, three: boolean): void;
   /** Make folder dir if needed; the full path of name in it ('' if it can't be made). */
   picturePath(dir: string, name: string): Promise<string>;
+  /** Copy a file (true when done). */
+  copyFile(src: string, dst: string): Promise<boolean>;
+  fileExists(path: string): Promise<boolean>;
+  /** Insert: an image shrunk to fit and saved as PNG at dst (dst, or "error: …"). */
+  prepareImage(src: string, dst: string, maxW: number, maxH: number): Promise<string>;
+  pdfPageCount(path: string): Promise<number>;
+  renderPdfPage(path: string, page: number, dst: string, maxW: number, maxH: number): Promise<string>;
+  readTextFile(path: string): Promise<string>;
+  /** Insert's page chooser (events: onPickerEvent). */
+  pickerOpen(title: string, count: number, start: number): void;
+  pickerSetPicture(page: number, path: string): void;
+  pickerClose(): void;
   /** The pen MagWrite's box draws with (width in mm, NOTE color code). */
   magSetPen(mm: number, color: number): void;
+  /** The tool the box follows. */
+  magSetTool(tool: 'pen' | 'erase' | 'region' | 'lasso'): void;
+  /** Whether Capture's input monitor is running. */
+  monitorRunning(): Promise<boolean>;
   magOpen(cx: number, cy: number, size: number, zoom: number, regionErase: boolean): Promise<true | string>;
   /** upTo: strokes numbered up to this (since the box opened) are in the picture now. */
   magSetPage(path: string, pageW: number, pageH: number, upTo: number): void;
@@ -86,8 +106,15 @@ export type MagEvent =
   | { kind: 'stroke'; points: number[] }
   | { kind: 'erase'; points: number[]; region: boolean }
   | { kind: 'prefs'; zoom: number; region: boolean }
+  | { kind: 'lasso'; points: number[] }
+  | { kind: 'outside' }
   | { kind: 'moved' }
   | { kind: 'closed'; why: string };
+
+/** Insert's page chooser: show a page, insert one, or cancel. */
+export function onPickerEvent(cb: (e: { kind: 'page' | 'pick' | 'cancel'; page: number }) => void) {
+  return emitter.addListener('pkEvent', cb);
+}
 
 /** MagWrite: something happened in the box. */
 export function onMagEvent(cb: (e: MagEvent) => void) {
@@ -109,7 +136,7 @@ export function onTestEvent(cb: (e: { status?: string; lines?: TestLine[] }) => 
   return DeviceEventEmitter.addListener('ftTest', cb);
 }
 
-export type ButtonId = 'pen' | 'lasso' | 'eraser' | 'settings' | 'settingsHold' | 'custom1' | 'custom2';
+export type ButtonId = 'pen' | 'lasso' | 'eraser' | 'settings' | 'settingsHold' | 'custom1' | 'custom2' | 'custom3';
 
 export function onTap(cb: (button: ButtonId) => void) {
   return emitter.addListener('ftTap', (e: { button: ButtonId }) => cb(e.button));

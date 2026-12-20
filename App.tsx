@@ -1,6 +1,6 @@
 // Plugin view: the toolbar's Settings (from the gear button or the plugin's settings entry).
 import React, { useEffect, useRef, useState } from 'react';
-import { Dimensions, Image, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
+import { Dimensions, Image, PanResponder, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { PluginManager } from 'sn-plugin-lib';
 import {
   getSettings,
@@ -54,9 +54,21 @@ function useSettings(): Settings {
   return s;
 }
 
-function Toggle({ label, hint, value, onChange }: { label: string; hint?: string; value: boolean; onChange: (v: boolean) => void }) {
+function Toggle({
+  label,
+  hint,
+  value,
+  onChange,
+  disabled,
+}: {
+  label: string;
+  hint?: string;
+  value: boolean;
+  onChange: (v: boolean) => void;
+  disabled?: boolean; // greyed out and can't be changed
+}) {
   return (
-    <Pressable style={styles.row} onPress={() => onChange(!value)}>
+    <Pressable style={[styles.row, disabled && { opacity: 0.4 }]} disabled={disabled} onPress={() => onChange(!value)}>
       <View style={styles.rowText}>
         <Text style={styles.label}>{label}</Text>
         {hint ? <Text style={styles.hint}>{hint}</Text> : null}
@@ -119,6 +131,7 @@ const SHAPE_LIST: { value: Exclude<ShapeChoice, 'auto'>; label: string }[] = [
   { value: 'l', label: 'L' },
   { value: 'j', label: 'J' },
   { value: 'tetris', label: 'Tetris' },
+  { value: 'user', label: 'User design' },
 ];
 
 /** The Automatic tile's two small pictures: Normal (6-button Diamond) and Alternate (4-button Tetris). */
@@ -128,14 +141,24 @@ const AUTO_MINIS = [
 ];
 
 /**
- * Which extra buttons a picture shows, as in the picture keys: S Settings, 1 and 2 the custom
- * buttons. Your own setup first; for another number of buttons (preview), missing ones are added
- * or the last ones left out.
+ * Which extra buttons a picture shows, as in the picture keys: S Settings, then 1, 2 and 3 for the
+ * custom buttons in the order they're turned on. Your own setup first; for another number of
+ * buttons (preview), Settings and then custom buttons are added, or custom buttons and then
+ * Settings left out.
  */
 function extrasFor(s: Settings, k: number): string {
-  const mine = [s.showSettingsButton ? 'S' : '', ...(s.customButtons ?? []).map((c, i) => (c.enabled ? String(i + 1) : ''))].filter(Boolean);
-  const all = [...mine, ...['S', '1', '2'].filter(x => !mine.includes(x))].slice(0, k - 3);
-  return ['S', '1', '2'].filter(x => all.includes(x)).join('');
+  let hasS = !!s.showSettingsButton;
+  let c = (s.customButtons ?? []).filter(b => b.enabled).length;
+  const want = k - 3;
+  while ((hasS ? 1 : 0) + c > want) {
+    if (c > 0) c--;
+    else hasS = false;
+  }
+  while ((hasS ? 1 : 0) + c < want) {
+    if (!hasS) hasS = true;
+    else c++;
+  }
+  return (hasS ? 'S' : '') + '123'.slice(0, c);
 }
 
 /**
@@ -152,7 +175,7 @@ const TILES_SIDE = 8;
 function ShapesTab({ s }: { s: Settings }) {
   const [areaW, setAreaW] = useState(Dimensions.get('window').width);
   const tileW = Math.max(120, Math.floor((areaW - 2 * TILES_SIDE) / TILES_ACROSS) - TILE_GAP - 1);
-  const n = Math.min(6, Math.max(3, toolCount(s)));
+  const n = Math.min(7, Math.max(3, toolCount(s)));
   const rotate = (value: ShapeChoice) => {
     if (value === 'auto') updateSettings({ shapeChoice: 'auto', autoTurn: ((s.autoTurn ?? 0) + 1) % 4 });
     else if (s.shapeChoice !== value) updateSettings({ shapeChoice: value, shapeTurn: 1 });
@@ -161,7 +184,7 @@ function ShapesTab({ s }: { s: Settings }) {
   const tile = (value: ShapeChoice, label: string) => {
     const on = s.shapeChoice === value;
     const picW = tileW - 2 * TILE_PAD, picH = Math.round(picW * 0.8);
-    const pic = value === 'auto' ? null : SHAPE_PICTURES[`${value}_${on ? s.shapeTurn : 0}_${extrasFor(s, n)}`];
+    const pic = value === 'auto' || value === 'user' ? null : SHAPE_PICTURES[`${value}_${on ? s.shapeTurn : 0}_${extrasFor(s, n)}`];
     return (
       <Pressable
         key={value}
@@ -178,7 +201,9 @@ function ShapesTab({ s }: { s: Settings }) {
           )
         }>
         <View style={[styles.tilePic, { width: picW, height: picH }]}>
-          {pic ? (
+          {value === 'user' ? (
+            <UserMini s={s} k={n} w={picW - 8} h={picH - 8} turn={on ? s.shapeTurn : 0} />
+          ) : pic ? (
             <Image source={{ uri: pic.uri }} style={{ width: pic.w, height: pic.h, maxWidth: picW - 8, maxHeight: picH - 8 }} resizeMode="contain" />
           ) : (
             <View style={{ alignItems: 'center' }}>
@@ -208,7 +233,9 @@ function ShapesTab({ s }: { s: Settings }) {
     <View>
       <Text style={styles.tabHint}>
         Pick the toolbar's shape, and tap Rotate to turn it. P Pen, L Lasso and E Eraser always stay
-        together; S is Settings, 1 and 2 your custom buttons. Pictures show your {toolCount(s)} buttons.
+        together; S is Settings, and 1, 2 and 3 are your custom buttons. The toolbar can have 3 to 7
+        buttons, and the pictures show your {toolCount(s)} buttons. User design lets you arrange each
+        count yourself.
       </Text>
       <Text style={styles.tabHint}>
         Automatic changes the shape near the screen's edges. Normal: a Diamond in the middle, a row or
@@ -221,7 +248,7 @@ function ShapesTab({ s }: { s: Settings }) {
         {tile('auto', 'Automatic')}
         {SHAPE_LIST.map(o => tile(o.value, o.label))}
       </View>
-      <ShapePreview s={s} />
+      {s.shapeChoice === 'user' ? <UserDesignEditor s={s} /> : <ShapePreview s={s} />}
       {s.shapeChoice === 'auto' ? (
         <Choice
           label="Automatic shape changes"
@@ -235,13 +262,201 @@ function ShapesTab({ s }: { s: Settings }) {
   );
 }
 
+// ------------------------------------------------------------------ User design
+// The user's own arrangement for each number of buttons. Positions are in button steps (the
+// distance between touching buttons), in the order Pen, Lasso, Eraser, Settings, custom buttons.
+
+type Pos = [number, number];
+const lineDesign = (k: number): Pos[] => Array.from({ length: k }, (_, i) => [i, 0] as Pos);
+
+/** The design for k buttons (a Line until it's changed). */
+function designFor(s: Settings, k: number): Pos[] {
+  const d = s.userDesign?.[String(k)];
+  return Array.isArray(d) && d.length === k ? d : lineDesign(k);
+}
+
+/** Letters for k buttons: P, L, E, then S and the custom numbers, as in the pictures. */
+function labelsFor(s: Settings, k: number): string[] {
+  return ['P', 'L', 'E', ...extrasFor(s, k).split('')];
+}
+
+const BTN_FILL: Record<string, string> = { P: '#969696', L: '#cdcdcd', E: '#cdcdcd', S: '#ebebeb' };
+
+/** A small picture of a design (the User design tile). */
+function UserMini({ s, k, w, h, turn }: { s: Settings; k: number; w: number; h: number; turn: number }) {
+  let pts = designFor(s, k);
+  for (let t = 0; t < turn; t++) pts = pts.map(([x, y]) => [-y, x] as Pos);
+  const xs = pts.map(p => p[0]), ys = pts.map(p => p[1]);
+  const minX = Math.min(...xs), minY = Math.min(...ys);
+  const spanX = Math.max(...xs) - minX + 1, spanY = Math.max(...ys) - minY + 1;
+  const u = Math.min(w / spanX, h / spanY, 40);
+  const labels = labelsFor(s, k);
+  return (
+    <View style={{ width: spanX * u, height: spanY * u }}>
+      {pts.map(([x, y], i) => (
+        <View
+          key={i}
+          style={[
+            styles.udBtn,
+            { left: (x - minX) * u + u * 0.04, top: (y - minY) * u + u * 0.04, width: u * 0.92, height: u * 0.92, borderRadius: u * 0.46 },
+            { backgroundColor: BTN_FILL[labels[i]] ?? '#fff' },
+          ]}>
+          <Text style={{ fontSize: Math.max(8, u * 0.4), color: '#000' }}>{labels[i]}</Text>
+        </View>
+      ))}
+    </View>
+  );
+}
+
+/** The 16 compass directions (every 22.5°), as unit steps. */
+const COMPASS: Pos[] = Array.from({ length: 16 }, (_, i) => [Math.cos((i * Math.PI) / 8), Math.sin((i * Math.PI) / 8)] as Pos);
+
 /**
- * Preview under the shape tiles: how the shape looks with 3, 4, 5 and 6 buttons (in its current
+ * Where a dragged button may go near `want`: with the magnet, the nearest of the 16 spots touching
+ * another button; without it, `want` itself. Never overlapping another button. null: nowhere near.
+ */
+function placeButton(pts: Pos[], i: number, want: Pos, magnet: boolean): Pos | null {
+  const others = pts.filter((_, j) => j !== i);
+  const free = (p: Pos) => others.every(o => Math.hypot(o[0] - p[0], o[1] - p[1]) >= 0.98);
+  if (!magnet) return free(want) ? want : null;
+  let best: Pos | null = null;
+  let bestD = Infinity;
+  for (const o of others) {
+    for (const [cx, cy] of COMPASS) {
+      const p: Pos = [o[0] + cx, o[1] + cy];
+      const d = Math.hypot(p[0] - want[0], p[1] - want[1]);
+      if (d < bestD && free(p)) {
+        best = p;
+        bestD = d;
+      }
+    }
+  }
+  return best;
+}
+
+const UD_W = 11, UD_H = 7; // the editing area, in button steps
+const round3 = (v: number) => Math.round(v * 1000) / 1000;
+
+/**
+ * Settings > Shapes > User design: a box for each number of buttons (3 to 7); drag the buttons
+ * with a finger or the pen. Magnet: a button clicks into one of 16 spots around the nearest
+ * button (every 22.5°, touching it). Buttons never overlap. Reset puts them back in a Line.
+ */
+function UserDesignEditor({ s }: { s: Settings }) {
+  const mine = Math.min(7, Math.max(3, toolCount(s)));
+  const [k, setK] = useState(mine);
+  const [areaW, setAreaW] = useState(600);
+  const u = Math.floor(Math.min(areaW / UD_W, 64));
+  const [drag, setDrag] = useState<{ i: number; pts: Pos[] } | null>(null);
+  const saved = designFor(s, k);
+  const pts = drag?.pts ?? saved;
+  const labels = labelsFor(s, k);
+  // Centre the design in the area.
+  const xs = saved.map(p => p[0]), ys = saved.map(p => p[1]);
+  const offX = (UD_W - 1) / 2 - (Math.min(...xs) + Math.max(...xs)) / 2;
+  const offY = (UD_H - 1) / 2 - (Math.min(...ys) + Math.max(...ys)) / 2;
+  const stateRef = useRef({ s, k, pts, drag, offX, offY, u });
+  stateRef.current = { s, k, pts, drag, offX, offY, u };
+  const save = (list: Pos[]) => {
+    const cur = stateRef.current;
+    updateSettings({ userDesign: { ...(cur.s.userDesign ?? {}), [String(cur.k)]: list.map(([x, y]) => [round3(x), round3(y)] as Pos) } });
+  };
+  const responders = useRef<Record<number, ReturnType<typeof PanResponder.create>>>({}).current;
+  const responder = (i: number) => {
+    if (!responders[i]) {
+      let start: Pos = [0, 0];
+      let last: Pos[] = [];
+      responders[i] = PanResponder.create({
+        onStartShouldSetPanResponder: () => true,
+        onMoveShouldSetPanResponder: () => true,
+        onPanResponderTerminationRequest: () => false,
+        onPanResponderGrant: () => {
+          const cur = stateRef.current;
+          start = cur.pts[i];
+          last = cur.pts;
+          setDrag({ i, pts: cur.pts });
+        },
+        onPanResponderMove: (_e, g) => {
+          const cur = stateRef.current;
+          // Kept inside the editing area.
+          const want: Pos = [
+            Math.max(-cur.offX, Math.min(UD_W - 1 - cur.offX, start[0] + g.dx / cur.u)),
+            Math.max(-cur.offY, Math.min(UD_H - 1 - cur.offY, start[1] + g.dy / cur.u)),
+          ];
+          const p = placeButton(last, i, want, cur.s.userMagnet !== false);
+          if (!p) return;
+          last = last.map((q, j) => (j === i ? p : q));
+          setDrag({ i, pts: last });
+        },
+        onPanResponderRelease: () => {
+          save(last);
+          setDrag(null);
+        },
+        onPanResponderTerminate: () => setDrag(null),
+      });
+    }
+    return responders[i];
+  };
+  return (
+    <View>
+      <Section title="User design" />
+      <Text style={styles.tabHint}>
+        Arrange the buttons yourself, for each number of buttons. Drag a button with a finger or the
+        pen. Buttons that touch share one outline; a button on its own gets its own tight outline, and
+        they all move together as one toolbar. Your toolbar has {mine} buttons.
+      </Text>
+      <View style={{ flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center' }}>
+        {[3, 4, 5, 6, 7].map(c => (
+          <Pressable key={c} style={[styles.udCount, c === k && styles.udCountOn]} onPress={() => setK(c)}>
+            <Text style={styles.rotateText}>
+              {c} buttons{c === mine ? ' (yours)' : ''}
+            </Text>
+          </Pressable>
+        ))}
+        <Pressable
+          style={styles.udCount}
+          onPress={() => updateSettings({ userDesign: { ...(s.userDesign ?? {}), [String(k)]: lineDesign(k) } })}>
+          <Text style={styles.rotateText}>Reset</Text>
+        </Pressable>
+      </View>
+      <Toggle
+        label="Magnet"
+        hint="A dragged button clicks into one of 16 places around the nearest button, touching it, like the points of a compass. Off: it stays where you let go (it still can't overlap another button)."
+        value={s.userMagnet !== false}
+        onChange={v => updateSettings({ userMagnet: v })}
+      />
+      <View style={[styles.udArea, { height: UD_H * u }]} onLayout={e => setAreaW(e.nativeEvent.layout.width)}>
+        {pts.map(([x, y], i) => (
+          <View
+            key={`${k}-${i}`}
+            {...responder(i).panHandlers}
+            style={[
+              styles.udBtn,
+              {
+                left: (x + offX) * u + u * 0.04,
+                top: (y + offY) * u + u * 0.04,
+                width: u * 0.92,
+                height: u * 0.92,
+                borderRadius: u * 0.46,
+                backgroundColor: BTN_FILL[labels[i]] ?? '#fff',
+                borderWidth: drag?.i === i ? 3 : 1.2,
+              },
+            ]}>
+            <Text style={{ fontSize: u * 0.38, color: '#000' }}>{labels[i]}</Text>
+          </View>
+        ))}
+      </View>
+    </View>
+  );
+}
+
+/**
+ * Preview under the shape tiles: how the shape looks with 3 to 7 buttons (in its current
  * turn). Automatic: a grid, one row each for the shape it uses in the middle, along an edge and in
  * a corner (Normal or Alternate). The column for your own number of buttons gets a thick border.
  */
 function ShapePreview({ s }: { s: Settings }) {
-  const n = Math.min(6, Math.max(3, toolCount(s)));
+  const n = Math.min(7, Math.max(3, toolCount(s)));
   const at = s.autoTurn ?? 0; // Automatic preview turn
   const rows: { label: string; key: (k: number) => string }[] =
     s.shapeChoice === 'auto'
@@ -258,14 +473,14 @@ function ShapePreview({ s }: { s: Settings }) {
           ]
       : [{ label: '', key: k => `${s.shapeChoice}_${s.shapeTurn}_${extrasFor(s, k)}` }];
   const auto = s.shapeChoice === 'auto';
-  const size = auto ? 110 : 150;
+  const size = auto ? 100 : 130;
   return (
     <View>
       <Section title={auto ? `Preview: Automatic (${s.autoAlt ? 'Alternate' : 'Normal'})` : 'Preview'} />
       {rows.map(r => (
         <View key={r.label || 'one'} style={styles.previewRow}>
           {auto ? <Text style={styles.previewLabel}>{r.label}</Text> : null}
-          {[3, 4, 5, 6].map(k => {
+          {[3, 4, 5, 6, 7].map(k => {
             const pic = SHAPE_PICTURES[r.key(k)];
             return (
               <View key={k} style={[styles.previewCell, k === n && styles.previewCellOn]}>
@@ -296,6 +511,7 @@ const CUSTOM_ACTIONS: { value: CustomAction | 'off'; label: string }[] = [
   { value: 'lastPage', label: 'Last page' },
   { value: 'backPage', label: 'Back (previous page you were on)' },
   { value: 'insertPage', label: 'Insert page' },
+  { value: 'insert', label: 'Insert (picture, PDF or note page, text file)' },
   { value: 'magwrite', label: 'MagWrite (open/close)' },
   { value: 'rotate', label: 'Rotate toolbar' },
 ];
@@ -452,9 +668,15 @@ const MOVE_MODES: { value: Settings['moveMode']; label: string }[] = [
   { value: 'locked', label: 'Locked' },
 ];
 
-const ERASE_ALL_MODES: { value: 'undoable' | 'direct'; label: string }[] = [
+const ERASE_ALL_MODES: { value: 'undoable' | 'hidden' | 'direct'; label: string }[] = [
   { value: 'undoable', label: 'Undoable' },
+  { value: 'hidden', label: 'Undoable, hidden' },
   { value: 'direct', label: 'Direct' },
+];
+const ERASE_BACKUPS: { value: 'off' | 'memory' | 'file'; label: string }[] = [
+  { value: 'off', label: 'Off' },
+  { value: 'memory', label: 'Memory' },
+  { value: 'file', label: 'Backup file' },
 ];
 
 const SIZES: { value: SizeLevel; label: string }[] = [
@@ -829,8 +1051,10 @@ function MagWriteTab({ s }: { s: Settings }) {
       <Text style={styles.tabHint}>
         MagWrite opens a box that shows the page under it enlarged. Write in the box and your writing
         is added to the page at normal size, so you can fit tiny, neat writing into a small space.
-        Erase in the box with the pen's eraser end, or with the eraser button on the box's bar (hold
-        it to switch between the stroke and region eraser). Works in notes.
+        The box follows the tool selected on the toolbar or in NOTE: the pen writes, the eraser erases
+        (stroke or region eraser, as chosen; the spot eraser removes whole strokes in the box) and the
+        lasso selects a rectangle around the loop you draw. The bar along the bottom moves the box,
+        zooms it and closes it. Works in notes.
       </Text>
       <Toggle
         label="MagWrite"
@@ -870,12 +1094,6 @@ function MagWriteTab({ s }: { s: Settings }) {
         value={String(s.magSize ?? 1)}
         onChange={v => updateSettings({ magSize: Number(v) as 0 | 1 | 2 })}
       />
-      <Toggle
-        label="Region eraser in the box"
-        hint="Off: the stroke eraser (removes any stroke it touches). On: draw a loop to remove what's inside it."
-        value={!!s.magRegion}
-        onChange={v => updateSettings({ magRegion: v })}
-      />
       <Section title="For testing" />
       <Text style={styles.diag}>Opened: {magDiag.open}</Text>
       <Text style={styles.diag}>Stroke format: {magDiag.points}</Text>
@@ -884,6 +1102,14 @@ function MagWriteTab({ s }: { s: Settings }) {
       <Text style={styles.diag}>Picture folder: {magDiag.folder}</Text>
       <Text style={styles.diag}>NOTE redraw: {magDiag.redraw}</Text>
       <Text style={styles.diag}>Last gesture: {magDiag.gesture}</Text>
+      <Text style={styles.diag}>What the box did (newest first):</Text>
+      {magDiag.log.length === 0 ? <Text style={styles.diag}>  nothing yet</Text> : null}
+      {magDiag.log.map((l, i) => (
+        <Text key={i} style={styles.diag}>
+          {'  '}
+          {l}
+        </Text>
+      ))}
       <View style={{ height: 40 }} />
     </View>
   );
@@ -1002,10 +1228,17 @@ function SettingsScreen(): React.JSX.Element {
           onChange={v => updateSettings({ topGap: v })}
         />
         <Toggle
-          label="Drag tab at the top"
-          hint="While the toolbar sits at the top, a small tab with a four-way arrow hangs under it. The tab goes away once the toolbar is moved down. This is mostly a visual reminder of where to drag the toolbar from the top. The only differences: with Long press moving, dragging the tab skips the hold, and the tab is the only place the pen can drag the toolbar from."
-          value={s.dragTab}
+          label="Pull tab at the top"
+          hint="While the toolbar sits at the top, a small tab with a four-way arrow hangs under it. The tab goes away once the toolbar is moved down, unless Pull tab below is on. This is mostly a visual reminder of where to drag the toolbar from the top. The only differences: with Long press moving, dragging the tab skips the hold, and the tab is the only place the pen can drag the toolbar from."
+          value={s.dragTab || !!s.pullTab}
+          disabled={!!s.pullTab}
           onChange={v => updateSettings({ dragTab: v })}
+        />
+        <Toggle
+          label="Pull tab"
+          hint="(Wait! I actually like the pull tab! Please have it always showing.)"
+          value={!!s.pullTab}
+          onChange={v => updateSettings({ pullTab: v })}
         />
 
         <Section title="Settings screen" />
@@ -1040,16 +1273,33 @@ function SettingsScreen(): React.JSX.Element {
           label="Erase All"
           hint={
             'Undoable: erases the whole page the way NOTE does; NOTE\'s undo brings it back. The selection flashes for a moment.\n' +
+            'Undoable, hidden: the same, with the selection hidden as soon as it\'s made (testing: the flash may be shorter).\n' +
             'Direct: erases at once with no flash, but can\'t be undone.'
           }
           options={ERASE_ALL_MODES}
           value={s.eraseAllMode}
           onChange={v => updateSettings({ eraseAllMode: v })}
         />
+        <Choice
+          label="Backup before Erase All"
+          hint={
+            'Keeps a copy of the page before Erase All, so Restore page in the eraser panel can bring it back (the last erase of each page).\n' +
+            'Memory: kept until the plugin restarts.\n' +
+            'Backup file: a hidden copy of the note in the plugin\'s own storage; it lasts until the next Erase All of that page.'
+          }
+          options={ERASE_BACKUPS}
+          value={s.eraseBackup ?? 'off'}
+          onChange={v => updateSettings({ eraseBackup: v })}
+        />
 
         <Section title="Custom buttons" />
-        <CustomEditor s={s} index={0} />
-        <CustomEditor s={s} index={1} />
+        <View style={{ flexDirection: 'row' }}>
+          {[0, 1, 2].map(i => (
+            <View key={i} style={{ flex: 1, minWidth: 0, paddingRight: i < 2 ? 8 : 0 }}>
+              <CustomEditor s={s} index={i} />
+            </View>
+          ))}
+        </View>
 
         <Section title="Plugin" />
         <View style={styles.row}>
@@ -1093,6 +1343,7 @@ function SettingsScreen(): React.JSX.Element {
         <Text style={styles.diag}>Custom button: {getActionDiagnostics().custom}</Text>
         <Text style={styles.diag}>Select All: {getActionDiagnostics().selectAll}</Text>
         <Text style={styles.diag}>Erase All: {getActionDiagnostics().eraseAll}</Text>
+        <Text style={styles.diag}>Restore page: {getActionDiagnostics().restore}</Text>
         <Text style={styles.diag}>Read permission: {getActionDiagnostics().permission}</Text>
         <Text style={styles.diag}>Write permission: {getActionDiagnostics().writePermission}</Text>
         <Text style={styles.diag}>
@@ -1100,7 +1351,7 @@ function SettingsScreen(): React.JSX.Element {
         </Text>
         <Text style={styles.diag}>Fast screen mode while dragging: {hover?.fast ?? 'not read yet'}</Text>
         <Text style={styles.footer}>
-          Test build 0.5.29. Uses unofficial Supernote system calls; a firmware update may break them.
+          Test build 0.5.30. Uses unofficial Supernote system calls; a firmware update may break them.
         </Text>
       </ScrollView>
       )}
@@ -1164,6 +1415,10 @@ const styles = StyleSheet.create({
   tileOn: { borderWidth: 4 },
   tilePic: { alignItems: 'center', justifyContent: 'center' },
   autoPic: { fontSize: 18, color: '#000', textAlign: 'center' },
+  udBtn: { position: 'absolute', borderColor: '#000', borderWidth: 1.2, alignItems: 'center', justifyContent: 'center' },
+  udCount: { margin: 4, paddingVertical: 6, paddingHorizontal: 10, borderWidth: 1.2, borderColor: '#000', borderRadius: 8 },
+  udCountOn: { borderWidth: 3.5 },
+  udArea: { marginVertical: 8, borderWidth: 1.2, borderColor: '#000', borderRadius: 10, overflow: 'hidden' },
   autoMini: { width: 64, height: 64, margin: 3, alignItems: 'center', justifyContent: 'center', borderWidth: 1, borderColor: '#d0d0d0', borderRadius: 6 },
   autoMiniOn: { borderWidth: 2, borderColor: '#000' },
   tileText: { fontSize: 16, color: '#000', textAlign: 'center', marginTop: 6 },

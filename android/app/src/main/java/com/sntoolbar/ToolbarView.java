@@ -113,8 +113,8 @@ final class ToolbarView extends View {
      * With 3 buttons the diamonds are triangles (pointing up, and to the left).
      */
     static final int FAM_DIAMOND = 0, FAM_WIDE = 1, FAM_BLOCK = 2, FAM_LINE = 3, FAM_CORNER = 4,
-            FAM_L = 5, FAM_J = 6, FAM_TETRIS = 7;
-    static final int SHAPE_COUNT = 32;
+            FAM_L = 5, FAM_J = 6, FAM_TETRIS = 7, FAM_USER = 8;
+    static final int SHAPE_COUNT = 36;
 
     static int shapeOf(int family, int turn) {
         return family * 4 + (turn & 3);
@@ -138,14 +138,22 @@ final class ToolbarView extends View {
         return shape;
     }
 
-    // ---------------------------------------------------------------- drag tab
-    // While the toolbar sits at the top of the screen (the module decides), a small tab hangs from
-    // the bottom of its outline, at the middle of its width (in a top corner: under its lowest
-    // button, to draw the finger lower down), with a four-way arrow. A finger on the
-    // tab starts below the strip at the top edge where Supernote's pull-down menu opens, so it drags
-    // the toolbar without opening the menu, in any move mode but Locked.
+    // ---------------------------------------------------------------- pull tab
+    // A small tab with a four-way arrow on the outline. At the top of the screen (the module
+    // decides) it hangs from the bottom of the outline, at the middle of its width (in a top
+    // corner: under its lowest button), so a finger on it starts below the strip where Supernote's
+    // pull-down menu opens. With "Pull tab" (always) on, elsewhere it sits on the toolbar's long
+    // side, centred, on the side facing the middle of the screen; in a bottom corner it sits
+    // diagonally in the inner corner. Works in any move mode but Locked.
 
+    static final int TAB_OFF = 0, TAB_TOP = 1, TAB_SIDE = 2, TAB_CORNER = 3;
     private boolean dragTab = false;
+    private int tabKind = TAB_OFF;
+    private float tabDirX = 0, tabDirY = 1; // SIDE: toward the screen's middle; CORNER: diagonal signs
+    private final android.graphics.Matrix tabMatrix = new android.graphics.Matrix();   // tab -> view
+    private final android.graphics.Matrix tabInverse = new android.graphics.Matrix();  // view -> tab
+    private float tabW = 0, tabH = 0;
+    private Path tabPath = new Path();
 
     // Top bubble ("Space at the top", toolbar at the top): the window reaches the top edge of the
     // screen and a see-through capsule outline sits in the space above the toolbar's top row, so
@@ -177,18 +185,49 @@ final class ToolbarView extends View {
         return penDrag && dragging;
     }
 
-    /** on: show the tab. corner: the toolbar is in a top corner, so the tab goes under its lowest part. */
-    void setDragTab(boolean on, boolean corner) {
-        if (dragTab == on && tabLow == corner) return;
-        dragTab = on;
+    /**
+     * kind: TAB_OFF, TAB_TOP (corner: in a top corner, under the lowest part), TAB_SIDE (dx, dy:
+     * toward the middle of the screen, as fractions of its size) or TAB_CORNER (dx, dy: the signs
+     * of the diagonal toward the middle).
+     */
+    void setTab(int kind, boolean corner, float dx, float dy) {
+        if (tabKind == kind && tabLow == corner && tabDirX == dx && tabDirY == dy) return;
+        tabKind = kind;
+        dragTab = kind != TAB_OFF;
         tabLow = corner;
+        tabDirX = dx;
+        tabDirY = dy;
         relayout();
         requestLayout();
         invalidate();
     }
 
-    /** The lowest point of the outline straight below x (button circles, links, polygon edges). */
-    private float outlineBottomAt(PointF[] c, java.util.List<int[]> lk, float x, float fallback) {
+    /** The middle of the buttons' box, in view coordinates (to keep the toolbar still when the tab moves). */
+    float buttonsCenterX() {
+        float a = Float.MAX_VALUE, b = -Float.MAX_VALUE;
+        for (PointF p : centers) { a = Math.min(a, p.x); b = Math.max(b, p.x); }
+        return centers.length == 0 ? viewW / 2f : (a + b) / 2;
+    }
+
+    float buttonsCenterY() {
+        float a = Float.MAX_VALUE, b = -Float.MAX_VALUE;
+        for (PointF p : centers) { a = Math.min(a, p.y); b = Math.max(b, p.y); }
+        return centers.length == 0 ? viewH / 2f : (a + b) / 2;
+    }
+
+    /** A point (view coordinates) on the pull tab. */
+    private boolean onTab(float x, float y) {
+        if (!tabShown) return false;
+        float[] q = {x, y};
+        tabInverse.mapPoints(q);
+        return Math.abs(q[0]) <= tabW / 2 && q[1] >= -hullR && q[1] <= tabH;
+    }
+
+    /**
+     * How far the outline reaches in direction (ux, uy) along the line through v0 (v0 measured
+     * across, along (-uy, ux)): button circles, links and polygon edges.
+     */
+    private float outlineExtent(PointF[] c, java.util.List<int[]> lk, float ux, float uy, float v0, float fallback) {
         float best = -Float.MAX_VALUE;
         java.util.List<int[]> segs = new java.util.ArrayList<>(lk);
         for (int i = 0; i < polyCount; i++) segs.add(new int[]{i, (i + 1) % polyCount});
@@ -200,9 +239,10 @@ final class ToolbarView extends View {
             }
         }
         for (PointF p : probe) {
-            float dx = x - p.x;
-            if (Math.abs(dx) > hullR) continue;
-            best = Math.max(best, p.y + (float) Math.sqrt(hullR * hullR - dx * dx));
+            float a = p.x * ux + p.y * uy, b = -p.x * uy + p.y * ux;
+            float db = b - v0;
+            if (Math.abs(db) > hullR) continue;
+            best = Math.max(best, a + (float) Math.sqrt(hullR * hullR - db * db));
         }
         return best == -Float.MAX_VALUE ? fallback : best;
     }
@@ -216,8 +256,8 @@ final class ToolbarView extends View {
     }
 
     // ---------------------------------------------------------------- custom buttons
-    // Up to two buttons the user sets up in Settings. JS sends what each one shows; what a tap
-    // does is decided in JS (the tap reports the button's id, "custom1" or "custom2").
+    // Up to three buttons the user sets up in Settings. JS sends what each one shows; what a tap
+    // does is decided in JS (the tap reports the button's id, "custom1", "custom2" or "custom3").
 
     private static final class Custom {
         String id, icon, label, eraser, text;
@@ -226,7 +266,7 @@ final class ToolbarView extends View {
 
     private Custom[] customs = new Custom[0];
 
-    /** [{id: custom1|custom2, icon: pen|eraser|rotate|text, ...}] (custom 1 first) */
+    /** [{id: custom1|custom2|custom3, icon: pen|eraser|rotate|text, ...}] (custom 1 first) */
     void setCustoms(String json) {
         java.util.List<Custom> list = new java.util.ArrayList<>();
         try {
@@ -251,6 +291,40 @@ final class ToolbarView extends View {
         invalidate();
     }
 
+    // ---------------------------------------------------------------- user design
+    // The user's own arrangement for each number of buttons (3 to 7), from Settings > Shapes >
+    // User design: one x, y per button in the order Pen, Lasso, Eraser, Settings, custom buttons,
+    // in units of the distance between touching buttons. Buttons that touch share one outline;
+    // separate ones get their own; all of them move together as one toolbar.
+
+    private final java.util.Map<Integer, float[][]> userDesign = new java.util.HashMap<>();
+
+    /** {"3": [[x, y], ...], ...} */
+    void setUserDesign(String json) {
+        userDesign.clear();
+        try {
+            org.json.JSONObject o = new org.json.JSONObject(json == null || json.isEmpty() ? "{}" : json);
+            java.util.Iterator<String> keys = o.keys();
+            while (keys.hasNext()) {
+                String k = keys.next();
+                org.json.JSONArray a = o.getJSONArray(k);
+                float[][] pos = new float[a.length()][2];
+                for (int i = 0; i < a.length(); i++) {
+                    org.json.JSONArray p = a.getJSONArray(i);
+                    pos[i][0] = (float) p.getDouble(0);
+                    pos[i][1] = (float) p.getDouble(1);
+                }
+                userDesign.put(Integer.parseInt(k), pos);
+            }
+        } catch (Exception ignored) {
+        }
+        if (shape / 4 == FAM_USER) {
+            relayout();
+            requestLayout();
+            invalidate();
+        }
+    }
+
     private Custom custom(String id) {
         for (Custom c : customs) if (c.id.equals(id)) return c;
         return null;
@@ -258,15 +332,15 @@ final class ToolbarView extends View {
 
     /**
      * Toolbar order along a line: Pen, Lasso and Eraser in the centre, Settings next to them, the
-     * custom buttons at the far ends: custom 1, Pen, Lasso, Eraser, Settings, custom 2. With only one
-     * custom button on, it goes at the far end after Settings.
+     * custom buttons at the far ends: custom 1, Pen, Lasso, Eraser, Settings, custom 2, custom 3.
+     * With only one custom button on, it goes at the far end after Settings.
      */
     private String[] buildOrder() {
         java.util.List<String> l = new java.util.ArrayList<>();
         if (customs.length >= 2) l.add(customs[0].id);
         l.add(PEN); l.add(LASSO); l.add(ERASER);
         if (showSettings) l.add(SETTINGS);
-        if (customs.length >= 2) l.add(customs[1].id);
+        if (customs.length >= 2) for (int i = 1; i < customs.length; i++) l.add(customs[i].id);
         else if (customs.length == 1) l.add(customs[0].id);
         return l.toArray(new String[0]);
     }
@@ -324,7 +398,7 @@ final class ToolbarView extends View {
         if (tool == MotionEvent.TOOL_TYPE_STYLUS) {
             int a = ev.getActionMasked();
             if (a == MotionEvent.ACTION_HOVER_ENTER || a == MotionEvent.ACTION_HOVER_MOVE) {
-                boolean on = tabShown && tabRect.contains(ev.getX(), ev.getY()) && buttonAt(ev.getX(), ev.getY()) == null;
+                boolean on = onTab(ev.getX(), ev.getY()) && buttonAt(ev.getX(), ev.getY()) == null;
                 if (on) {
                     main.removeCallbacks(tabLeft);
                     setPenOnTab(true);
@@ -468,6 +542,14 @@ final class ToolbarView extends View {
         } else if (fam == FAM_TETRIS) {
             layoutTetris(names, step, pts, nm);
             neighbourLinks(pts, step, lk);
+        } else if (fam == FAM_USER) {
+            String[] all = coreFirst();
+            float[][] pos = userDesign.get(n);
+            for (int i = 0; i < n; i++) {
+                boolean has = pos != null && i < pos.length;
+                add(pts, nm, all[i], (has ? pos[i][0] : i) * step, (has ? pos[i][1] : 0) * step);
+            }
+            neighbourLinks(pts, step, lk);
         } else {
             PointF[] c = fam == FAM_LINE ? rowCenters(n, step)
                     : fam == FAM_CORNER ? cornerCenters(n, step) : armCenters(n, step, fam == FAM_L);
@@ -495,28 +577,66 @@ final class ToolbarView extends View {
             minY = Math.min(minY, p.y); maxY = Math.max(maxY, p.y);
         }
         float margin = 2 * dp;
-        float bottom = maxY + hullR;
+        float bx0 = minX - hullR, by0 = minY - hullR, bx1 = maxX + hullR, by1 = maxY + hullR;
         tabShown = dragTab && moveMode != MOVE_LOCKED && c.length > 0;
+        tabPath = new Path();
         if (tabShown) {
-            float tx = (minX + maxX) / 2;
-            if (tabLow) {
-                // Centred under the lowest button(s), e.g. the end of the arm down the screen's side.
-                float sum = 0;
-                int k = 0;
-                for (PointF p : c) if (p.y > maxY - dp) { sum += p.x; k++; }
-                if (k > 0) tx = sum / k;
+            // Direction the tab points (ux, uy) and where across it sits (v0).
+            float ux = 0, uy = 1, v0;
+            float cx = (minX + maxX) / 2, cy = (minY + maxY) / 2;
+            if (tabKind == TAB_CORNER) {
+                float k = (float) Math.sqrt(0.5);
+                ux = Math.signum(tabDirX) * k;
+                uy = Math.signum(tabDirY) * k;
+                // The inner corner: across from the button deepest in the corner (the bend).
+                PointF deep = c[0];
+                for (PointF p : c) if (p.x * ux + p.y * uy < deep.x * ux + deep.y * uy) deep = p;
+                v0 = -deep.x * uy + deep.y * ux;
+            } else if (tabKind == TAB_SIDE) {
+                float w = maxX - minX, h = maxY - minY;
+                boolean vertical; // the tab goes above or below
+                if (w > h * 1.15f) vertical = true;
+                else if (h > w * 1.15f) vertical = false;
+                else vertical = Math.abs(tabDirY) >= Math.abs(tabDirX);
+                if (vertical) { ux = 0; uy = tabDirY < 0 ? -1 : 1; }
+                else { ux = tabDirX < 0 ? -1 : 1; uy = 0; }
+                v0 = -cx * uy + cy * ux; // centred along the long side
+            } else {
+                float tx = cx;
+                if (tabLow) {
+                    // Centred under the lowest button(s), e.g. the end of the arm down the screen's side.
+                    float sum = 0;
+                    int k = 0;
+                    for (PointF p : c) if (p.y > maxY - dp) { sum += p.x; k++; }
+                    if (k > 0) tx = sum / k;
+                }
+                v0 = -tx; // ux 0, uy 1: across is -x
             }
-            float yb = outlineBottomAt(c, lk, tx, maxY + hullR);
-            float tw = d, th = d * 0.5f; // as wide as one button
-            tabRect.set(tx - tw / 2, yb - hullR, tx + tw / 2, yb + th);
-            bottom = Math.max(bottom, yb + th);
+            float depth = outlineExtent(c, lk, ux, uy, v0, (ux * cx + uy * cy) + hullR);
+            tabW = d; // as wide as one button
+            tabH = d * 0.5f;
+            // Tab coordinates: x across, y outward from the outline (0 at the outline).
+            float vx = -uy, vy = ux;
+            float baseX = v0 * vx + depth * ux, baseY = v0 * vy + depth * uy;
+            tabMatrix.setValues(new float[]{vx, ux, baseX, vy, uy, baseY, 0, 0, 1});
+            float r = tabW * 0.3f;
+            tabPath.addRoundRect(new RectF(-tabW / 2, -hullR, tabW / 2, tabH), new float[]{0, 0, 0, 0, r, r, r, r}, Path.Direction.CW);
+            tabPath.transform(tabMatrix);
+            RectF tb = new RectF();
+            tabPath.computeBounds(tb, true);
+            bx0 = Math.min(bx0, tb.left); by0 = Math.min(by0, tb.top);
+            bx1 = Math.max(bx1, tb.right); by1 = Math.max(by1, tb.bottom);
         }
-        float ox = -minX + hullR + margin, oy = -minY + hullR + margin + topFill;
+        float ox = -bx0 + margin, oy = -by0 + margin + topFill;
         for (PointF p : c) p.offset(ox, oy);
-        tabRect.offset(ox, oy);
+        tabPath.offset(ox, oy);
+        tabMatrix.postTranslate(ox, oy);
+        tabMatrix.invert(tabInverse);
+        tabPath.computeBounds(tabRect, true);
+        if (!tabShown) tabRect.setEmpty();
         centers = c;
-        viewW = (int) Math.ceil(maxX - minX + 2 * (hullR + margin));
-        viewH = (int) Math.ceil(bottom - minY + hullR + 2 * margin + topFill);
+        viewW = (int) Math.ceil(bx1 - bx0 + 2 * margin);
+        viewH = (int) Math.ceil(by1 - by0 + 2 * margin + topFill);
         buildOutline();
         stroke.setStrokeWidth(1.5f * dp);
         text.setTextSize(10 * dp * s);
@@ -558,11 +678,13 @@ final class ToolbarView extends View {
         if (wide) {
             add(pts, nm, PEN, -v, 0); add(pts, nm, LASSO, 0, -h); add(pts, nm, fourth, v, 0); add(pts, nm, ERASER, 0, h);
             // One more: right of the right button. Two: custom 2 there and custom 1 left of the Pen.
+            // Three: custom 3 right of custom 2.
             if (rest.size() == 1) { add(pts, nm, rest.get(0), v + step, 0); lk.add(new int[]{2, 4}); }
             if (rest.size() >= 2) {
                 add(pts, nm, rest.get(1), v + step, 0); lk.add(new int[]{2, 4});
                 add(pts, nm, rest.get(0), -v - step, 0); lk.add(new int[]{0, 5});
             }
+            if (rest.size() >= 3) { add(pts, nm, rest.get(2), v + 2 * step, 0); lk.add(new int[]{4, 6}); }
             return;
         }
         if (rest.size() >= 2) {
@@ -572,6 +694,11 @@ final class ToolbarView extends View {
             add(pts, nm, PEN, 0, 0); add(pts, nm, ERASER, step / 2, y1); add(pts, nm, rest.get(0), step / 2, y2);
             add(pts, nm, rest.get(1), 0, y3); add(pts, nm, fourth, -step / 2, y2); add(pts, nm, LASSO, -step / 2, y1);
             polyCount = 6;
+            if (rest.size() >= 3) {
+                // 7 buttons: custom 3 as a tail, below custom 2 (or above the Pen, toward the middle).
+                if (tailUp) { add(pts, nm, rest.get(2), 0, -step); lk.add(new int[]{0, 6}); }
+                else { add(pts, nm, rest.get(2), 0, y3 + step); lk.add(new int[]{3, 6}); }
+            }
             return;
         }
         add(pts, nm, PEN, 0, -v); add(pts, nm, ERASER, h, 0); add(pts, nm, fourth, 0, v); add(pts, nm, LASSO, -h, 0);
@@ -664,10 +791,7 @@ final class ToolbarView extends View {
     private void buildOutline() {
         Path u = outlinePath(hullR);
         if (tabShown) {
-            Path tab = new Path();
-            float r = tabRect.width() * 0.3f;
-            tab.addRoundRect(tabRect, new float[]{0, 0, 0, 0, r, r, r, r}, Path.Direction.CW);
-            u.op(tab, Path.Op.UNION);
+            u.op(tabPath, Path.Op.UNION);
         }
         hull.set(u);
         bubbleRect.setEmpty();
@@ -859,7 +983,11 @@ final class ToolbarView extends View {
         stroke.setStrokeWidth(outline);
         canvas.drawPath(hull, stroke);
         stroke.setStrokeWidth(1.2f * dp);
-        if (tabShown) drawMoveArrows(canvas, tabRect.centerX(), tabRect.bottom - (tabRect.bottom - tabRect.top - hullR) / 2);
+        if (tabShown) {
+            float[] m = {0, tabH / 2};
+            tabMatrix.mapPoints(m);
+            drawMoveArrows(canvas, m[0], m[1]);
+        }
         for (int i = 0; i < order.length; i++) {
             PointF c = centers[i];
             canvas.drawCircle(c.x, c.y, d / 2, white);
@@ -973,6 +1101,21 @@ final class ToolbarView extends View {
             stroke.setStrokeWidth(1.8f * dp);
             canvas.drawLine(cx - p, py, cx + p, py, stroke);
             canvas.drawLine(cx, py - p, cx, py + p, stroke);
+            stroke.setStrokeWidth(1.2f * dp);
+        } else if ("tray".equals(c.icon)) {
+            // Insert: an arrow down into a tray.
+            stroke.setStrokeWidth(1.8f * dp);
+            float tw = s * 0.36f, ty = cy + s * 0.12f, td = s * 0.2f;
+            Path tray = new Path();
+            tray.moveTo(cx - tw, ty);
+            tray.lineTo(cx - tw, ty + td);
+            tray.lineTo(cx + tw, ty + td);
+            tray.lineTo(cx + tw, ty);
+            canvas.drawPath(tray, stroke);
+            float top = cy - s * 0.4f, tip = cy + s * 0.18f, hw = s * 0.14f;
+            canvas.drawLine(cx, top, cx, tip, stroke);
+            canvas.drawLine(cx - hw, tip - hw, cx, tip, stroke);
+            canvas.drawLine(cx + hw, tip - hw, cx, tip, stroke);
             stroke.setStrokeWidth(1.2f * dp);
         } else if ("eraser".equals(c.icon)) {
             drawEraser(canvas, cx, cy, s, "region".equals(c.eraser));
@@ -1117,7 +1260,7 @@ final class ToolbarView extends View {
             case MotionEvent.ACTION_DOWN:
                 penDrag = false;
                 if (tool == MotionEvent.TOOL_TYPE_STYLUS && tabShown && buttonAt(ev.getX(), ev.getY()) == null
-                        && tabRect.contains(ev.getX(), ev.getY())) {
+                        && onTab(ev.getX(), ev.getY())) {
                     // The pen on the drag tab: it can drag the toolbar from here (and only here).
                     penDrag = true;
                     main.removeCallbacks(tabLeft);
@@ -1145,7 +1288,7 @@ final class ToolbarView extends View {
                 }
                 downButton = buttonAt(ev.getX(), ev.getY());
                 // Below the outline: only the tab's visible part counts as the tab.
-                downOnTab = tabShown && downButton == null && tabRect.contains(ev.getX(), ev.getY());
+                downOnTab = downButton == null && onTab(ev.getX(), ev.getY());
                 // The top fill is for looks: a touch there neither drags nor taps.
                 downInFill = topFill > 0 && downButton == null && ev.getY() < topFill;
                 downRawX = ev.getRawX();

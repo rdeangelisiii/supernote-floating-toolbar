@@ -25,10 +25,20 @@ export const magDiag = {
   folder: 'not used yet',
   redraw: 'not needed yet',
   gesture: 'none yet',
+  /** The latest things the box did, newest first. */
+  log: [] as string[],
 };
 const diagListeners = new Set<() => void>();
-function diag(key: keyof typeof magDiag, text: string) {
+type DiagKey = Exclude<keyof typeof magDiag, 'log'>;
+function diag(key: DiagKey, text: string) {
   magDiag[key] = text;
+  diagListeners.forEach(l => l());
+}
+/** Add a line to the event log (the last 8 are kept). */
+function event(text: string) {
+  const t = new Date();
+  const hh = `${t.getHours()}`.padStart(2, '0'), mm = `${t.getMinutes()}`.padStart(2, '0'), ss = `${t.getSeconds()}`.padStart(2, '0');
+  magDiag.log = [`${hh}:${mm}:${ss} ${text}`, ...magDiag.log].slice(0, 8);
   diagListeners.forEach(l => l());
 }
 export function watchMagDiag(cb: () => void): () => void {
@@ -104,6 +114,9 @@ export async function openMagWrite(x = -1, y = -1): Promise<string | null> {
   strokesDone = 0;
   dirty = false;
   sendPen(s);
+  sendTool();
+  startFallbackRefresh();
+  event(`opened on page ${num + 1}, tool: ${boxTool()}`);
   diag('open', `page ${num + 1}, ${w}×${h}; loading the picture`);
   void refreshPicture();
   void enqueue(checkPointFormat);
@@ -113,6 +126,48 @@ export async function openMagWrite(x = -1, y = -1): Promise<string | null> {
 export function closeMagWrite() {
   open = false;
   Toolbar.magClose();
+}
+
+// ------------------------------------------------------------------ the selected tool
+// The box follows the tool selected on the toolbar or in NOTE (the toolbar reports it).
+
+let tool: 'pen' | 'eraser' | 'lasso' | null = 'pen';
+
+/** The toolbar's tool changed (pen, eraser, lasso; null: something else, treated as the pen). */
+export function magToolChanged(t: string | null) {
+  tool = t === 'eraser' || t === 'lasso' ? t : 'pen';
+  if (open) sendTool();
+}
+
+function boxTool(): 'pen' | 'erase' | 'region' | 'lasso' {
+  if (tool === 'lasso') return 'lasso';
+  if (tool === 'eraser') return getSettings().eraserMode === 'region' ? 'region' : 'erase';
+  return 'pen';
+}
+
+let sentTool = '';
+function sendTool() {
+  const t = boxTool();
+  if (t !== sentTool || !open) event(`tool: ${t === 'erase' ? 'eraser' : t === 'region' ? 'region eraser' : t}`);
+  sentTool = t;
+  Toolbar.magSetTool(t);
+}
+
+// Without Capture's input monitor the box can't tell when the page is written on outside it, so
+// it refreshes its picture every few seconds instead.
+let fallbackTimer: ReturnType<typeof setInterval> | null = null;
+async function startFallbackRefresh() {
+  if (fallbackTimer) clearInterval(fallbackTimer);
+  fallbackTimer = null;
+  if (await Toolbar.monitorRunning()) return;
+  fallbackTimer = setInterval(() => {
+    if (!open) {
+      if (fallbackTimer) clearInterval(fallbackTimer);
+      fallbackTimer = null;
+      return;
+    }
+    void refreshPicture();
+  }, 5000);
 }
 
 /** The box draws new strokes at the pen's real width × zoom, in its color. */
@@ -282,8 +337,10 @@ async function addStroke(xyp: number[]) {
     const res: any = await PluginCommAPI.insertPageElements([el], page.page, null);
     if (!res?.success || res.result === false) {
       diag('write', `NOTE refused the stroke (${errText(res)})`);
+      event(`stroke refused (${errText(res)})`);
     } else {
       diag('write', `added a stroke of ${pts.length} points (type ${pen.type}, color ${pen.color}, thickness ${pen.width})`);
+      event(`wrote a stroke (pen type ${pen.type}, color ${pen.color}, size ${sizeLabel(pen.type, pen.width)})`);
       strokeCache = null; // the page changed
       dirty = true;
     }
@@ -331,6 +388,17 @@ function distToSegment(p: Pt, a: Pt, b: Pt): number {
   return Math.hypot(p.x - (a.x + t * dx), p.y - (a.y + t * dy));
 }
 
+/** Whether a stroke's line comes within r of the eraser's path (both checked as lines, not dots). */
+function touches(pts: Pt[], path: Pt[], r: number): boolean {
+  if (pts.length === 0) return false;
+  const near = (p: Pt, line: Pt[]) => {
+    if (line.length === 1) return Math.hypot(p.x - line[0].x, p.y - line[0].y) <= r;
+    for (let i = 1; i < line.length; i++) if (distToSegment(p, line[i - 1], line[i]) <= r) return true;
+    return false;
+  };
+  return pts.some(p => near(p, path)) || path.some(p => near(p, pts));
+}
+
 function inside(p: Pt, poly: Pt[]): boolean {
   let c = false;
   for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
@@ -346,28 +414,35 @@ async function erase(xy: number[], region: boolean) {
   for (let i = 0; i + 1 < xy.length; i += 2) path.push({ x: xy[i], y: xy[i + 1] });
   if (path.length === 0) return;
   try {
-    const strokes = await pageStrokes();
-    const radius = Math.max(3, page.w / 400); // about 1.5 screen pixels' reach at 2× on a Manta page
-    const hit = strokes.filter(s => {
-      if (region) {
-        if (path.length < 3) return false;
-        const inCount = s.pts.filter(p => inside(p, path)).length;
-        return s.pts.length > 0 && inCount / s.pts.length >= 0.9;
-      }
-      return s.pts.some(p => {
-        if (path.length === 1) return Math.hypot(p.x - path[0].x, p.y - path[0].y) <= radius;
-        for (let i = 1; i < path.length; i++) if (distToSegment(p, path[i - 1], path[i]) <= radius) return true;
-        return false;
+    // The eraser reaches about 1.5 mm from its path (page pixels: about 300 per inch on a page
+    // 1404 wide, scaled for other pages).
+    const radius = Math.max(6, (page.w / 1404) * 300 / 25.4 * 1.5);
+    const find = (strokes: { num: number; pts: Pt[] }[]) =>
+      strokes.filter(s => {
+        if (region) {
+          if (path.length < 3) return false;
+          const inCount = s.pts.filter(p => inside(p, path)).length;
+          return s.pts.length > 0 && inCount / s.pts.length >= 0.9;
+        }
+        return touches(s.pts, path, radius);
       });
-    });
+    let hit = find(await pageStrokes());
+    if (hit.length === 0) {
+      // NOTE may not have saved the latest strokes yet: save, wait a moment and read again.
+      strokeCache = null;
+      await new Promise(r => setTimeout(r, 400));
+      hit = find(await pageStrokes());
+    }
     if (hit.length === 0) {
       diag('erase', 'nothing under the eraser');
+      event(`${region ? 'region erase' : 'erase'}: nothing under it`);
       return;
     }
     const res: any = await PluginCommAPI.deletePageElements(hit.map(s => s.num), page.page, null);
     if (!res?.success || res.result === false) diag('erase', `NOTE refused (${errText(res)})`);
     else {
       diag('erase', `erased ${hit.length} stroke${hit.length === 1 ? '' : 's'}`);
+      event(`${region ? 'region erase' : 'erase'}: removed ${hit.length} stroke${hit.length === 1 ? '' : 's'}`);
       dirty = true;
     }
     strokeCache = null;
@@ -375,6 +450,32 @@ async function erase(xy: number[], region: boolean) {
     diag('erase', `failed (${String(e)})`);
   }
   refreshSoon(300);
+}
+
+// ------------------------------------------------------------------ lasso
+
+/** Lasso a rectangle around the loop drawn in the box (a plugin can only lasso rectangles). */
+async function lasso(xy: number[]) {
+  if (!page) return;
+  const xs: number[] = [], ys: number[] = [];
+  for (let i = 0; i + 1 < xy.length; i += 2) {
+    xs.push(xy[i]);
+    ys.push(xy[i + 1]);
+  }
+  if (xs.length < 2) return;
+  const rect = {
+    left: Math.round(Math.min(...xs)),
+    top: Math.round(Math.min(...ys)),
+    right: Math.round(Math.max(...xs)),
+    bottom: Math.round(Math.max(...ys)),
+  };
+  try {
+    await PluginNoteAPI.saveCurrentNote();
+    const res: any = await PluginCommAPI.lassoElements(rect);
+    event(res?.success && res.result !== false ? 'lassoed a rectangle around the loop' : `lasso failed (${errText(res)})`);
+  } catch (e) {
+    event(`lasso failed (${String(e)})`);
+  }
 }
 
 // ------------------------------------------------------------------ wiring
@@ -387,14 +488,22 @@ function onEvent(e: MagEvent) {
       await addStroke(e.points);
       strokesDone = Math.max(strokesDone, no);
     });
+  } else if (e.kind === 'lasso') {
+    void enqueue(() => lasso(e.points));
+  } else if (e.kind === 'outside') {
+    // Written or erased on the page outside the box: refresh the picture once the pen pauses.
+    if (open) refreshSoon(1200);
   } else if (e.kind === 'moved') {
     const p = page;
+    event('box moved');
     void enqueue(() => redrawNote(p, 'box moved'));
+    refreshSoon(600);
   }
   else if (e.kind === 'erase') void enqueue(() => erase(e.points, e.region));
   else if (e.kind === 'prefs') updateSettings({ magZoom: e.zoom, magRegion: e.region });
   else if (e.kind === 'closed') {
     const p = page;
+    event(`closed${e.why && e.why !== 'closed' ? ` (${e.why})` : ''}`);
     if (e.why === 'closed' || e.why === '') void enqueue(() => redrawNote(p, 'box closed'));
     open = false;
     page = null;
@@ -423,6 +532,9 @@ export function startMagWrite() {
       last = key;
       configure(s);
     }
-    if (open) sendPen(s);
+    if (open) {
+      sendPen(s);
+      sendTool(); // the eraser type may have changed
+    }
   });
 }
