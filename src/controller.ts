@@ -1,9 +1,13 @@
 // What the toolbar buttons do. Runs in the plugin's background JS runtime.
 import { magToolChanged, toggleMagWrite } from './magwrite';
-import { pagePicture, pluginFolder, templatePicture } from './pictures';
-import { insertDiag, runInsert } from './insert';
+import { toggleMV2 } from './mv2';
+import { pagePicture, pictureFolders, pluginFolder, templatePicture } from './pictures';
+import { insertDiag, removableInsert, removeLastInsert, runInsert } from './insert';
+import { checkShapes, prepareForInsert, undoPrepare } from './reinsert';
+import { saveAndSettle, waitForNote } from './notewait';
 import { cleanUpTextBox, insertTextBox, textBoxDiag, textBoxPending } from './textbox';
-import { describe, moveOnto, scanOffPage, shrinkable, shrinkOnto, type OffPageItem, type OffPageScan } from './offpage';
+import { describe, moveOnto, offPageDiag, scanOffPage, shrinkable, shrinkOnto, slideAllOnto, type OffPageItem, type OffPageScan } from './offpage';
+import { layerDiag, otherLayersHint } from './layers';
 import { PluginCommAPI, PluginFileAPI, PluginManager, PluginNoteAPI } from 'sn-plugin-lib';
 import {
   Toolbar,
@@ -108,6 +112,7 @@ function pushConfig(s: Settings = getSettings()) {
     shapeMode: s.shapeMode === 'live' ? 2 : 1,
     fixedShape: s.shapeChoice === 'auto' ? -1 : shapeNumber(s.shapeChoice, s.shapeTurn),
     autoAlt: s.autoAlt,
+    autoRotate: !!s.autoRotate && s.shapeChoice !== 'auto' && s.shapeChoice !== 'user',
     autoTurn: s.autoTurn ?? 0,
     magnet: s.magnet,
     topGap: s.topGap,
@@ -332,6 +337,7 @@ function customsForToolbar(s: Settings): string {
     if (c.action === 'insertPage') return [{ ...base, icon: 'insert' }];
     if (c.action === 'insert') return [{ ...base, icon: 'tray' }];
     if (c.action === 'magwrite') return [{ ...base, icon: 'magnify' }];
+    if (c.action === 'mv2') return [{ ...base, icon: 'text', text: 'M2' }];
     return [{ ...base, icon: 'text', text: symbols[c.action] ?? '?' }];
   });
   return JSON.stringify(list);
@@ -353,6 +359,15 @@ async function onCustom(id: CustomId): Promise<void> {
       return;
     }
     await selectTool(id);
+    return;
+  }
+  if (c.action === 'mv2') {
+    if (!getSettings().mv2On) {
+      showNote('MV2 is off. Turn it on in Settings > MV2.');
+      return;
+    }
+    const why = await toggleMV2();
+    if (why) showNote(why);
     return;
   }
   if (c.action === 'magwrite') {
@@ -391,11 +406,7 @@ async function onCustom(id: CustomId): Promise<void> {
     }
     actionDiag.custom = `textBox: ${textBoxDiag.last}`;
     if (why) showNote(`Text box didn't work: ${why}`);
-    else watchTextBox();
-    return;
-  }
-  if (c.action === 'eraseAll' || c.action === 'clearPage') {
-    showEraseConfirm(c.action === 'clearPage');
+    else if (textBoxDiag.hint) showNote(textBoxDiag.hint);
     return;
   }
   if (c.action === 'rotate') {
@@ -490,10 +501,25 @@ async function runPageAction(action: CustomButton['action']): Promise<string | n
  * in turn until one is accepted: a picture of this page's background, the page's template name,
  * then the matching built-in template (its name, then its picture).
  */
+/** The background that worked for the page added last, reused for the page after it (long text inserts). */
+let lastTemplate: { path: string; page: number; template: string } | null = null;
+
 async function insertPageAfter(cur: { path: string; page: number }): Promise<string | null> {
   if (!(await ensureWrite())) return NO_PERMISSION;
   await PluginNoteAPI.saveCurrentNote();
   const tries: string[] = [];
+  const reuse = lastTemplate && lastTemplate.path === cur.path && lastTemplate.page === cur.page ? lastTemplate.template : null;
+  if (reuse) {
+    const r: any = await PluginFileAPI.insertNotePage({ notePath: cur.path, page: cur.page + 1, template: reuse });
+    if (r?.success && r.result !== false) {
+      lastTemplate = { path: cur.path, page: cur.page + 1, template: reuse };
+      await PluginCommAPI.reloadFile();
+      const j: any = await PluginCommAPI.jumpToPage(cur.page + 1);
+      if (!j?.success || j.result === false) return `the page was added, but turning to it failed (${sdkError(j)})`;
+      notePage(cur.path, cur.page + 1, true);
+      return null;
+    }
+  }
   const bg = await templatePicture(cur.path, cur.page, 'insert-template.png');
   if (bg.path) tries.push(bg.path);
   let name = '';
@@ -517,7 +543,10 @@ async function insertPageAfter(cur: { path: string; page: number }): Promise<str
   const failed: string[] = [];
   for (const template of tries) {
     res = await PluginFileAPI.insertNotePage({ notePath: cur.path, page: cur.page + 1, template });
-    if (res?.success && res.result !== false) break;
+    if (res?.success && res.result !== false) {
+      lastTemplate = { path: cur.path, page: cur.page + 1, template };
+      break;
+    }
     failed.push(`${template.split('/').pop()}: ${sdkError(res)}`);
     res = null;
   }
@@ -660,6 +689,11 @@ function closeMenu() {
 
 // ------------------------------------------------------------------ menus
 
+// Set panel widths (dp at toolbar size 1.0; scaled with the toolbar). The panels never measure
+// their contents to decide how wide to be.
+const PEN_PANEL_DP = 300;
+const SMALL_PANEL_DP = 260;
+
 function showPenMenu() {
   const p = pen();
   const favs = getSettings().favorites ?? [];
@@ -672,9 +706,9 @@ function showPenMenu() {
   const entries: MenuEntry[] = [
     { type: 'close', id: 'menuClose' }, // the pen panel stays open after a choice: a visible way to close it
     // Keep open: writing on the page doesn't close the panel (✕ or the Pen button still do).
-    { type: 'check', id: 'keepOpen', label: 'Keep open while writing', checked: keep },
-    ...(keep ? [{ type: 'keepOpen' as const }, { type: 'grip' as const }] : []),
-    { type: 'header', label: 'Favorites', note: "(toolbar only, not NOTE's saved pens)" },
+    { type: 'topbar', id: 'keepOpen', label: 'Keep open', checked: keep },
+    ...(keep ? [{ type: 'keepOpen' as const }] : []),
+    { type: 'header', label: 'Favorites', note: '(toolbar only)' },
     {
       type: 'favs',
       options: Array.from({ length: MAX_FAVORITES }, (_, i) => {
@@ -694,29 +728,18 @@ function showPenMenu() {
   ];
   entries.push(
     { type: 'header', label: 'Pen' },
-    { type: 'row', options: PEN_TYPES.map(t => ({ id: `type:${t.type}`, label: t.label, checked: t.type === p.type })) },
+    { type: 'segments', options: PEN_TYPES.map(t => ({ id: `type:${t.type}`, label: t.label, checked: t.type === p.type })) },
   );
   const sizes = sizesFor(p.type);
   const current = snapWidth(p.type, p.width);
   if (p.type === PEN_MARKER) {
-    // The marker has one size. Keep the size section, greyed out and laid out like the needle's
+    // The marker has one size. Keep the size section, grayed out and laid out like the needle's
     // sizes, so the panel stays the same size and doesn't blink when switching to the marker.
-    entries.push({ type: 'header', label: 'Size (Marker has one size)' });
-    const grey = sizesFor(PEN_NEEDLE);
-    for (let i = 0; i < grey.length; i += 6) {
-      entries.push({
-        type: 'row',
-        options: grey.slice(i, i + 6).map(s => ({ id: '', label: s.label, enabled: false })),
-      });
-    }
+    entries.push({ type: 'header', label: 'Size', note: '(Marker has one size)' });
+    entries.push({ type: 'grid', cols: 6, options: sizesFor(PEN_NEEDLE).map(s => ({ id: '', label: s.label, enabled: false })) });
   } else if (sizes.length > 1) {
     entries.push({ type: 'header', label: 'Size' });
-    for (let i = 0; i < sizes.length; i += 6) {
-      entries.push({
-        type: 'row',
-        options: sizes.slice(i, i + 6).map(s => ({ id: `size:${s.width}`, label: s.label, checked: s.width === current })),
-      });
-    }
+    entries.push({ type: 'grid', cols: 6, options: sizes.map(s => ({ id: `size:${s.width}`, label: s.label, checked: s.width === current })) });
   }
   // Wavy line at the pen's thickness and color, with - / + to step the size.
   const idx = Math.max(0, sizes.findIndex(z => z.width === current));
@@ -729,9 +752,9 @@ function showPenMenu() {
     taper: p.type === PEN_CALLIGRAPHY,
   });
   entries.push({ type: 'header', label: 'Color' });
-  entries.push({ type: 'row', options: COLORS.map(c => ({ id: `color:${c.color}`, label: c.label, checked: c.color === p.color })) });
+  entries.push({ type: 'segments', options: COLORS.map(c => ({ id: `color:${c.color}`, label: c.label.replace('Dark ', 'Dk ').replace('Light ', 'Lt '), checked: c.color === p.color })) });
   // The pen panel keeps one size whatever is chosen in it (the native side never lets it shrink).
-  entries.unshift({ type: 'fixed', key: 'pen' });
+  entries.unshift({ type: 'fixed', key: 'pen' }, { type: 'width', dp: PEN_PANEL_DP });
   showMenu(entries);
   openMenu = 'pen';
 }
@@ -742,6 +765,7 @@ let eraserNote = '';
 
 function showLassoMenu() {
   showMenu([
+    { type: 'width', dp: SMALL_PANEL_DP },
     { type: 'item', id: 'selectAll', label: 'Select All' },
     { type: 'item', id: 'fixOffPage', label: 'Move off-page items onto the page' },
     ...(lassoNote ? [{ type: 'note' as const, label: lassoNote }] : []),
@@ -750,24 +774,32 @@ function showLassoMenu() {
   openMenu = 'lasso';
 }
 
-function showEraserMenu(restore = false) {
+function showEraserMenu(restore = false, removable = false, checked = false) {
   const mode = getSettings().eraserMode;
+  const note = eraserNote;
   showMenu([
+    { type: 'width', dp: SMALL_PANEL_DP },
     { type: 'item', id: 'spot', label: 'Spot Eraser', checked: mode === 'spot' },
     { type: 'item', id: 'stroke', label: 'Stroke Eraser', checked: mode === 'stroke' },
     { type: 'item', id: 'region', label: 'Region Eraser', checked: mode === 'region' },
+    { type: 'divider' },
     { type: 'item', id: 'eraseAll', label: 'Erase All (undoable)' },
     { type: 'item', id: 'clearPage', label: 'Clear page' },
+    ...(removable ? [{ type: 'item' as const, id: 'removeInsert', label: 'Remove last insert' }] : []),
     ...(restore ? [{ type: 'item' as const, id: 'restorePage', label: 'Restore page' }] : []),
-    ...(eraserNote ? [{ type: 'note' as const, label: eraserNote }] : []),
+    ...(note ? [{ type: 'note' as const, label: note }] : []),
   ]);
   eraserNote = '';
   openMenu = 'eraser';
-  // Restore page shows once a backup of this page is found (checked after the panel opens).
-  if (!restore) {
+  // Restore page and Remove last insert show once they're found to apply (checked after the panel opens).
+  if (!checked) {
     void (async () => {
       const cur = await currentPage();
-      if (cur && openMenu === 'eraser' && (await backupFor(cur))) showEraserMenu(true);
+      if (!cur || openMenu !== 'eraser') return;
+      const [hasBackup, li] = await Promise.all([backupFor(cur), removableInsert(cur)]);
+      if (openMenu !== 'eraser' || (!hasBackup && !li)) return;
+      eraserNote = note;
+      showEraserMenu(!!hasBackup, !!li, true);
     })();
   }
 }
@@ -804,7 +836,7 @@ function geoSummary(elements: any[]): string {
       const g = e.geometry;
       const c = g.ellipseCenterPoint;
       const pts = Array.isArray(g.points) ? g.points : [];
-      return `${g.type} centre ${c ? `${r(c.x)},${r(c.y)}` : '-'} radii ${r(g.ellipseMajorAxisRadius)}/${r(g.ellipseMinorAxisRadius)} angle ${r(g.ellipseAngle)} width ${g.penWidth} points ${pts.length}${pts[0] ? ` first ${r(pts[0].x)},${r(pts[0].y)}` : ''}`;
+      return `${g.type} center ${c ? `${r(c.x)},${r(c.y)}` : '-'} radii ${r(g.ellipseMajorAxisRadius)}/${r(g.ellipseMinorAxisRadius)} angle ${r(g.ellipseAngle)} width ${g.penWidth} points ${pts.length}${pts[0] ? ` first ${r(pts[0].x)},${r(pts[0].y)}` : ''}`;
     });
   return out.length ? out.join('; ') : 'no shapes';
 }
@@ -819,9 +851,13 @@ async function restorePage(): Promise<string | null> {
   if (elements.length === 0) return 'The backup of this page is empty.';
   if (!(await ensureWrite())) return NO_PERMISSION;
   actionDiag.restoreShapes = `kept: ${geoSummary(elements)}`;
+  await saveAndSettle();
+  // Every item gets this page (pictures come back with page -1); circles and ellipses are halved
+  // (NOTE doubles them); pictures whose file is gone are left out.
+  const prep = await prepareForInsert(elements, cur.page);
   // One insert per layer; if a layer's insert is refused, its elements go one at a time.
   const byLayer = new Map<number, any[]>();
-  for (const e of elements) {
+  for (const e of prep.list) {
     const l = typeof e?.layerNum === 'number' ? e.layerNum : 0;
     if (!byLayer.has(l)) byLayer.set(l, []);
     byLayer.get(l)!.push(e);
@@ -844,19 +880,25 @@ async function restorePage(): Promise<string | null> {
     }
   }
   log('restore page', which, put, failed, lastErr);
-  actionDiag.restore = `${which}: put back ${put}, failed ${failed}${failed ? ` (${lastErr})` : ''}`;
-  if (put === 0) return `nothing could be put back (${lastErr})`;
+  actionDiag.restore = `${which}: put back ${put}, failed ${failed}${failed ? ` (${lastErr})` : ''}${prep.missingPictures ? `, ${prep.missingPictures} pictures missing their file` : ''}`;
+  if (put === 0) {
+    undoPrepare(prep);
+    return `nothing could be put back (${lastErr})`;
+  }
   memoryBackups.delete(pageKey(cur));
   try {
-    await PluginNoteAPI.saveCurrentNote();
+    await saveAndSettle();
+    actionDiag.restoreShapes += ` | ${await checkShapes(cur.path, cur.page, prep.shapes)}`;
     const after: any = await PluginFileAPI.getElements(cur.page, cur.path);
-    if (after?.success && Array.isArray(after.result)) actionDiag.restoreShapes += ` | put back: ${geoSummary(after.result)}`;
-  } catch {
-    // only for Diagnostics
+    if (after?.success && Array.isArray(after.result)) actionDiag.restoreShapes += ` | now: ${geoSummary(after.result)}`;
+  } catch (e) {
+    actionDiag.restoreShapes += ` | check failed (${String(e)})`;
   }
   try {
     await PluginCommAPI.reloadFile();
+    await waitForNote(undefined, 3000);
     await PluginCommAPI.jumpToPage(cur.page);
+    await waitForNote(cur.page, 3000);
   } catch {
     // shown at the next redraw
   }
@@ -1040,7 +1082,48 @@ const actionDiag = {
   writePermission: 'not asked yet',
   internetPermission: 'not asked yet',
   twoFingerHold: 'nothing put back yet',
+  stickerTest: 'not run yet',
 };
+/**
+ * Test tab: the sticker route for an insert NOTE's undo can reverse. Selects everything on the open
+ * page with the lasso, saves it as a sticker file, closes the lasso, then puts the sticker back in.
+ * The report says what each step answered; check on the page whether the copy can be erased and
+ * whether NOTE's undo takes it off.
+ */
+export async function stickerTest(): Promise<string> {
+  const steps: string[] = [];
+  const cur = await currentPage();
+  if (!cur) return (actionDiag.stickerTest = `no page open (${pageError})`);
+  const dirs = await pictureFolders();
+  const path = dirs.length ? await Toolbar.picturePath(dirs[0], 'test.sticker') : '';
+  if (!path) return (actionDiag.stickerTest = 'no folder to save the sticker in');
+  ownLassoUntil = Date.now() + 5000;
+  await Toolbar.setPen(LASSO.type, LASSO.width, LASSO.color);
+  try {
+    const rect = { left: 0, top: 0, right: Math.max(1, screen.width), bottom: Math.max(1, screen.height) };
+    const sel: any = await PluginCommAPI.lassoElements(rect);
+    steps.push(`lasso: ${sel?.success && sel.result !== false ? 'ok' : sdkError(sel)}`);
+    if (!sel?.success || sel.result === false) return (actionDiag.stickerTest = steps.join('; '));
+    const counts: any = await PluginCommAPI.getLassoElementTypeCounts();
+    steps.push(`selected: ${JSON.stringify(counts?.result ?? counts)}`);
+    const t0 = Date.now();
+    const saved: any = await PluginCommAPI.saveStickerByLasso(path);
+    steps.push(`save sticker: ${saved?.success && saved.result !== false ? 'ok' : sdkError(saved)} (${Date.now() - t0} ms)`);
+    await PluginCommAPI.setLassoBoxState(2);
+    steps.push(`file: ${(await Toolbar.fileExists(path)) ? 'made' : 'missing'}`);
+    if (!saved?.success || saved.result === false) return (actionDiag.stickerTest = steps.join('; '));
+    await Toolbar.delay(300);
+    const t1 = Date.now();
+    const ins: any = await PluginCommAPI.insertSticker(path);
+    steps.push(`insert sticker: ${ins?.success && ins.result !== false ? 'ok' : sdkError(ins)} (${Date.now() - t1} ms)`);
+  } catch (e) {
+    steps.push(`failed: ${String(e)}`);
+  } finally {
+    await selectTool('pen');
+  }
+  return (actionDiag.stickerTest = steps.join('; '));
+}
+
 export function getActionDiagnostics() {
   return { ...actionDiag };
 }
@@ -1087,8 +1170,18 @@ async function lassoRescue(then: 'selectAll' | 'eraseAll' | null): Promise<strin
   const scan = await scanOffPage(cur);
   if (scan.error) return `NOTE refused the lasso, and the page couldn't be checked (${scan.error}).`;
   actionDiag.offPage = scan.items.length ? scan.items.map(i => `${i.kind} past ${i.side}${i.tooBig ? ' (bigger than the page)' : ''}`).join('; ') : 'nothing off the page';
-  if (scan.items.length === 0) return then ? `NOTE refused the lasso. ${OFFPAGE_HINT}` : 'Nothing runs off this page.';
+  if (scan.items.length === 0) {
+    if (then) {
+      const other = await otherLayersHint(cur.path, cur.page);
+      return other ? `NOTE refused the lasso, and nothing runs off this layer.${other}` : `NOTE refused the lasso. ${OFFPAGE_HINT}`;
+    }
+    // Maybe writing (strokes) runs off: slide everything onto the page together.
+    const r = await slideAllOnto(cur, scan.w, scan.h);
+    actionDiag.offPage += `; ${r}`;
+    return r === 'writing: slid onto the page' ? 'Moved the writing onto the page.' : `Nothing runs off this layer that can be moved.${await otherLayersHint(cur.path, cur.page)}`;
+  }
   const moved = await moveOnto(cur, scan);
+  actionDiag.offPage += ` | ${offPageDiag.route}`;
   if (moved.error) return `${describe(scan.items)}, and moving it failed: ${moved.error}`;
   const { ok, tooSmall } = shrinkable(scan);
   if (ok.length) {
@@ -1103,7 +1196,11 @@ async function lassoRescue(then: 'selectAll' | 'eraseAll' | null): Promise<strin
     return ASKED;
   }
   if (tooSmall.length) return `${describe(tooSmall)}; it's too long to shrink onto the page. Tap it to shorten it, or use Clear page.`;
-  if (!then) return `Moved ${moved.moved} item${moved.moved === 1 ? '' : 's'} onto the page.`;
+  if (!then) {
+    const r = await slideAllOnto(cur, scan.w, scan.h);
+    actionDiag.offPage += `; ${r}`;
+    return `Moved ${moved.moved} item${moved.moved === 1 ? '' : 's'} onto the page${r === 'writing: slid onto the page' ? ', and the writing' : ''}.`;
+  }
   return null;
 }
 
@@ -1122,7 +1219,7 @@ async function selectAll(): Promise<string | null> {
   let height = screen.height;
   if (canRead) {
     const countRes: any = await PluginFileAPI.getElementCounts(cur.path, cur.page);
-    if (countRes?.success && countRes.result === 0) return 'Nothing on this page to select.';
+    if (countRes?.success && countRes.result === 0) return `Nothing on this layer to select.${await otherLayersHint(cur.path, cur.page)}`;
     const sizeRes: any = await PluginFileAPI.getPageSize(cur.path, cur.page);
     if (sizeRes?.success && sizeRes.result?.width > 0 && sizeRes.result?.height > 0) {
       width = sizeRes.result.width;
@@ -1169,7 +1266,7 @@ async function clearPage(): Promise<string | null> {
   const nums = els.map(e => e?.numInPage).filter((n): n is number => typeof n === 'number' && n >= 0);
   if (nums.length === 0) {
     memoryBackups.delete(pageKey(cur));
-    return 'Nothing on this page to clear.';
+    return `Nothing on this layer to clear.${await otherLayersHint(cur.path, cur.page)}`;
   }
   await ensureWrite();
   const del: any = await PluginCommAPI.deletePageElements(nums, cur.page);
@@ -1204,7 +1301,8 @@ async function eraseAllByLasso(): Promise<string | null> {
     const total = counts ? Object.values(counts).reduce<number>((a, v) => a + (typeof v === 'number' ? v : 0), 0) : 0;
     if (!counts || total === 0) {
       await PluginCommAPI.setLassoBoxState(2);
-      return 'Nothing on this page to erase.';
+      const cur = await currentPage();
+      return `Nothing on this layer to erase.${cur ? await otherLayersHint(cur.path, cur.page) : ''}`;
     }
     // Everything selected, deleted the way NOTE's lasso deletes: NOTE's undo brings it back.
     const del: any = await PluginCommAPI.deleteLassoElements();
@@ -1219,9 +1317,7 @@ async function eraseAllByLasso(): Promise<string | null> {
 }
 
 async function onButton(button: ButtonId): Promise<void> {
-  if (textBoxPending() && !(button.startsWith('custom') && customOf(button as CustomId)?.action === 'textBox')) {
-    void movedOnFromTextBox();
-  }
+  // An empty text box stays until the next one is made (a toolbar tap no longer deletes it).
   if (button === 'settingsHold') {
     // A 3 s finger hold on the toolbar: open Settings (never closes it).
     closeMenu();
@@ -1297,6 +1393,12 @@ async function onMenuOption(id: string): Promise<void> {
     // Use a favorite: switch to its pen. The favorite itself never changes here.
     const f = (getSettings().favorites ?? [])[Number(id.slice(4))];
     if (f) {
+      const cur = pen();
+      // Tapping the favorite that's already in use closes the panel with that pen (not with Keep open on).
+      if (!getSettings().penKeepOpen && f.type === cur.type && f.color === cur.color && snapWidth(f.type, f.width) === snapWidth(cur.type, cur.width)) {
+        closeMenu();
+        return;
+      }
       const p = { type: f.type, width: snapWidth(f.type, f.width), color: f.color };
       updateSettings({ lastPen: p });
       Toolbar.setPenDisplay(sizeLabel(p.type, p.width), p.type, p.color);
@@ -1394,6 +1496,21 @@ async function onMenuOption(id: string): Promise<void> {
       else {
         lassoNote = 'Shrunk to fit the page.';
         showLassoMenu();
+      }
+      return;
+    }
+    case 'removeInsert': {
+      closeMenu();
+      let why: string | null;
+      try {
+        why = await removeLastInsert(await currentPage());
+      } catch (e) {
+        why = `it failed: ${String(e)}`;
+      }
+      actionDiag.custom = `remove last insert: ${why ?? 'removed'}`;
+      if (why) {
+        eraserNote = `Remove last insert didn't work: ${why}`;
+        showEraserMenu();
       }
       return;
     }

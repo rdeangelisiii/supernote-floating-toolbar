@@ -31,9 +31,14 @@ import {
   setTestRecording,
   getScreenEventCount,
   takePermissionAsk,
+  stickerTest,
 } from './src/controller';
 import { onTestEvent, TestPad, Toolbar, type TestLine } from './src/native';
 import { magDiag, watchMagDiag } from './src/magwrite';
+import { waitDiag } from './src/notewait';
+import { layerDiag } from './src/layers';
+import { mv2Diag } from './src/mv2';
+import { insertScreenOn, insertScreenShown, onInsertScreen } from './src/insertscreen';
 import { CAPTURE_EVENTS, CAPTURE_TOOL_NAMES, captureLines, captureRule, watchCaptureLines, type CaptureLine } from './src/capture';
 
 const CAPTURE_GROUPS = [...new Set(CAPTURE_EVENTS.map(c => c.group))];
@@ -67,7 +72,7 @@ function Toggle({
   hint?: string;
   value: boolean;
   onChange: (v: boolean) => void;
-  disabled?: boolean; // greyed out and can't be changed
+  disabled?: boolean; // grayed out and can't be changed
 }) {
   return (
     <Pressable style={[styles.row, disabled && { opacity: 0.4 }]} disabled={disabled} onPress={() => onChange(!value)}>
@@ -250,10 +255,18 @@ function ShapesTab({ s }: { s: Settings }) {
         {tile('auto', 'Automatic')}
         {SHAPE_LIST.map(o => tile(o.value, o.label))}
       </View>
-      {s.shapeChoice === 'user' ? <UserDesignEditor s={s} /> : <ShapePreview s={s} />}
-      {s.shapeChoice === 'auto' ? (
+      {s.shapeChoice === 'user' ? <UserDesignEditor s={s} tileW={tileW} /> : <ShapePreview s={s} />}
+      {s.shapeChoice !== 'auto' && s.shapeChoice !== 'user' ? (
+        <Toggle
+          label="Auto rotate"
+          hint="Near an edge, the shape turns so its widest side lies against it; in a corner it turns to fit the corner (an L or J with its long arm along the longer edge). In the middle it keeps the turn you chose with Rotate."
+          value={!!s.autoRotate}
+          onChange={v => updateSettings({ autoRotate: v })}
+        />
+      ) : null}
+      {s.shapeChoice === 'auto' || (s.shapeChoice !== 'user' && s.autoRotate) ? (
         <Choice
-          label="Automatic shape changes"
+          label={s.shapeChoice === 'auto' ? 'Automatic shape changes' : 'Auto rotate changes'}
           hint="When released: it changes once you let go. While dragging: it changes as you move."
           options={SHAPE_MODES}
           value={s.shapeMode}
@@ -283,8 +296,8 @@ function activeIds(s: Settings): Set<string> {
 const BTN_FILL: Record<string, string> = { P: '#969696', L: '#cdcdcd', E: '#cdcdcd', S: '#ebebeb' };
 
 /** A small picture of the design with the buttons that are on (the User design tile). */
-function UserMini({ s, w, h, turn }: { s: Settings; k?: number; w: number; h: number; turn: number }) {
-  const lay = userLayoutOf(s);
+function UserMini({ s, w, h, turn, layout }: { s: Settings; k?: number; w: number; h: number; turn: number; layout?: Record<string, Pos> }) {
+  const lay = layout ?? userLayoutOf(s);
   const on = activeIds(s);
   const ids = USER_IDS.filter(id => on.has(id));
   let pts = ids.map(id => lay[id]);
@@ -320,9 +333,9 @@ const SNAP = 1 / 3;
  * spots touching another button when it's within a third of a step of it; farther away it's
  * free. Never overlapping another button. null: it can't go there.
  */
-function placeButton(pts: Pos[], i: number, want: Pos, magnet: boolean): Pos | null {
+function placeButton(pts: Pos[], i: number, want: Pos, magnet: boolean, blocked: (p: Pos) => boolean = () => false): Pos | null {
   const others = pts.filter((_, j) => j !== i);
-  const free = (p: Pos) => others.every(o => Math.hypot(o[0] - p[0], o[1] - p[1]) >= 0.98);
+  const free = (p: Pos) => !blocked(p) && others.every(o => Math.hypot(o[0] - p[0], o[1] - p[1]) >= 0.98);
   if (magnet) {
     let best: Pos | null = null;
     let bestD = Infinity;
@@ -342,6 +355,69 @@ function placeButton(pts: Pos[], i: number, want: Pos, magnet: boolean): Pos | n
 }
 
 const UD_W = 11, UD_H = 7; // the editing area, in button steps
+// The two saved-layout cards sit beside the area, on the right, so the whole area is free for buttons.
+const CARDS_LEFT = UD_W, CARDS_TOP = UD_H;
+/** Whether a button at area position (x, y) (its top-left, in steps) would cover the cards. */
+const onCards = (x: number, y: number) => x + 0.96 > CARDS_LEFT && y + 0.96 > CARDS_TOP;
+/** The free area's offset that centers a design in it (left of the cards, full height). */
+function centerOff(list: Pos[]): Pos {
+  const xs = list.map(p => p[0]), ys = list.map(p => p[1]);
+  const w = Math.max(...xs) - Math.min(...xs) + 1, h = Math.max(...ys) - Math.min(...ys) + 1;
+  // Narrow enough: center left of the cards; else above them, else the whole box.
+  if (w <= CARDS_LEFT) return [(CARDS_LEFT - w) / 2 - Math.min(...xs), (UD_H - h) / 2 - Math.min(...ys)];
+  if (h <= CARDS_TOP) return [(UD_W - w) / 2 - Math.min(...xs), (CARDS_TOP - h) / 2 - Math.min(...ys)];
+  return [(UD_W - w) / 2 - Math.min(...xs), (UD_H - h) / 2 - Math.min(...ys)];
+}
+const sameLayout = (a: Record<string, Pos> | null | undefined, b: Record<string, Pos>) =>
+  !!a && USER_IDS.every(id => a[id] && Math.abs(a[id][0] - b[id][0]) < 1e-3 && Math.abs(a[id][1] - b[id][1]) < 1e-3);
+
+/**
+ * Magnet turned on: buttons that nearly touch another (but aren't joined) click into the nearest
+ * touching spot. Buttons far from all others stay where they are.
+ */
+function snapNear(list: Pos[], blocked: (p: Pos) => boolean): Pos[] {
+  const out = list.map(p => [p[0], p[1]] as Pos);
+  for (let pass = 0; pass < 3; pass++) {
+    let moved = false;
+    out.forEach((p, i) => {
+      const d = Math.min(...out.filter((_, j) => j !== i).map(o => Math.hypot(o[0] - p[0], o[1] - p[1])));
+      if (d <= 1.02 || d > 1.5) return; // already touching, or on its own
+      const q = placeButton(out, i, p, true, blocked);
+      if (q && (q[0] !== p[0] || q[1] !== p[1]) && Math.hypot(q[0] - p[0], q[1] - p[1]) <= 0.6) {
+        out[i] = q;
+        moved = true;
+      }
+    });
+    if (!moved) break;
+  }
+  return out;
+}
+/**
+ * Magnet for a lassoed group: if one of its buttons is within the snap distance of a spot touching
+ * a button left behind, the whole group shifts by that much. Otherwise it stays where it was let go.
+ */
+function snapGroup(list: Pos[], group: number[]): Pos[] {
+  const rest = list.filter((_, j) => !group.includes(j));
+  let best: Pos | null = null;
+  let bestD = Infinity;
+  for (const j of group) {
+    const p = list[j];
+    for (const o of rest) {
+      for (const [cx, cy] of COMPASS) {
+        const d: Pos = [o[0] + cx - p[0], o[1] + cy - p[1]];
+        const len = Math.hypot(d[0], d[1]);
+        if (len >= bestD || len > SNAP) continue;
+        const moved = list.map((q, k) => (group.includes(k) ? ([q[0] + d[0], q[1] + d[1]] as Pos) : q));
+        const ok = group.every(k => rest.every(r => Math.hypot(moved[k][0] - r[0], moved[k][1] - r[1]) >= 0.98));
+        if (ok) {
+          best = d;
+          bestD = len;
+        }
+      }
+    }
+  }
+  return best ? list.map((q, k) => (group.includes(k) ? ([q[0] + best![0], q[1] + best![1]] as Pos) : q)) : list;
+}
 const round3 = (v: number) => Math.round(v * 1000) / 1000;
 const lineLayout = (): Record<string, Pos> => Object.fromEntries(USER_IDS.map((id, i) => [id, [i, 0] as Pos]));
 
@@ -350,22 +426,25 @@ const lineLayout = (): Record<string, Pos> => Object.fromEntries(USER_IDS.map((i
  * Buttons that aren't turned on have an X but can still be placed. Magnet: a button near a spot
  * touching another clicks into it. Move all drags the whole design. Reset puts them in a Line.
  */
-function UserDesignEditor({ s }: { s: Settings }) {
+function UserDesignEditor({ s, tileW }: { s: Settings; tileW: number }) {
   const [areaW, setAreaW] = useState(600);
   const u = Math.floor(Math.min(areaW / UD_W, 64));
   const [drag, setDrag] = useState<{ i: number; pts: Pos[] } | null>(null);
   const [moveAll, setMoveAll] = useState(false);
+  // Lasso: drag a box around buttons to select them; dragging any selected button moves them all.
+  const [lassoOn, setLassoOn] = useState(false);
+  const [sel, setSel] = useState<number[]>([]);
+  const [box, setBox] = useState<{ x0: number; y0: number; x1: number; y1: number } | null>(null);
   const lay = userLayoutOf(s);
   const saved: Pos[] = USER_IDS.map(id => lay[id]);
   const pts = drag?.pts ?? saved;
   const on = activeIds(s);
-  // Centred when the editor opens, then fixed (it doesn't jump while you arrange the buttons).
-  const [off, setOff] = useState<Pos>(() => {
-    const xs = saved.map(p => p[0]), ys = saved.map(p => p[1]);
-    return [(UD_W - 1) / 2 - (Math.min(...xs) + Math.max(...xs)) / 2, (UD_H - 1) / 2 - (Math.min(...ys) + Math.max(...ys)) / 2];
-  });
-  const stateRef = useRef({ s, pts, off, u, moveAll });
-  stateRef.current = { s, pts, off, u, moveAll };
+  // Centered when the editor opens, then fixed (it doesn't jump while you arrange the buttons).
+  const [off, setOff] = useState<Pos>(() => centerOff(saved));
+  // A card waiting for a yes: replace a saved layout, load over unsaved changes, or empty it.
+  const [ask, setAsk] = useState<{ slot: number; what: 'save' | 'load' | 'clear' } | null>(null);
+  const stateRef = useRef({ s, pts, off, u, moveAll, lassoOn, sel });
+  stateRef.current = { s, pts, off, u, moveAll, lassoOn, sel };
   const save = (list: Pos[]) => {
     const out: Record<string, [number, number]> = {};
     USER_IDS.forEach((id, i) => {
@@ -393,21 +472,38 @@ function UserDesignEditor({ s }: { s: Settings }) {
           const cur = stateRef.current;
           const [ox, oy] = cur.off;
           let dx = g.dx / cur.u, dy = g.dy / cur.u;
-          if (cur.moveAll) {
-            // The whole design, kept inside the area.
-            const xs = start.map(p => p[0]), ys = start.map(p => p[1]);
+          const blocked = (p: Pos) => onCards(p[0] + ox, p[1] + oy);
+          const group = cur.moveAll ? null : cur.sel.includes(i) && cur.sel.length > 1 ? cur.sel : null;
+          if (cur.moveAll || group) {
+            // The whole design (Move all) or the lassoed buttons, kept inside the area.
+            const moving = (j: number) => !group || group.includes(j);
+            const mv = start.filter((_, j) => moving(j));
+            const xs = mv.map(p => p[0]), ys = mv.map(p => p[1]);
             dx = Math.max(-ox - Math.min(...xs), Math.min(UD_W - 1 - ox - Math.max(...xs), dx));
             dy = Math.max(-oy - Math.min(...ys), Math.min(UD_H - 1 - oy - Math.max(...ys), dy));
-            last = start.map(([x, y]) => [x + dx, y + dy] as Pos);
+            const next = start.map(([x, y], j) => (moving(j) ? ([x + dx, y + dy] as Pos) : ([x, y] as Pos)));
+            if (next.some(blocked)) return;
+            // A lassoed group never overlaps the buttons left behind.
+            if (group && next.some((p, j) => group.includes(j) && next.some((q, k) => !group.includes(k) && Math.hypot(p[0] - q[0], p[1] - q[1]) < 0.98))) return;
+            last = next;
           } else {
             const want: Pos = [clampX(start[i][0] + dx, ox), Math.max(-oy, Math.min(UD_H - 1 - oy, start[i][1] + dy))];
-            const p = placeButton(last, i, want, cur.s.userMagnet !== false);
+            const p = placeButton(last, i, want, cur.s.userMagnet !== false, blocked);
             if (!p) return;
             last = last.map((q, j) => (j === i ? p : q));
           }
           setDrag({ i, pts: last });
         },
-        onPanResponderRelease: () => {
+        onPanResponderRelease: (_e, g) => {
+          const cur = stateRef.current;
+          if (cur.lassoOn && Math.abs(g.dx) < 6 && Math.abs(g.dy) < 6) {
+            // A tap in lasso mode adds the button to the selection or takes it out.
+            setSel(cur.sel.includes(i) ? cur.sel.filter(j => j !== i) : [...cur.sel, i]);
+            setDrag(null);
+            return;
+          }
+          const group = cur.moveAll ? null : cur.sel.includes(i) && cur.sel.length > 1 ? cur.sel : null;
+          if (group && cur.s.userMagnet !== false) last = snapGroup(last, group);
           save(last);
           setDrag(null);
         },
@@ -416,6 +512,37 @@ function UserDesignEditor({ s }: { s: Settings }) {
     }
     return responders[i];
   };
+  // The lasso box, dragged on the empty part of the area (lasso mode only).
+  const lassoStart = useRef<Pos>([0, 0]);
+  const areaResponder = useRef(
+    PanResponder.create({
+      onStartShouldSetPanResponder: () => stateRef.current.lassoOn,
+      onMoveShouldSetPanResponder: () => stateRef.current.lassoOn,
+      onPanResponderTerminationRequest: () => false,
+      onPanResponderGrant: e => {
+        lassoStart.current = [e.nativeEvent.locationX, e.nativeEvent.locationY];
+        const [x, y] = lassoStart.current;
+        setBox({ x0: x, y0: y, x1: x, y1: y });
+      },
+      onPanResponderMove: (_e, g) => {
+        const [x, y] = lassoStart.current;
+        setBox({ x0: x, y0: y, x1: x + g.dx, y1: y + g.dy });
+      },
+      onPanResponderRelease: (_e, g) => {
+        const cur = stateRef.current;
+        const [x, y] = lassoStart.current;
+        const l = Math.min(x, x + g.dx), r = Math.max(x, x + g.dx), t = Math.min(y, y + g.dy), b = Math.max(y, y + g.dy);
+        const [ox2, oy2] = cur.off;
+        const inside = cur.pts
+          .map((p, j) => ({ j, cx: (p[0] + ox2 + 0.5) * cur.u, cy: (p[1] + oy2 + 0.5) * cur.u }))
+          .filter(c => c.cx >= l && c.cx <= r && c.cy >= t && c.cy <= b)
+          .map(c => c.j);
+        setSel(inside);
+        setBox(null);
+      },
+      onPanResponderTerminate: () => setBox(null),
+    }),
+  ).current;
   const [ox, oy] = off;
   return (
     <View>
@@ -424,36 +551,59 @@ function UserDesignEditor({ s }: { s: Settings }) {
         Arrange the buttons yourself. All 7 are here; the ones that aren't turned on have an X, but you
         can place them too, so they're ready when you turn them on (or push them aside). Drag a button
         with a finger or the pen. Buttons that touch share one outline; a button on its own gets its own
-        tight outline, and they all move together as one toolbar.
+        tight outline, and they all move together as one toolbar. Lasso: drag a box around some
+        buttons (or tap them) to select them, then drag any selected button to move them together.
+        Save a layout in Slot 1 or 2 on the right, and Load it back later.
       </Text>
+      <Toggle
+        label="Magnet"
+        hint="A dragged button clicks into one of 16 places around a nearby button, touching it, like the points of a compass, once it's close to one. Pull it farther away and it moves freely. Turning it on also joins buttons that nearly touch. Off: it stays where you let go. Buttons never overlap."
+        value={s.userMagnet !== false}
+        onChange={v => {
+          updateSettings({ userMagnet: v });
+          if (v) {
+            const snapped = snapNear(saved, p => onCards(p[0] + ox, p[1] + oy));
+            if (snapped.some((p, i) => p[0] !== saved[i][0] || p[1] !== saved[i][1])) save(snapped);
+          }
+        }}
+      />
       <View style={{ flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', paddingHorizontal: 16 }}>
-        <Pressable style={[styles.udCount, moveAll && styles.udCountOn]} onPress={() => setMoveAll(!moveAll)}>
+        <Pressable
+          style={[styles.udCount, moveAll && styles.udCountOn]}
+          onPress={() => {
+            setMoveAll(!moveAll);
+            setLassoOn(false);
+            setSel([]);
+          }}>
           <Text style={styles.rotateText}>Move all{moveAll ? ' (on)' : ''}</Text>
         </Pressable>
         <Pressable
-          style={styles.udCount}
+          style={[styles.udCount, lassoOn && styles.udCountOn]}
           onPress={() => {
-            updateSettings({ userLayout: lineLayout() });
-            setOff([(UD_W - 1) / 2 - 3, (UD_H - 1) / 2]);
+            setLassoOn(!lassoOn);
+            setMoveAll(false);
+            if (lassoOn) setSel([]);
           }}>
-          <Text style={styles.rotateText}>Reset</Text>
+          <Text style={styles.rotateText}>Lasso{lassoOn ? ` (on${sel.length ? `, ${sel.length} selected` : ''})` : ''}</Text>
         </Pressable>
         <Pressable
           style={styles.udCount}
           onPress={() => {
-            const xs = saved.map(p => p[0]), ys = saved.map(p => p[1]);
-            setOff([(UD_W - 1) / 2 - (Math.min(...xs) + Math.max(...xs)) / 2, (UD_H - 1) / 2 - (Math.min(...ys) + Math.max(...ys)) / 2]);
+            const line = lineLayout();
+            updateSettings({ userLayout: line });
+            setOff(centerOff(USER_IDS.map(id => line[id])));
           }}>
-          <Text style={styles.rotateText}>Centre in the box</Text>
+          <Text style={styles.rotateText}>Reset</Text>
+        </Pressable>
+        <Pressable style={styles.udCount} onPress={() => setOff(centerOff(saved))}>
+          <Text style={styles.rotateText}>Center in the box</Text>
         </Pressable>
       </View>
-      <Toggle
-        label="Magnet"
-        hint="A dragged button clicks into one of 16 places around a nearby button, touching it, like the points of a compass, once it's close to one. Pull it farther away and it moves freely. Off: it stays where you let go. Buttons never overlap."
-        value={s.userMagnet !== false}
-        onChange={v => updateSettings({ userMagnet: v })}
-      />
-      <View style={[styles.udArea, { height: UD_H * u }]} onLayout={e => setAreaW(e.nativeEvent.layout.width)}>
+      <View style={{ flexDirection: 'row', alignItems: 'flex-start' }}>
+        <View
+          style={[styles.udArea, { height: UD_H * u, flex: 1 }]}
+          onLayout={e => setAreaW(e.nativeEvent.layout.width)}
+          {...areaResponder.panHandlers}>
         {pts.map(([x, y], i) => {
           const id = USER_IDS[i];
           const off2 = !on.has(id);
@@ -470,7 +620,8 @@ function UserDesignEditor({ s }: { s: Settings }) {
                   height: u * 0.92,
                   borderRadius: u * 0.46,
                   backgroundColor: BTN_FILL[id] ?? '#fff',
-                  borderWidth: drag?.i === i || (moveAll && drag) ? 3 : 1.2,
+                  borderWidth: drag?.i === i || (moveAll && drag) || sel.includes(i) ? 3 : 1.2,
+                  borderStyle: sel.includes(i) ? 'dashed' : 'solid',
                 },
               ]}>
               <Text style={{ fontSize: u * 0.38, color: '#000' }}>{id}</Text>
@@ -483,6 +634,87 @@ function UserDesignEditor({ s }: { s: Settings }) {
             </View>
           );
         })}
+          {box ? (
+            <View
+              pointerEvents="none"
+              style={[
+                styles.udLasso,
+                { left: Math.min(box.x0, box.x1), top: Math.min(box.y0, box.y1), width: Math.abs(box.x1 - box.x0), height: Math.abs(box.y1 - box.y0) },
+              ]}
+            />
+          ) : null}
+        </View>
+        <View style={{ marginLeft: 6, marginTop: 8 - TILE_GAP / 2 }}>
+        {[0, 1].map(slot => {
+          const slots = s.userSlots ?? [null, null];
+          const kept = slots[slot] ?? null;
+          const asking = ask?.slot === slot ? ask.what : null;
+          const unsaved = !slots.some(k => sameLayout(k, lay));
+          const doSave = () => {
+            const next = [...slots];
+            next[slot] = { ...lay };
+            updateSettings({ userSlots: next });
+            setAsk(null);
+          };
+          const doLoad = () => {
+            if (kept) {
+              updateSettings({ userLayout: { ...kept } });
+              setOff(centerOff(USER_IDS.map(id => kept[id] ?? [0, 0])));
+            }
+            setAsk(null);
+          };
+          const doClear = () => {
+            const next = [...slots];
+            next[slot] = null;
+            updateSettings({ userSlots: next });
+            setAsk(null);
+          };
+          const picW = tileW - 2 * TILE_PAD, picH = Math.round(picW * 0.8);
+          return (
+            <View key={`card${slot}`} style={[styles.tile, { width: tileW }]}>
+              <View style={[styles.tilePic, { width: picW, height: picH }]}>
+                {asking ? (
+                  <View style={{ alignItems: 'center' }}>
+                    <Text style={styles.udCardText}>
+                      {asking === 'save' ? 'Replace this layout?' : asking === 'load' ? 'Your changes aren’t saved. Load anyway?' : 'Empty this slot?'}
+                    </Text>
+                    <View style={{ flexDirection: 'row' }}>
+                      <Pressable style={styles.udCardBtn} onPress={asking === 'save' ? doSave : asking === 'load' ? doLoad : doClear}>
+                        <Text style={styles.udCardText}>Yes</Text>
+                      </Pressable>
+                      <Pressable style={styles.udCardBtn} onPress={() => setAsk(null)}>
+                        <Text style={styles.udCardText}>No</Text>
+                      </Pressable>
+                    </View>
+                  </View>
+                ) : kept ? (
+                  <UserMini s={s} w={picW - 8} h={picH - 8} turn={0} layout={kept} />
+                ) : (
+                  <Text style={styles.tileText}>Empty</Text>
+                )}
+              </View>
+              <Text style={styles.tileText}>{`Slot ${slot + 1}`}</Text>
+              {asking ? null : (
+                <>
+                  <Pressable style={[styles.cardCorner, { left: 6 }]} onPress={() => (kept ? setAsk({ slot, what: 'save' }) : doSave())}>
+                    <Text style={styles.rotateText}>Save</Text>
+                  </Pressable>
+                  <Pressable
+                    style={[styles.cardCorner, { right: 6 }, !kept && { borderColor: '#ccc' }]}
+                    onPress={() => (kept ? (unsaved ? setAsk({ slot, what: 'load' }) : doLoad()) : undefined)}>
+                    <Text style={[styles.rotateText, !kept && { color: '#bbb' }]}>Load</Text>
+                  </Pressable>
+                  {kept ? (
+                    <Pressable style={styles.udCardX} hitSlop={10} onPress={() => setAsk({ slot, what: 'clear' })}>
+                      <Text style={{ fontSize: 14, color: '#000' }}>✕</Text>
+                    </Pressable>
+                  ) : null}
+                </>
+              )}
+            </View>
+          );
+        })}
+        </View>
       </View>
     </View>
   );
@@ -539,22 +771,22 @@ function ShapePreview({ s }: { s: Settings }) {
 
 // ------------------------------------------------------------------ custom buttons
 
+// Alphabetical, Off first.
 const CUSTOM_ACTIONS: { value: CustomAction | 'off'; label: string }[] = [
   { value: 'off', label: 'Off' },
+  { value: 'backPage', label: 'Back (previous page you were on)' },
   { value: 'eraser', label: 'Eraser' },
   { value: 'favorite', label: 'Favorite slot' },
-  { value: 'prevPage', label: 'Previous page' },
-  { value: 'nextPage', label: 'Next page' },
   { value: 'firstPage', label: 'First page' },
-  { value: 'lastPage', label: 'Last page' },
-  { value: 'backPage', label: 'Back (previous page you were on)' },
-  { value: 'insertPage', label: 'Insert page' },
   { value: 'insert', label: 'Insert (picture, PDF or note page, text file)' },
-  { value: 'textBox', label: 'Text box' },
+  { value: 'insertPage', label: 'Insert page' },
+  { value: 'lastPage', label: 'Last page' },
   { value: 'magwrite', label: 'MagWrite (open/close)' },
+  { value: 'mv2', label: 'MV2, two-box MagWrite (open/close)' },
+  { value: 'nextPage', label: 'Next page' },
+  { value: 'prevPage', label: 'Previous page' },
   { value: 'rotate', label: 'Rotate toolbar' },
-  { value: 'eraseAll', label: 'Erase All (undoable)' },
-  { value: 'clearPage', label: 'Clear page' },
+  { value: 'textBox', label: 'Text box' },
 ];
 
 /** One custom button's settings: on/off, what it does, and its eraser or favorite slot. */
@@ -578,9 +810,9 @@ function CustomEditor({ s, index }: { s: Settings; index: number }) {
             <Choice
               label="Eraser"
               options={[
+                { value: 'region' as const, label: 'Region' },
                 { value: 'spot' as const, label: 'Spot' },
                 { value: 'stroke' as const, label: 'Stroke' },
-                { value: 'region' as const, label: 'Region' },
               ]}
               value={c.eraser}
               onChange={v => set({ eraser: v })}
@@ -614,6 +846,33 @@ function CustomEditor({ s, index }: { s: Settings; index: number }) {
               type or write in it. If it's still empty when you move on (another tool, page or note),
               it's deleted.
             </Text>
+          ) : null}
+          {c.action === 'insert' ? (
+            <>
+              <Text style={styles.tabHint}>
+                Pick a picture, a PDF page, a note page or a text file. In the page picker, Insert puts a
+                picture in (NOTE's undo can take it off); Insert as handwriting redraws it as pen strokes
+                you can erase, in black, dark gray and light gray. Remove last insert in the eraser panel
+                takes handwriting inserts off again while the page is unchanged.
+              </Text>
+              <Choice
+                label="Handwriting detail"
+                hint="How close the rows of strokes are. Fine looks sharpest but makes more strokes, so it's slower and the note gets bigger."
+                options={[
+                  { value: 'coarse' as const, label: 'Coarse' },
+                  { value: 'fine' as const, label: 'Fine' },
+                  { value: 'medium' as const, label: 'Medium' },
+                ]}
+                value={s.fillDetail ?? 'medium'}
+                onChange={v => updateSettings({ fillDetail: v })}
+              />
+              <Toggle
+                label="Clean up first"
+                hint="Before drawing: evens out shadows and uneven lighting, and removes ruled or grid lines and specks, so only the real content becomes strokes."
+                value={s.fillCleanup !== false}
+                onChange={v => updateSettings({ fillCleanup: v })}
+              />
+            </>
           ) : null}
           {c.action === 'rotate' ? (
             <Text style={styles.tabHint}>
@@ -705,15 +964,15 @@ function ChoiceGrid<T extends string>({
 
 const DEFAULT_ERASERS: { value: Settings['defaultEraser']; label: string }[] = [
   { value: 'last', label: 'Last used' },
+  { value: 'region', label: 'Region' },
   { value: 'spot', label: 'Spot' },
   { value: 'stroke', label: 'Stroke' },
-  { value: 'region', label: 'Region' },
 ];
 
 const MOVE_MODES: { value: Settings['moveMode']; label: string }[] = [
   { value: 'drag', label: 'Drag' },
-  { value: 'longPress', label: 'Long press' },
   { value: 'locked', label: 'Locked' },
+  { value: 'longPress', label: 'Long press' },
 ];
 
 const SIZES: { value: SizeLevel; label: string }[] = [
@@ -735,7 +994,25 @@ export default function App(): React.JSX.Element {
       }),
     [],
   );
-  return asking ? <PermissionScreen onDone={() => setAsking(false)} /> : <SettingsScreen />;
+  const [inserting, setInserting] = useState(insertScreenOn);
+  useEffect(() => onInsertScreen(setInserting), []);
+  if (asking) return <PermissionScreen onDone={() => setAsking(false)} />;
+  return inserting ? <InsertScreen /> : <SettingsScreen />;
+}
+
+/** Shown behind the file chooser while Insert runs from the toolbar (never Settings). */
+function InsertScreen(): React.JSX.Element {
+  useEffect(() => {
+    insertScreenShown();
+  }, []);
+  return (
+    <View style={styles.root}>
+      <View style={styles.titleBar}>
+        <Text style={styles.title}>Insert</Text>
+      </View>
+      <Text style={styles.permText}>Choose a file to insert.</Text>
+    </View>
+  );
 }
 
 function PermissionScreen({ onDone }: { onDone: () => void }): React.JSX.Element {
@@ -780,12 +1057,8 @@ const TEST_FOCUS: { value: TestFocus; label: string }[] = [
   { value: 'button', label: 'Button' },
   { value: 'proximity', label: 'Proximity' },
 ];
-/** Test: NOTE's private folders, to find where its lasso clipboard is kept (sent with the next report). */
-const NOTE_FOLDERS = [
-  '/data/user/0/com.ratta.supernote.note/cache',
-  '/data/user/0/com.ratta.supernote.note/files',
-  '/data/user/0/com.ratta.supernote.note/shared_prefs',
-];
+/** Test: the hidden .data folder on the tablet's storage (where NOTE may keep its lasso clipboard). */
+const NOTE_FOLDERS = ['/storage/emulated/0/.data'];
 let cacheListing = '';
 
 /** Everything the plugin knows that helps testing, as text (Send to Claude). Never the token. */
@@ -794,7 +1067,7 @@ async function buildReport(note: string, testLines: TestLine[]): Promise<string>
   const { githubToken, ...rest } = s;
   void githubToken;
   const out: string[] = [];
-  out.push('Floating Toolbar report, build 0.5.34, ' + new Date().toString());
+  out.push('Floating Toolbar report, build 0.5.38, ' + new Date().toString());
   if (note.trim()) out.push('', 'User note: ' + note.trim());
   const d = getDiagnostics(), r = getRefreshDiagnostics(), a = getActionDiagnostics();
   out.push('', '===== Diagnostics =====');
@@ -812,6 +1085,12 @@ async function buildReport(note: string, testLines: TestLine[]): Promise<string>
   out.push('Opened: ' + magDiag.open, 'Stroke format: ' + magDiag.points, 'Writing: ' + magDiag.write, 'Erasing: ' + magDiag.erase);
   out.push('Picture folder: ' + magDiag.folder, 'NOTE redraw: ' + magDiag.redraw, 'Last gesture: ' + magDiag.gesture);
   out.push('Box log: ' + (magDiag.log.length ? magDiag.log.join(' | ') : 'nothing'));
+  try {
+    out.push('Pen in the box: ' + (await Toolbar.magBoxLog()));
+    out.push('Wait for NOTE (last): ' + waitDiag.last);
+    out.push('Layers (last insert): ' + layerDiag.last);
+    out.push('', '===== MV2 =====', `Opened: ${mv2Diag.open}`, `Live pen: ${mv2Diag.live}`, `Writing: ${mv2Diag.write}`, `Erasing: ${mv2Diag.erase}`);
+  } catch {}
   out.push('', '===== Capture log =====');
   for (const l of captureLines().slice(0, 30)) out.push(new Date(l.t).toTimeString().slice(0, 8) + '  ' + l.text);
   out.push('', '===== Test menu lines (newest first) =====');
@@ -821,7 +1100,7 @@ async function buildReport(note: string, testLines: TestLine[]): Promise<string>
     out.push('', '===== Device =====', JSON.stringify(dev));
   } catch {}
   try {
-    if (cacheListing) out.push('', "===== NOTE's folders (from the Test menu) =====", cacheListing);
+    if (cacheListing) out.push('', '===== The .data folder, newest first (from the Test menu) =====', cacheListing);
   } catch {}
   out.push('', '===== Settings (no token) =====', JSON.stringify(rest, null, 1));
   return out.join('\n');
@@ -1079,7 +1358,7 @@ function TestTab() {
         const n = st.pointers > 1 ? `, ${st.pointers} fingers` : '';
         say(`${tt.word} touch ended (${((t - st.at) / 1000).toFixed(1)} s, ${st.moves} moves${n})`, tt.cat, tt.unknown);
       } else if (a === 3) {
-        say(`${screenTool(st.tool).word} touch cancelled by the system`, screenTool(st.tool).cat);
+        say(`${screenTool(st.tool).word} touch canceled by the system`, screenTool(st.tool).cat);
       } else if (a === 9) {
         st.hovering = true;
         st.hoverMoves = 0;
@@ -1152,12 +1431,15 @@ function TestTab() {
           setLines([]);
           Toolbar.testPadClear();
         })}
-        {btn("List NOTE's cache folder", false, async () => {
+        {btn('Sticker copy test', false, async () => {
+          setStatus('Sticker test: going to the note…');
           try {
-            cacheListing = await Toolbar.listFolders(NOTE_FOLDERS, 400);
-            setStatus(`NOTE's folders listed (${cacheListing.split('\n').length} lines); they go in the next report. Tap Send.`);
+            await PluginManager.closePluginView();
+            await Toolbar.delay(800);
+            const r = await stickerTest();
+            setStatus('Sticker test: ' + r);
           } catch (e: any) {
-            setStatus('Listing failed: ' + String(e?.message ?? e));
+            setStatus('Sticker test failed: ' + String(e?.message ?? e));
           }
         })}
       </View>
@@ -1313,6 +1595,66 @@ const MAG_SIZES = [
  * Settings > MagWrite: a magnifying box to write small (src/magwrite.ts). A test bed for a
  * future separate plugin.
  */
+/** Settings > MV2: the two-box MagWrite. */
+function MV2Tab({ s }: { s: Settings }) {
+  const [, bump] = useState(0);
+  useEffect(() => {
+    const t = setInterval(() => bump(n => n + 1), 2000);
+    return () => clearInterval(t);
+  }, []);
+  return (
+    <View>
+      <Text style={styles.tabHint}>
+        MV2 is a second take on MagWrite, to compare with it. A dashed frame on the page shows where your
+        writing goes, and you write in a big box at the bottom of the screen; each stroke lands in the
+        frame, shrunk by the zoom. The box shows only what you write in it (no picture of the page), so
+        there's nothing to load: the page itself shows the result in the frame. The bar along the top of
+        the box: move the box, frame up a line, left, right, new line, Pen or Eraser, zoom, and close.
+        Open it with a custom button set to MV2 (Settings tab).
+      </Text>
+      <Toggle label="MV2" hint="Turns on the MV2 custom button." value={!!s.mv2On} onChange={v => updateSettings({ mv2On: v })} />
+      <Toggle
+        label="Live pen"
+        hint="On: the pen is passed on to the page as you write, so NOTE draws the stroke itself, with its own pen (experimental: NOTE may ignore it). Off: each stroke is added when the pen lifts, like MagWrite."
+        value={s.mv2Live !== false}
+        onChange={v => updateSettings({ mv2Live: v })}
+      />
+      <Toggle
+        label="Move on by itself"
+        hint="When your writing reaches the right side of the box, the frame moves on along the line (and to the next line at the page's edge)."
+        value={s.mv2Auto !== false}
+        onChange={v => updateSettings({ mv2Auto: v })}
+      />
+      <Choice
+        label="Writing box height"
+        options={[
+          { value: '0', label: 'Small' },
+          { value: '1', label: 'Medium' },
+          { value: '2', label: 'Large' },
+        ]}
+        value={String(s.mv2Size ?? 1)}
+        onChange={v => updateSettings({ mv2Size: Number(v) as 0 | 1 | 2 })}
+      />
+      <Choice
+        label="Zoom"
+        hint="How much bigger the writing box is than the frame. Also changed with − and + on the box."
+        options={['2', '3', '4', '5'].map(z => ({ value: z, label: `${z}×` }))}
+        value={String(Math.round(s.mv2Zoom ?? 3))}
+        onChange={v => updateSettings({ mv2Zoom: Number(v) })}
+      />
+      <Section title="Last results" />
+      <Text style={styles.diag}>Opened: {mv2Diag.open}</Text>
+      <Text style={styles.diag}>Live pen: {mv2Diag.live}</Text>
+      <Text style={styles.diag}>Writing: {mv2Diag.write}</Text>
+      <Text style={styles.diag}>Erasing: {mv2Diag.erase}</Text>
+      <Text style={styles.tabHint}>
+        Erasing in the box removes strokes you wrote with MV2 since opening it. For older writing, use
+        NOTE's own eraser on the page.
+      </Text>
+    </View>
+  );
+}
+
 function MagWriteTab({ s }: { s: Settings }) {
   const [, bump] = useState(0);
   const [stats, setStats] = useState('');
@@ -1405,7 +1747,7 @@ function SettingsScreen(): React.JSX.Element {
   const [visible, setVisible] = useState(isShown());
   const [uninstallNote, setUninstallNote] = useState('');
   const [hover, setHover] = useState<{ events: number; near: boolean; fast?: string } | null>(null);
-  const [tab, setTab] = useState<'settings' | 'shapes' | 'tests' | 'capture' | 'magwrite'>('settings');
+  const [tab, setTab] = useState<'settings' | 'shapes' | 'tests' | 'capture' | 'magwrite' | 'mv2'>('settings');
   useEffect(() => {
     Toolbar.hoverStats().then(setHover, () => {});
   }, []);
@@ -1415,10 +1757,33 @@ function SettingsScreen(): React.JSX.Element {
     return () => setSettingsOpen(false);
   }, []);
 
+  // Uninstall (also a temporary button in the title bar, until 1.0.0).
+  const startUninstall = async () => {
+              setShown(false);
+              setVisible(false);
+              try {
+                const page = await Toolbar.openPluginPage(PLUGIN_ID);
+                if (page === 'detail') {
+                  PluginManager.closePluginView();
+                } else if (page === 'list' || page === 'settings') {
+                  setUninstallNote('Opened Settings. Go to Apps → Plugins → FloatingToolbar → Uninstall.');
+                  PluginManager.closePluginView();
+                } else {
+                  setUninstallNote('Could not open Settings (' + page + '). Use Settings → Apps → Plugins.');
+                }
+              } catch (e) {
+                setUninstallNote('Could not open Settings: ' + String(e));
+              }
+            };
+
   return (
     <View style={styles.root}>
       <View style={styles.titleBar}>
         <Text style={styles.title}>Floating Toolbar</Text>
+        <View style={{ flex: 1 }} />
+        <Pressable style={[styles.close, { marginRight: 28 }]} onPress={startUninstall}>
+          <Text style={styles.closeText}>Uninstall…</Text>
+        </Pressable>
         <Pressable
           style={styles.close}
           onPress={() => {
@@ -1429,10 +1794,10 @@ function SettingsScreen(): React.JSX.Element {
         </Pressable>
       </View>
       <View style={styles.tabBar}>
-        {(['settings', 'shapes', 'tests', 'capture', 'magwrite'] as const).map((t, i) => (
+        {(['settings', 'shapes', 'tests', 'capture', 'magwrite', 'mv2'] as const).map((t, i) => (
           <Pressable key={t} style={[styles.tabBtn, i > 0 && styles.tabDivider, tab === t && styles.tabOn]} onPress={() => setTab(t)}>
             <Text style={[styles.tabText, tab === t && styles.tabTextOn]}>
-              {t === 'settings' ? 'Settings' : t === 'shapes' ? 'Shapes' : t === 'tests' ? 'Test menu' : t === 'capture' ? 'Capture' : 'MagWrite'}
+              {t === 'settings' ? 'Settings' : t === 'shapes' ? 'Shapes' : t === 'tests' ? 'Test menu' : t === 'capture' ? 'Capture' : t === 'mv2' ? 'MV2' : 'MagWrite'}
             </Text>
           </Pressable>
         ))}
@@ -1446,6 +1811,10 @@ function SettingsScreen(): React.JSX.Element {
       ) : tab === 'magwrite' ? (
         <ScrollView {...SCROLL_PROPS}>
           <MagWriteTab s={s} />
+        </ScrollView>
+      ) : tab === 'mv2' ? (
+        <ScrollView {...SCROLL_PROPS}>
+          <MV2Tab s={s} />
         </ScrollView>
       ) : tab === 'shapes' ? (
         <ScrollView {...SCROLL_PROPS}>
@@ -1579,23 +1948,7 @@ function SettingsScreen(): React.JSX.Element {
           </View>
           <Pressable
             style={styles.segBtn}
-            onPress={async () => {
-              setShown(false);
-              setVisible(false);
-              try {
-                const page = await Toolbar.openPluginPage(PLUGIN_ID);
-                if (page === 'detail') {
-                  PluginManager.closePluginView();
-                } else if (page === 'list' || page === 'settings') {
-                  setUninstallNote('Opened Settings. Go to Apps → Plugins → FloatingToolbar → Uninstall.');
-                  PluginManager.closePluginView();
-                } else {
-                  setUninstallNote('Could not open Settings (' + page + '). Use Settings → Apps → Plugins.');
-                }
-              } catch (e) {
-                setUninstallNote('Could not open Settings: ' + String(e));
-              }
-            }}>
+            onPress={startUninstall}>
             <Text style={styles.segText}>Uninstall…</Text>
           </Pressable>
         </View>
@@ -1620,7 +1973,7 @@ function SettingsScreen(): React.JSX.Element {
         </Text>
         <Text style={styles.diag}>Fast screen mode while dragging: {hover?.fast ?? 'not read yet'}</Text>
         <Text style={styles.footer}>
-          Test build 0.5.34. Uses unofficial Supernote system calls; a firmware update may break them.
+          Test build 0.5.38. Uses unofficial Supernote system calls; a firmware update may break them.
         </Text>
       </ScrollView>
       )}
@@ -1693,6 +2046,12 @@ const styles = StyleSheet.create({
   udCount: { margin: 4, paddingVertical: 6, paddingHorizontal: 10, borderWidth: 1.2, borderColor: '#000', borderRadius: 8 },
   udCountOn: { borderWidth: 3.5 },
   udX: { position: 'absolute', height: 3, backgroundColor: '#000' },
+  udCard: { position: 'absolute', borderWidth: 1.2, borderColor: '#000', borderRadius: 8, backgroundColor: '#fff', padding: 4 },
+  udCardText: { fontSize: 13, color: '#000', textAlign: 'center' },
+  udCardBtn: { marginHorizontal: 3, marginTop: 3, paddingVertical: 3, paddingHorizontal: 8, borderWidth: 1.2, borderColor: '#000', borderRadius: 6 },
+  udCardX: { position: 'absolute', top: 6, right: 6, width: 26, height: 26, borderRadius: 13, borderWidth: 1.2, borderColor: '#000', backgroundColor: '#fff', alignItems: 'center', justifyContent: 'center' },
+  cardCorner: { position: 'absolute', bottom: 6, backgroundColor: '#fff', borderWidth: 1.2, borderColor: '#000', borderRadius: 6, paddingHorizontal: 8, paddingVertical: 4 },
+  udLasso: { position: 'absolute', borderWidth: 2, borderColor: '#000', borderStyle: 'dashed' },
   udArea: { marginVertical: 8, borderWidth: 1.2, borderColor: '#000', borderRadius: 10, overflow: 'hidden' },
   autoMini: { width: 64, height: 64, margin: 3, alignItems: 'center', justifyContent: 'center', borderWidth: 1, borderColor: '#d0d0d0', borderRadius: 6 },
   autoMiniOn: { borderWidth: 2, borderColor: '#000' },

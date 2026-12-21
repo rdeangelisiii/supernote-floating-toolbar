@@ -53,7 +53,7 @@ final class ToolbarView extends View {
     }
 
     // Hold to open Settings: a finger held still for 2 s, whatever the move mode. In long-press mode
-    // the drag has already started by then; it's cancelled (the toolbar hasn't moved) and the lift
+    // the drag has already started by then; it's canceled (the toolbar hasn't moved) and the lift
     // that follows doesn't tap a button.
     private final Runnable holdFired = this::holdSettingsFired;
 
@@ -90,7 +90,7 @@ final class ToolbarView extends View {
 
     // Layout, in view pixels.
     private float d;      // button diameter
-    private float hullR;  // outline radius around each button centre
+    private float hullR;  // outline radius around each button center
     /** Button names in toolbar order (Pen, Lasso, Eraser, custom buttons, Settings). */
     private String[] order = {PEN, LASSO, ERASER, SETTINGS};
 
@@ -109,7 +109,7 @@ final class ToolbarView extends View {
      *   J:            a hard corner, the Pen at the end of the short arm (the letter J at turn 0).
      *                 With an odd count both arms are equal, so L and J are mirror images.
      *   Tetris:       a bottom row of up to 4 with Settings in its middle, and the rest (Pen first)
-     *                 in a row centred above it (pointing up at turn 0).
+     *                 in a row centered above it (pointing up at turn 0).
      * With 3 buttons the diamonds are triangles (pointing up, and to the left).
      */
     static final int FAM_DIAMOND = 0, FAM_WIDE = 1, FAM_BLOCK = 2, FAM_LINE = 3, FAM_CORNER = 4,
@@ -138,12 +138,24 @@ final class ToolbarView extends View {
         return shape;
     }
 
+    /** The button centers shape s would have (the shape in use is left as it is). */
+    PointF[] centersFor(int s) {
+        if (s == shape) return centers.clone();
+        int keep = shape;
+        shape = s;
+        relayout();
+        PointF[] out = centers.clone();
+        shape = keep;
+        relayout();
+        return out;
+    }
+
     // ---------------------------------------------------------------- pull tab
     // A small tab with a four-way arrow on the outline. At the top of the screen (the module
     // decides) it hangs from the bottom of the outline, at the middle of its width (in a top
     // corner: under its lowest button), so a finger on it starts below the strip where Supernote's
     // pull-down menu opens. With "Pull tab" (always) on, elsewhere it sits on the toolbar's long
-    // side, centred, on the side facing the middle of the screen; in a bottom corner it sits
+    // side, centered, on the side facing the middle of the screen; in a bottom corner it sits
     // diagonally in the inner corner. Works in any move mode but Locked.
 
     static final int TAB_OFF = 0, TAB_TOP = 1, TAB_SIDE = 2, TAB_CORNER = 3;
@@ -236,7 +248,7 @@ final class ToolbarView extends View {
     }
 
     /**
-     * Where the pull tab goes away from the top edge, by the shape (null: centred on the long side
+     * Where the pull tab goes away from the top edge, by the shape (null: centered on the long side
      * facing the middle, as for a Line or an even Block):
      * - Full corner, L and J: in the inside corner of the bend (between the two middle buttons
      *   for an even Full corner).
@@ -620,7 +632,7 @@ final class ToolbarView extends View {
     }
 
     /**
-     * Toolbar order along a line: Pen, Lasso and Eraser in the centre, Settings next to them, the
+     * Toolbar order along a line: Pen, Lasso and Eraser in the center, Settings next to them, the
      * custom buttons at the far ends: custom 1, Pen, Lasso, Eraser, Settings, custom 2, custom 3.
      * With only one custom button on, it goes at the far end after Settings.
      */
@@ -814,7 +826,7 @@ final class ToolbarView extends View {
         d = 46 * dp * s;
         float pad = 5 * dp * s;
         hullR = d / 2 + pad;
-        float step = d + 4 * dp * s; // centre distance of neighbouring buttons
+        float step = d + 4 * dp * s; // center distance of neighbouring buttons
         String[] names = buildOrder();
         int fam = shape / 4, turn = shape % 4;
         java.util.List<String> nm = new java.util.ArrayList<>();
@@ -825,7 +837,7 @@ final class ToolbarView extends View {
         finishLayout(c, lk, fam, step, s);
     }
 
-    /** The button centres for names in a shape (before placing them in the view); sets polyCount. */
+    /** The button centers for names in a shape (before placing them in the view); sets polyCount. */
     private PointF[] layoutFor(String[] names, int fam, int turn, float step, float s,
                                java.util.List<String> nm, java.util.List<int[]> lk) {
         int n = names.length;
@@ -905,11 +917,11 @@ final class ToolbarView extends View {
                 else vertical = Math.abs(tabDirY) >= Math.abs(tabDirX);
                 if (vertical) { ux = 0; uy = tabDirY < 0 ? -1 : 1; }
                 else { ux = tabDirX < 0 ? -1 : 1; uy = 0; }
-                v0 = -cx * uy + cy * ux; // centred along the long side
+                v0 = -cx * uy + cy * ux; // centered along the long side
             } else {
                 float tx = cx;
                 if (tabLow) {
-                    // Centred under the lowest button(s), e.g. the end of the arm down the screen's side.
+                    // Centered under the lowest button(s), e.g. the end of the arm down the screen's side.
                     float sum = 0;
                     int k = 0;
                     for (PointF p : c) if (p.y > maxY - dp) { sum += p.x; k++; }
@@ -1065,7 +1077,7 @@ final class ToolbarView extends View {
 
     /**
      * Tetris (pointing up): a bottom row of up to 4 buttons, Pen, Lasso, Eraser and Settings, and
-     * the rest (the custom buttons) in a row centred above it. With 3 buttons the Pen sits on top
+     * the rest (the custom buttons) in a row centered above it. With 3 buttons the Pen sits on top
      * of Lasso and Eraser. When the two rows differ by an odd number the top buttons sit in the
      * notches between the bottom ones; otherwise directly above them.
      */
@@ -1517,7 +1529,7 @@ final class ToolbarView extends View {
         stroke.setStrokeWidth(1.2f * dp);
     }
 
-    /** The system Settings gear: 8 rounded teeth, outlined, with a round centre hole. */
+    /** The system Settings gear: 8 rounded teeth, outlined, with a round center hole. */
     private void drawGear(Canvas canvas, float cx, float cy, float s) {
         int teeth = 8;
         float rOut = s * 0.50f, rIn = s * 0.38f;

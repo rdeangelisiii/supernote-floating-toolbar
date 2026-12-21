@@ -85,6 +85,11 @@ final class MagWriteWindow extends View {
     private final List<Integer> pendingColor = new ArrayList<>();
     /** Each pending stroke's number (1, 2, 3, ... since the box opened). */
     private final List<Integer> pendingNo = new ArrayList<>();
+    // Erased strokes (screen points and their width in screen pixels), painted white over the page
+    // picture at once, until the next picture shows the page without them.
+    private final List<float[]> erased = new ArrayList<>();
+    private final List<Float> erasedW = new ArrayList<>();
+    private final Paint eraseInk = new Paint(Paint.ANTI_ALIAS_FLAG);
     private int strokeNo = 0;
     /** The pen in use: its width on screen in pixels (unzoomed) and its color. */
     private float penPx = 0;
@@ -95,10 +100,34 @@ final class MagWriteWindow extends View {
     /** The magnified page and the strokes written so far, drawn once (redrawn when they change). */
     private Bitmap cache;
     private boolean cacheDirty = true;
+    private String message; // shown instead of "Loading the page…" (the picture failed)
+
+    /** A message in place of the page picture (it couldn't be made). */
+    void setMessage(String m) {
+        message = m;
+        cacheDirty = true;
+        invalidate();
+    }
     private final List<Float> cur = new ArrayList<>(); // the stroke being drawn (screen x, y)
     private boolean drawing = false, erasing = false;
     private int strokeMode = MODE_PEN; // the mode of the stroke being drawn
     private final List<Float> curP = new ArrayList<>(); // pressures
+
+    /** What the box did with each pen-down, for the report (newest last, the last 30). */
+    static final java.util.ArrayDeque<String> BOX_LOG = new java.util.ArrayDeque<>();
+
+    static void logBox(String s) {
+        synchronized (BOX_LOG) {
+            BOX_LOG.addLast(new java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US).format(new java.util.Date()) + " " + s);
+            while (BOX_LOG.size() > 30) BOX_LOG.removeFirst();
+        }
+    }
+
+    static String boxLog() {
+        synchronized (BOX_LOG) {
+            return BOX_LOG.isEmpty() ? "nothing yet" : String.join(" | ", BOX_LOG);
+        }
+    }
 
     private final Paint white = new Paint(), line = new Paint(Paint.ANTI_ALIAS_FLAG), ink = new Paint(Paint.ANTI_ALIAS_FLAG),
             dash = new Paint(Paint.ANTI_ALIAS_FLAG), rub = new Paint(Paint.ANTI_ALIAS_FLAG), text = new Paint(Paint.ANTI_ALIAS_FLAG), bmp = new Paint(Paint.FILTER_BITMAP_FLAG);
@@ -124,11 +153,15 @@ final class MagWriteWindow extends View {
         dash.setStyle(Paint.Style.STROKE);
         dash.setStrokeWidth(1.5f * dp);
         dash.setPathEffect(new DashPathEffect(new float[]{6 * dp, 4 * dp}, 0));
-        // The eraser's path: a wide grey band, like an eraser (not a lasso's dashes).
+        // The eraser's path: a wide gray band, like an eraser (not a lasso's dashes).
         rub.setColor(0xFFAAAAAA);
         rub.setStyle(Paint.Style.STROKE);
         rub.setStrokeCap(Paint.Cap.ROUND);
         rub.setStrokeJoin(Paint.Join.ROUND);
+        eraseInk.setColor(0xFFFFFFFF);
+        eraseInk.setStyle(Paint.Style.STROKE);
+        eraseInk.setStrokeCap(Paint.Cap.ROUND);
+        eraseInk.setStrokeJoin(Paint.Join.ROUND);
         text.setColor(0xFF000000);
         text.setTextAlign(Paint.Align.CENTER);
         text.setTextSize(15 * dp);
@@ -154,7 +187,7 @@ final class MagWriteWindow extends View {
     }
 
     /**
-     * Show the box centred on cx, cy (screen; -1: the default place). size: 0 small, 1 medium,
+     * Show the box centered on cx, cy (screen; -1: the default place). size: 0 small, 1 medium,
      * 2 large.
      */
     void open(int cx, int cy, int size, float zoom, boolean regionErase) {
@@ -195,6 +228,13 @@ final class MagWriteWindow extends View {
             cache.recycle();
             cache = null;
         }
+        // Forget the page picture: the next open shows "Loading the page…", never an old page.
+        if (page != null) {
+            page.recycle();
+            page = null;
+        }
+        message = null;
+        cacheDirty = true;
         pending.clear();
         pendingPen.clear();
         pendingColor.clear();
@@ -239,6 +279,8 @@ final class MagWriteWindow extends View {
         this.pageH = pageH > 0 ? pageH : b.getHeight();
         k = this.pageW / screenW;
         cacheDirty = true;
+        erased.clear();
+        erasedW.clear();
         for (int i = pending.size() - 1; i >= 0; i--) {
             if (pendingNo.get(i) <= upTo) {
                 pending.remove(i);
@@ -264,7 +306,7 @@ final class MagWriteWindow extends View {
     /*
      * The part of the screen the box shows: boxW / zoom wide. It moves in proportion to the box, so
      * with the box against an edge the box shows right up to that edge of the page (in the middle
-     * it's centred under the box).
+     * it's centered under the box).
      */
     private float viewW() { return boxW / zoom; }
     private float viewH() { return (boxH - barH) / zoom; }
@@ -276,7 +318,7 @@ final class MagWriteWindow extends View {
         float span = screenH - boxH;
         return span > 0 ? lp.y * (screenH - viewH()) / span : lp.y + (boxH - barH - viewH()) / 2f;
     }
-    /** The centre of the part shown: the point the magnifier is centred on. */
+    /** The center of the part shown: the point the magnifier is centered on. */
     private float ccx() { return regionLeft() + viewW() / 2f; }
     private float ccy() { return regionTop() + viewH() / 2f; }
 
@@ -331,12 +373,23 @@ final class MagWriteWindow extends View {
             c.drawBitmap(page, 0, 0, bmp);
             c.restore();
         } else {
-            c.drawText("Loading the page…", w / 2f, h / 2f, text);
+            c.drawText(message != null ? message : "Loading the page…", w / 2f, h / 2f, text);
+        }
+        for (int i = 0; i < erased.size(); i++) {
+            eraseInk.setStrokeWidth(erasedW.get(i) * zoom);
+            drawPolyline(c, erased.get(i), eraseInk);
         }
         for (int i = 0; i < pending.size(); i++) {
             float[] pen = pendingPen.get(i);
             inkFor(pen[0], pen.length > 1 ? pen[1] : zoom, pendingColor.get(i), pen.length > 2 && pen[2] > 0);
             drawPolyline(c, pending.get(i), ink);
+        }
+        // The stroke being written (it's drawn into the cache as it goes).
+        if (drawing && strokeMode == MODE_PEN && !penMarker && cur.size() >= 2) {
+            float[] p = new float[cur.size()];
+            for (int i = 0; i < p.length; i++) p[i] = cur.get(i);
+            inkFor(penPx, zoom, penArgb, false);
+            drawPolyline(c, p, ink);
         }
         cacheDirty = false;
     }
@@ -374,10 +427,12 @@ final class MagWriteWindow extends View {
                 line.setStrokeWidth(1.5f * dp);
             } else if (strokeMode == MODE_LASSO) {
                 drawPolyline(c, p, dash);
-            } else {
+            } else if (penMarker) {
+                // The marker is see-through: drawn whole each time (overlapping pieces would darken).
                 inkFor(penPx, zoom, penArgb, penMarker);
                 drawPolyline(c, p, ink);
             }
+            // A pen stroke is drawn straight into the cache, a piece at a time (see addPoint).
         }
         c.restore();
         // Bar and frame.
@@ -442,6 +497,8 @@ final class MagWriteWindow extends View {
             if (downButton == B_MOVE) EinkFast.set(getContext(), true);
             if (downButton == B_MOVE && pen) setMovePen(true);
             if (pen) setPenNear(true);
+            logBox((pen ? "pen" : "finger") + " down: " + (downButton == B_MOVE ? "move" : downButton >= 0 ? "button " + downButton
+                    : y < boxH - barH ? (pen ? "write area" : "page area (ignored)") : "bar"));
             if (downButton < 0 && y < boxH - barH && pen) {
                 drawing = true;
                 strokeMode = tool == MotionEvent.TOOL_TYPE_ERASER ? MODE_ERASE : mode;
@@ -456,9 +513,11 @@ final class MagWriteWindow extends View {
         }
         if (a == MotionEvent.ACTION_MOVE) {
             if (drawing) {
+                int from = cur.size();
                 for (int h = 0; h < ev.getHistorySize(); h++) addPoint(ev.getHistoricalX(h), ev.getHistoricalY(h), ev.getHistoricalPressure(h));
                 addPoint(x, y, ev.getPressure());
-                invalidateStroke(); // only the new part of the stroke: the page stays cached
+                if (strokeMode == MODE_PEN && !penMarker) inkPiece(from);
+                else invalidateStroke();
             } else if (downButton == B_MOVE) {
                 int dx = Math.round(ev.getRawX() - downRawX), dy = Math.round(ev.getRawY() - downRawY);
                 if (Math.abs(dx) + Math.abs(dy) > 4 * dp) moved = true;
@@ -480,10 +539,12 @@ final class MagWriteWindow extends View {
             if (drawing) {
                 drawing = false;
                 EinkFast.set(getContext(), false);
+                // Hand the stroke on first, then forget its points (cleared first, every stroke was lost).
+                if (up) finishStroke(); // a pen stroke joins the cached ones (redraws the cache)
+                logBox((up ? "stroke " : "canceled ") + (erasing ? "erase" : "write") + ", " + curP.size() + " points");
                 cur.clear();
                 curP.clear();
-                if (up) finishStroke(); // a pen stroke joins the cached ones (redraws the cache)
-                else invalidateStroke();
+                if (!up) invalidateStroke();
             } else if (downButton == B_MOVE) {
                 EinkFast.set(getContext(), false);
                 if (moved) {
@@ -565,6 +626,45 @@ final class MagWriteWindow extends View {
         pendingColor.add(penArgb);
         pendingNo.add(++strokeNo);
         listener.onStroke(xyp);
+        // Already in the cache (drawn as it was written), unless it's the marker.
+        if (penMarker || cache == null) invalidate();
+        else invalidateStroke();
+    }
+
+    /** Draw the stroke's new points (from index `from` in cur) into the cache and redraw just there. */
+    private void inkPiece(int from) {
+        if (cacheDirty || cache == null) {
+            drawCache();
+            from = 0;
+        }
+        int start = Math.max(0, from - 2); // join to the last point drawn
+        if (cur.size() - start < 2 || cache == null) return;
+        inkFor(penPx, zoom, penArgb, false);
+        Canvas c = new Canvas(cache);
+        Path path = new Path();
+        float minX = Float.MAX_VALUE, minY = Float.MAX_VALUE, maxX = -Float.MAX_VALUE, maxY = -Float.MAX_VALUE;
+        for (int i = start; i + 1 < cur.size(); i += 2) {
+            float vx = toViewX(cur.get(i)), vy = toViewY(cur.get(i + 1));
+            if (i == start) path.moveTo(vx, vy);
+            else path.lineTo(vx, vy);
+            minX = Math.min(minX, vx); maxX = Math.max(maxX, vx);
+            minY = Math.min(minY, vy); maxY = Math.max(maxY, vy);
+        }
+        if (cur.size() - start == 2) path.lineTo(minX + 0.5f, minY);
+        c.drawPath(path, ink);
+        int pad = (int) Math.ceil(ink.getStrokeWidth()) + 2;
+        super.invalidate(new Rect((int) minX - pad, (int) minY - pad, (int) maxX + pad, (int) maxY + pad));
+    }
+
+    /** Strokes erased on the page: painted out of the box at once (page pixels; width in page pixels). */
+    void erasedStrokes(List<float[]> strokes, float widthPagePx) {
+        float kk = k > 0 ? k : 1f;
+        for (float[] st : strokes) {
+            float[] scr = new float[st.length];
+            for (int i = 0; i < st.length; i++) scr[i] = st[i] / kk;
+            erased.add(scr);
+            erasedW.add(widthPagePx / kk);
+        }
         invalidate();
     }
 

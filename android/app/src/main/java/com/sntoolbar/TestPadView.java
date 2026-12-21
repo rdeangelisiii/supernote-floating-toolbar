@@ -412,7 +412,7 @@ public class TestPadView extends View {
                 fingersDown = 0;
                 touching = false;
                 livePath = null;
-                line("Touch was cancelled by the system (" + toolName(touchTool) + ")", isPen(touchTool) ? "pen" : "finger", false);
+                line("Touch was canceled by the system (" + toolName(touchTool) + ")", isPen(touchTool) ? "pen" : "finger", false);
                 invalidate();
                 statusDirty = true;
                 break;

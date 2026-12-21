@@ -18,7 +18,7 @@ import org.json.JSONObject;
  *   {type:"header", label, note?}
  *   {type:"item", id, label, checked?, enabled?}
  *   {type:"row", options:[{id, label, checked?}]}   (chips side by side)
- *   {type:"note", label}                            (small grey text)
+ *   {type:"note", label}                            (small gray text)
  *   {type:"stroke", mm, color, minusId, plusId}     (wavy line at the pen's width, with - and +)
  *   {type:"favs", options:[{id, empty:true} | {id, deleteId, label, penType, penColor, mm, checked?}]}
  *   {type:"fixed", key}                             (this panel never shrinks while it is updated)
@@ -52,6 +52,8 @@ final class OptionMenu extends LinearLayout {
         pen = new PenNearTracker(new android.os.Handler(android.os.Looper.getMainLooper()), listener::onPenNear);
         dp = ctx.getResources().getDisplayMetrics().density;
         setOrientation(VERTICAL);
+        setClipChildren(false);
+        setClipToPadding(false);
         int p = px(10 * scale);
         setPadding(p, p, p, p);
         GradientDrawable bg = new GradientDrawable();
@@ -107,30 +109,26 @@ final class OptionMenu extends LinearLayout {
         return dx * dx + dy * dy <= r * r;
     }
 
-    // A panel marked {type:"fixed", key} keeps the largest size it has had for that key, so choosing
-    // options inside it never makes it shrink or grow back (and the window doesn't jump).
-    private static final java.util.HashMap<String, int[]> FIXED = new java.util.HashMap<>();
-    private String fixedKey;
+    // A set width (px) from a {type:"width"} entry: the panel is always exactly this wide and its
+    // rows fit inside it. 0: as wide as its contents.
+    private int fixedW;
+    // Set row heights (dp at size 1.0): the pen panel is the same height for every pen.
+    private static final float HEADER_H = 24, BAR_H = 36, GRID_H = 33, STROKE_H = 44;
 
     @Override
     protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
+        if (fixedW > 0) widthMeasureSpec = MeasureSpec.makeMeasureSpec(fixedW, MeasureSpec.EXACTLY);
         super.onMeasure(widthMeasureSpec, heightMeasureSpec);
-        if (fixedKey == null) return;
-        int[] max = FIXED.get(fixedKey);
-        if (max == null) max = new int[2];
-        max[0] = Math.max(max[0], getMeasuredWidth());
-        max[1] = Math.max(max[1], getMeasuredHeight());
-        FIXED.put(fixedKey, max);
-        setMeasuredDimension(max[0], max[1]);
     }
 
     /** Replace the panel's contents in place (the window stays, so e-ink doesn't blink it). */
     void setEntries(String json) {
         removeAllViews();
-        fixedKey = null;
         closeId = null;
         keepOpen = false;
         grip = null;
+        setMinimumWidth(0);
+        fixedW = 0;
         int p0 = px(10 * scale);
         setBackground(panelBg);
         setPadding(p0, p0, p0, p0);
@@ -187,29 +185,171 @@ final class OptionMenu extends LinearLayout {
                 TextView t = label(o.optString("label"), 13 * scale, true);
                 String note = o.optString("note", "");
                 if (note.isEmpty()) {
-                    t.setPadding(0, px(3 * scale), 0, px(2 * scale));
-                    addView(t);
+                    t.setGravity(Gravity.BOTTOM);
+                    t.setPadding(0, 0, 0, px(2 * scale));
+                    addView(t, new LayoutParams(LayoutParams.MATCH_PARENT, px(HEADER_H * scale)));
                 } else {
-                    // A small grey note right of the header.
+                    // A small gray note right of the header.
                     LinearLayout row = new LinearLayout(getContext());
                     row.setOrientation(HORIZONTAL);
                     row.setGravity(android.view.Gravity.BOTTOM);
-                    row.setPadding(0, px(3 * scale), 0, px(2 * scale));
+                    row.setPadding(0, 0, 0, px(2 * scale));
                     row.addView(t);
                     TextView n = label(note, 10 * scale, false);
                     n.setTextColor(0xFF666666);
+                    n.setSingleLine(true);
                     n.setPadding(px(8 * scale), 0, 0, px(1 * scale));
                     row.addView(n);
-                    addView(row);
+                    addView(row, new LayoutParams(LayoutParams.MATCH_PARENT, px(HEADER_H * scale)));
+                }
+                break;
+            }
+            case "width": {
+                // The panel's width (dp); rows marked full width stretch to it.
+                fixedW = px((float) o.optDouble("dp", 0) * scale);
+                break;
+            }
+            case "divider": {
+                android.view.View d = new android.view.View(getContext());
+                d.setBackgroundColor(0xFF999999);
+                LayoutParams dl = new LayoutParams(LayoutParams.MATCH_PARENT, Math.max(1, px(1)));
+                dl.setMargins(0, px(6 * scale), 0, px(6 * scale));
+                addView(d, dl);
+                break;
+            }
+            case "topbar": {
+                // One bar: "Keep open" check on the left, the drag half on the right (only when on).
+                boolean on = o.optBoolean("checked", false);
+                LinearLayout bar = new LinearLayout(getContext());
+                bar.setOrientation(HORIZONTAL);
+                bar.setGravity(Gravity.CENTER_VERTICAL);
+                GradientDrawable bb = new GradientDrawable();
+                bb.setColor(0xFFFFFFFF);
+                bb.setStroke(px(1.2f), 0xFF000000);
+                bb.setCornerRadius(px(8 * scale));
+                bar.setBackground(bb);
+                TextView t = label((on ? "\u2611  " : "\u2610  ") + o.optString("label", "Keep open"), 14 * scale, false);
+                t.setGravity(Gravity.CENTER_VERTICAL);
+                t.setPadding(px(10 * scale), px(6 * scale), px(10 * scale), px(6 * scale));
+                final String id = o.optString("id");
+                t.setOnClickListener(v -> listener.onOption(id));
+                if (on) {
+                    bar.addView(t, new LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f));
+                    android.view.View d = new android.view.View(getContext());
+                    d.setBackgroundColor(0xFF000000);
+                    LayoutParams dl = new LayoutParams(Math.max(1, px(1)), px(22 * scale));
+                    bar.addView(d, dl);
+                    TextView g = label("\u2725  drag", 14 * scale, false);
+                    g.setGravity(Gravity.CENTER);
+                    g.setPadding(0, px(6 * scale), 0, px(6 * scale));
+                    bar.addView(g, new LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f));
+                    grip = g;
+                } else {
+                    bar.addView(t, new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT));
+                }
+                LayoutParams bl = new LayoutParams(LayoutParams.MATCH_PARENT, px(BAR_H * scale));
+                bl.setMargins(0, 0, 0, px(4 * scale));
+                addView(bar, bl);
+                break;
+            }
+            case "segments": {
+                // Choices in one rounded bar; each as wide as its word; the chosen one filled black.
+                // Thin lines between neighbors that aren't chosen.
+                LinearLayout bar = new LinearLayout(getContext());
+                bar.setOrientation(HORIZONTAL);
+                bar.setGravity(Gravity.CENTER_VERTICAL);
+                int ip = px(3 * scale);
+                bar.setPadding(ip, ip, ip, ip);
+                GradientDrawable bb = new GradientDrawable();
+                bb.setColor(0xFFFFFFFF);
+                bb.setStroke(px(1.2f), 0xFF000000);
+                bb.setCornerRadius(px(8 * scale));
+                bar.setBackground(bb);
+                JSONArray opts = o.getJSONArray("options");
+                // With a set width: smaller text if the words don't fit.
+                float textSp = 14 * scale;
+                if (fixedW > 0 && opts.length() > 0) {
+                    android.graphics.Paint mp = label("", textSp, false).getPaint();
+                    float need = 0;
+                    for (int i = 0; i < opts.length(); i++) need += mp.measureText(opts.getJSONObject(i).optString("label")) + px(12 * scale) + Math.max(1, px(1));
+                    float room = fixedW - 2 * px(10 * scale) - 2 * ip - px(4 * scale);
+                    if (need > room) textSp *= Math.max(0.6f, room / need);
+                }
+                int chosen = -1;
+                for (int i = 0; i < opts.length(); i++) if (opts.getJSONObject(i).optBoolean("checked", false)) chosen = i;
+                for (int i = 0; i < opts.length(); i++) {
+                    JSONObject c = opts.getJSONObject(i);
+                    if (i > 0 && i != chosen && i - 1 != chosen) {
+                        android.view.View d = new android.view.View(getContext());
+                        d.setBackgroundColor(0xFF000000);
+                        bar.addView(d, new LayoutParams(Math.max(1, px(1)), px(20 * scale)));
+                    } else if (i > 0) {
+                        bar.addView(new android.view.View(getContext()), new LayoutParams(Math.max(1, px(1)), px(20 * scale)));
+                    }
+                    TextView chip = label(c.optString("label"), textSp, false);
+                    chip.setGravity(Gravity.CENTER);
+                    chip.setSingleLine(true);
+                    chip.setPadding(px(6 * scale), 0, px(6 * scale), 0);
+                    boolean on = i == chosen;
+                    if (on) {
+                        GradientDrawable g = new GradientDrawable();
+                        g.setCornerRadius(px(6 * scale));
+                        g.setColor(0xFF000000);
+                        chip.setBackground(g);
+                    }
+                    chip.setTextColor(on ? 0xFFFFFFFF : 0xFF000000);
+                    final String id = c.optString("id");
+                    chip.setOnClickListener(v -> listener.onOption(id));
+                    // Width: its word plus a share of the spare room.
+                    float tw = chip.getPaint().measureText(c.optString("label"));
+                    bar.addView(chip, new LayoutParams(0, LayoutParams.MATCH_PARENT, tw + px(12 * scale)));
+                }
+                LayoutParams bl = new LayoutParams(LayoutParams.MATCH_PARENT, px(BAR_H * scale));
+                bl.setMargins(0, 0, 0, px(4 * scale));
+                addView(bar, bl);
+                break;
+            }
+            case "grid": {
+                // Equal cells, `cols` to a row, at the panel's full width.
+                JSONArray opts = o.getJSONArray("options");
+                int cols = Math.max(1, o.optInt("cols", 6));
+                for (int r = 0; r < opts.length(); r += cols) {
+                    LinearLayout row = new LinearLayout(getContext());
+                    row.setOrientation(HORIZONTAL);
+                    for (int i = r; i < r + cols; i++) {
+                        LayoutParams lp = new LayoutParams(0, LayoutParams.MATCH_PARENT, 1f);
+                        lp.setMargins(i == r ? 0 : px(3 * scale), 0, 0, px(3 * scale));
+                        if (i >= opts.length()) {
+                            row.addView(new android.view.View(getContext()), lp);
+                            continue;
+                        }
+                        JSONObject c = opts.getJSONObject(i);
+                        TextView chip = label(c.optString("label"), 14 * scale, false);
+                        chip.setGravity(Gravity.CENTER);
+                        chip.setPadding(0, 0, 0, 0);
+                        chip.setSingleLine(true);
+                        boolean on = c.optBoolean("checked", false);
+                        boolean enabled = c.optBoolean("enabled", true);
+                        GradientDrawable g = new GradientDrawable();
+                        g.setCornerRadius(px(6 * scale));
+                        g.setStroke(px(1), enabled ? 0xFF000000 : 0xFFCCCCCC);
+                        g.setColor(on ? 0xFF000000 : 0xFFFFFFFF);
+                        chip.setBackground(g);
+                        chip.setTextColor(on ? 0xFFFFFFFF : enabled ? 0xFF000000 : 0xFFBBBBBB);
+                        final String id = c.optString("id");
+                        if (enabled) chip.setOnClickListener(v -> listener.onOption(id));
+                        row.addView(chip, lp);
+                    }
+                    addView(row, new LayoutParams(LayoutParams.MATCH_PARENT, px(GRID_H * scale)));
                 }
                 break;
             }
             case "stroke": {
-                addView(strokeRow(o, scale));
+                addView(strokeRow(o, scale), new LayoutParams(LayoutParams.MATCH_PARENT, px(STROKE_H * scale)));
                 break;
             }
             case "fixed": {
-                fixedKey = o.optString("key", null);
+                // Old marker: panels no longer remember sizes (each row has a set height).
                 break;
             }
             case "keepOpen": {
@@ -243,7 +383,10 @@ final class OptionMenu extends LinearLayout {
                 break;
             }
             case "favs": {
-                addView(favoritesRow(o, scale));
+                // Room above for the x's, which sit on the box's top line.
+                LayoutParams fl = new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT);
+                fl.setMargins(0, px(9 * scale), 0, px(2 * scale));
+                addView(favoritesRow(o, scale), fl);
                 break;
             }
             case "note": {
@@ -335,7 +478,7 @@ final class OptionMenu extends LinearLayout {
                         a[1] = b[1];
                     }
                     if (color == 0xFFFFFFFF) {
-                        // white ink: a thin outline along the centre so the line shows
+                        // white ink: a thin outline along the center so the line shows
                         android.graphics.Paint e = new android.graphics.Paint(p);
                         e.setColor(0xFF000000);
                         e.setStrokeWidth(px(1));
@@ -355,7 +498,7 @@ final class OptionMenu extends LinearLayout {
                 }
             }
         };
-        LayoutParams wl = new LayoutParams(px(170 * scale), px(40 * scale));
+        LayoutParams wl = new LayoutParams(0, px(40 * scale), 1f);
         wl.setMargins(px(8 * scale), 0, px(8 * scale), 0);
         row.addView(wave, wl);
         row.addView(roundButton("+", o.optString("plusId"), scale));
@@ -375,7 +518,8 @@ final class OptionMenu extends LinearLayout {
         LinearLayout row = new LinearLayout(getContext());
         row.setOrientation(HORIZONTAL);
         int pad = px(6 * scale);
-        row.setPadding(pad, 0, 0, px(2 * scale)); // the x's may sit over the box's top line
+        row.setPadding(pad, 0, 0, px(2 * scale)); // the x's sit on the box's top line
+        row.setGravity(Gravity.CENTER_HORIZONTAL);
         row.setClipChildren(false);
         row.setClipToPadding(false);
         GradientDrawable box = new GradientDrawable();
@@ -387,7 +531,15 @@ final class OptionMenu extends LinearLayout {
         int n = favs == null ? 0 : favs.length();
         final float xdpi = getResources().getDisplayMetrics().xdpi;
         final float density = dp;
-        final int side = px(56 * scale);
+        final int off = px(7 * scale); // how far a cell reaches past its tile's corner (the x overhangs it)
+        final int gapR = px(2 * scale);
+        int sideW = px(56 * scale);
+        if (fixedW > 0 && n > 0) {
+            // Slots share the set width edge to edge.
+            int inner = fixedW - 2 * px(10 * scale) - pad;
+            sideW = inner / n - off - gapR;
+        }
+        final int side = sideW;
         final int dotRow = Math.round(MAX_DOT_MM / 25.4f * xdpi) + px(6 * scale);
         for (int i = 0; i < n; i++) {
             JSONObject f = favs.optJSONObject(i);
@@ -462,18 +614,16 @@ final class OptionMenu extends LinearLayout {
                         py0 = y1;
                     }
                     if (!taper) {
+                        p.setStrokeJoin(android.graphics.Paint.Join.ROUND);
+                        if (outline) {
+                            // A slightly wider black line under the color one: a clean thin edge.
+                            android.graphics.Paint e = new android.graphics.Paint(p);
+                            e.setColor(0xFF000000);
+                            e.setStrokeWidth(dotPx + 1.6f * density);
+                            c.drawPath(whole, e);
+                        }
                         p.setStrokeWidth(dotPx);
                         c.drawPath(whole, p);
-                    }
-                    if (outline && !taper) {
-                        android.graphics.Paint e = new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
-                        e.setStyle(android.graphics.Paint.Style.STROKE);
-                        e.setColor(0xFF000000);
-                        e.setStrokeWidth(density * 0.8f);
-                        android.graphics.Path edge = new android.graphics.Path();
-                        p.setStrokeWidth(dotPx + density);
-                        p.getFillPath(whole, edge);
-                        c.drawPath(edge, e);
                     }
                 }
             };
@@ -485,8 +635,8 @@ final class OptionMenu extends LinearLayout {
             column.addView(dot, new LayoutParams(side, dotRow));
             android.widget.FrameLayout cell = new android.widget.FrameLayout(getContext());
             final int xr = px(13 * scale); // the x's touch radius
-            final int off = px(7 * scale); // how far the cell reaches past the tile's corner (the x overhangs it)
             cell.setClipChildren(false);
+            cell.setClipToPadding(false);
             android.widget.FrameLayout.LayoutParams colLp = new android.widget.FrameLayout.LayoutParams(side, LayoutParams.WRAP_CONTENT);
             colLp.setMargins(0, off, off, 0);
             cell.addView(column, colLp);
@@ -518,11 +668,11 @@ final class OptionMenu extends LinearLayout {
                 int xs = 2 * xr;
                 android.widget.FrameLayout.LayoutParams xl = new android.widget.FrameLayout.LayoutParams(xs, xs);
                 xl.gravity = Gravity.TOP | Gravity.END;
-                xl.setMargins(0, off - xr, off - xr, 0); // centred on the tile's corner
+                xl.setMargins(0, -xr, off - xr, 0); // centered on the box's top line, over the tile's right edge
                 cell.addView(x, xl); // added last: on top of the tile, and found first by taps
             }
             LayoutParams lp = new LayoutParams(side + off, LayoutParams.WRAP_CONTENT);
-            lp.setMargins(0, 0, px(2 * scale), 0);
+            lp.setMargins(0, 0, gapR, 0);
             row.addView(cell, lp);
         }
         return row;
@@ -535,7 +685,7 @@ final class OptionMenu extends LinearLayout {
         b.setLayoutParams(new LayoutParams(size, size));
         GradientDrawable g = new GradientDrawable();
         g.setShape(GradientDrawable.OVAL);
-        boolean enabled = !id.isEmpty(); // no id: that step isn't available, shown greyed out
+        boolean enabled = !id.isEmpty(); // no id: that step isn't available, shown grayed out
         g.setStroke(px(1.5f), enabled ? 0xFF000000 : 0xFFCCCCCC);
         g.setColor(0xFFFFFFFF);
         b.setBackground(g);

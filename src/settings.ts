@@ -54,6 +54,11 @@ export interface Settings {
   magZoom: number; // 1.5, 2, 3 or 4
   magSize: 0 | 1 | 2; // small, medium, large
   magRegion: boolean; // the box's eraser: region (loop) instead of stroke
+  mv2On: boolean; // MV2, the two-box MagWrite (Settings > MV2)
+  mv2Zoom: number; // how much bigger the writing box is than the frame
+  mv2Size: 0 | 1 | 2; // writing box height: small, medium, large
+  mv2Live: boolean; // pass the pen on live (else add each stroke when the pen lifts)
+  mv2Auto: boolean; // the frame moves on when writing reaches the box's right side
   autoAlt: boolean; // Automatic uses the alternate shapes (wide diamond, Tetris, L/J)
   shapeMode: 'released' | 'live'; // Automatic: change when released, or while dragging
   magnet: boolean; // a toolbar released near an edge or corner clicks against it
@@ -70,13 +75,20 @@ export interface Settings {
   penKeepOpen: boolean; // the pen panel stays open while writing
   magFingerMove: boolean; // MagWrite: a finger dragged anywhere on the box moves it
   githubToken: string; // Test menu > Send to Claude: the user's GitHub token (only on the tablet)
+  /** NOTE doubles circle/ellipse radii when a plugin puts shapes back: 'halve' them first, or 'none' once NOTE is fixed. */
+  geoRadiusFix: 'halve' | 'none';
+  fillDetail: 'coarse' | 'medium' | 'fine'; // Insert as handwriting: row spacing
+  fillCleanup: boolean; // Insert as handwriting: remove shadows, ruled lines and specks first
+  autoRotate: boolean; // a fixed shape turns to the nearest edge or corner (near the edges only)
+  /** User design: two saved layouts (null = empty). */
+  userSlots: (Record<string, [number, number]> | null)[];
 }
 
 /** What a custom button does when tapped. */
 export type CustomAction =
   | 'eraser' | 'favorite'
-  | 'prevPage' | 'nextPage' | 'firstPage' | 'lastPage' | 'backPage' | 'insertPage' | 'insert' | 'textBox' | 'magwrite'
-  | 'rotate' | 'eraseAll' | 'clearPage';
+  | 'prevPage' | 'nextPage' | 'firstPage' | 'lastPage' | 'backPage' | 'insertPage' | 'insert' | 'textBox' | 'magwrite' | 'mv2'
+  | 'rotate';
 
 export interface CustomButton {
   enabled: boolean;
@@ -159,6 +171,11 @@ export const DEFAULTS: Settings = {
   magZoom: 2,
   magSize: 1,
   magRegion: false,
+  mv2On: false,
+  mv2Zoom: 3,
+  mv2Size: 1,
+  mv2Live: true,
+  mv2Auto: true,
   autoAlt: false,
   shapeMode: 'released',
   magnet: false,
@@ -173,6 +190,11 @@ export const DEFAULTS: Settings = {
   penKeepOpen: false,
   magFingerMove: true,
   githubToken: '',
+  geoRadiusFix: 'halve',
+  fillDetail: 'medium',
+  fillCleanup: true,
+  autoRotate: false,
+  userSlots: [null, null],
 };
 
 /** The User design's button names, in Line order for Reset. */
@@ -271,6 +293,8 @@ function migrateCustom(c: CustomButton & { pen?: PenState | null; position?: str
     return { ...rest, action: 'favorite', slot: Math.max(0, slot) };
   }
   if (action === 'addPage' || action === 'star' || action === 'save') return { ...rest, action: 'nextPage' };
+  // 0.5.34 had Erase All and Clear page as button actions; they live in the Eraser panel now.
+  if (action === 'eraseAll' || action === 'clearPage') return { ...rest, enabled: false, action: 'favorite' };
   return rest;
 }
 

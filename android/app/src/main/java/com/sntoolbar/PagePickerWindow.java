@@ -150,7 +150,7 @@ final class PagePickerWindow extends View {
         return new RectF(i * w, top, (i + 1) * w, getHeight());
     }
 
-    /** The scroll bar's track (left and right ends, and its centre line). */
+    /** The scroll bar's track (left and right ends, and its center line). */
     private RectF track() {
         float y = getHeight() - barH() - sliderH() / 2;
         return new RectF(48 * dp, y, getWidth() - 48 * dp, y);
@@ -191,7 +191,7 @@ final class PagePickerWindow extends View {
 
     // ------------------------------------------------------------------ drawing
 
-    private void drawCentred(Canvas c, String s, float cx, float cy) {
+    private void drawCentered(Canvas c, String s, float cx, float cy) {
         String[] rows = s.split("\n");
         Paint.FontMetrics fm = text.getFontMetrics();
         float lh = fm.descent - fm.ascent;
@@ -231,7 +231,7 @@ final class PagePickerWindow extends View {
         for (int i = 0; i < labels.length; i++) {
             RectF r = cell(i, labels.length);
             text.setTextSize((i == 0 || i == 2 ? 30 : 16) * dp);
-            drawCentred(c, labels[i], r.centerX(), r.centerY());
+            drawCentered(c, labels[i], r.centerX(), r.centerY());
             boolean insert = isNote ? (i == 4 || i == 5) : i == 4;
             if (insert || i == 3) c.drawRoundRect(new RectF(r.left + 8 * dp, r.top + 8 * dp, r.right - 8 * dp, r.bottom - 8 * dp), 10 * dp, 10 * dp, line);
         }
@@ -246,15 +246,15 @@ final class PagePickerWindow extends View {
         c.drawRoundRect(outer, 14 * dp, 14 * dp, line);
         text.setTextSize(22 * dp);
         float kh = b.height() / 5;
-        drawCentred(c, "Go to page: " + (typed.isEmpty() ? "_" : typed) + "  (1–" + count + ")", b.centerX(), b.top + kh / 2);
+        drawCentered(c, "Go to page: " + (typed.isEmpty() ? "_" : typed) + "  (1–" + count + ")", b.centerX(), b.top + kh / 2);
         for (int i = 0; i < KEYS.length; i++) {
             RectF k = key(i);
             c.drawRoundRect(new RectF(k.left + 6 * dp, k.top + 6 * dp, k.right - 6 * dp, k.bottom - 6 * dp), 10 * dp, 10 * dp, line);
             text.setTextSize(26 * dp);
-            drawCentred(c, KEYS[i], k.centerX(), k.centerY());
+            drawCentered(c, KEYS[i], k.centerX(), k.centerY());
         }
         text.setTextSize(18 * dp);
-        drawCentred(c, "Cancel", b.centerX(), b.bottom + 36 * dp);
+        drawCentered(c, "Cancel", b.centerX(), b.bottom + 36 * dp);
     }
 
     // ------------------------------------------------------------------ touch

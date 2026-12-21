@@ -27,7 +27,7 @@ import java.util.Set;
  *   eraser end:            eraserNear, eraserDouble
  *   fingers:               fTap1/2/3, f2Tap, f2Double, f3Double, f4Double, fLong (1 s)
  *   away                   the pen left the screen's range (for "return to the previous tool")
- *   spread / pinch:        f2Spread, f2Pinch, f3Spread, f3Pinch (for MagWrite; words: "x,y" centre)
+ *   spread / pinch:        f2Spread, f2Pinch, f3Spread, f3Pinch (for MagWrite; words: "x,y" center)
  * Side bar gestures come from SideBarWatcher. What a gesture does is decided in JS.
  * Unofficial: an input monitor is a hidden Android feature for system apps; the plugin host runs
  * as the system user, so it may be allowed.
@@ -340,7 +340,7 @@ final class CaptureMonitor {
         }
     };
 
-    // Spread and pinch: the fingers' average distance from their centre, compared with where it
+    // Spread and pinch: the fingers' average distance from their center, compared with where it
     // started for this number of fingers. One per gesture.
     private int sPointers = 0;
     private float sStart = 0;

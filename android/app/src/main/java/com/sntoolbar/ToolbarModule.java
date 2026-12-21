@@ -28,6 +28,7 @@ import com.facebook.react.bridge.ReactApplicationContext;
 import com.facebook.react.bridge.ReactContextBaseJavaModule;
 import com.facebook.react.bridge.ReactMethod;
 import com.facebook.react.bridge.ReadableMap;
+import com.facebook.react.bridge.ReadableArray;
 import com.facebook.react.bridge.WritableMap;
 import com.facebook.react.modules.core.DeviceEventManagerModule;
 
@@ -74,6 +75,15 @@ public class ToolbarModule extends ReactContextBaseJavaModule {
     private int shapeMode = 1;
     /** A shape chosen in Settings (ToolbarView.shapeOf(family, turn)), or -1 for Automatic. */
     private int fixedShape = -1;
+    private boolean autoRotate = false; // a fixed shape turns to fit the edge or corner it's near
+    private int rotatedShape = -1; // Auto rotate: the turn the fixed shape has now
+
+    /** The shape to show: Automatic's, the fixed one, or the fixed one as Auto rotate turned it. */
+    private int shownShape() {
+        if (fixedShape < 0) return shape;
+        if (autoRotate && rotatedShape >= 0 && rotatedShape / 4 == fixedShape / 4) return rotatedShape;
+        return fixedShape;
+    }
     /** Automatic uses the alternate shapes: wide diamond, Tetris and L/J instead of diamond, line and corner. */
     private boolean autoAlt = false;
     private int autoTurn = 0; // Automatic: the middle shape's quarter turns
@@ -164,6 +174,7 @@ public class ToolbarModule extends ReactContextBaseJavaModule {
         if (cfg.hasKey("shapeMode")) shapeMode = cfg.getInt("shapeMode");
         if (cfg.hasKey("fixedShape")) fixedShape = cfg.getInt("fixedShape");
         if (cfg.hasKey("autoAlt")) autoAlt = cfg.getBoolean("autoAlt");
+        if (cfg.hasKey("autoRotate")) autoRotate = cfg.getBoolean("autoRotate");
         if (cfg.hasKey("autoTurn")) autoTurn = cfg.getInt("autoTurn") & 3;
         if (cfg.hasKey("customs")) customsJson = cfg.getString("customs");
         if (cfg.hasKey("userDesign")) userDesignJson = cfg.getString("userDesign");
@@ -232,7 +243,7 @@ public class ToolbarModule extends ReactContextBaseJavaModule {
                 toolbar.setHoldForSettings(holdSettings);
                 toolbar.setUserDesign(userDesignJson);
                 toolbar.setCustoms(customsJson);
-                toolbar.setShape(fixedShape >= 0 ? fixedShape : shape);
+                toolbar.setShape(shownShape());
                 toolbar.configure(sizeLevel, showSettings, moveMode, penLabel);
             }
         });
@@ -534,7 +545,7 @@ public class ToolbarModule extends ReactContextBaseJavaModule {
         if (previewShown) {
             previewShown = false;
             lastAreas = null;
-            if (toolbarAttached || magRect != null || settingsInkBlock) updateDisabledAreas();
+            if (toolbarAttached || magRect != null || mv2Rect != null || settingsInkBlock) updateDisabledAreas();
             else areas.execute(HostPen::clearDisabledAreas);
         }
     }
@@ -546,7 +557,7 @@ public class ToolbarModule extends ReactContextBaseJavaModule {
             if (settingsInkBlock == on) return;
             settingsInkBlock = on;
             lastAreas = null;
-            if (toolbarAttached || magRect != null || previewShown || settingsInkBlock) updateDisabledAreas();
+            if (toolbarAttached || magRect != null || mv2Rect != null || previewShown || settingsInkBlock) updateDisabledAreas();
             else areas.execute(HostPen::clearDisabledAreas);
         });
     }
@@ -555,6 +566,8 @@ public class ToolbarModule extends ReactContextBaseJavaModule {
     // The box itself is MagWriteWindow; the page picture and page changes are in src/magwrite.ts.
 
     private MagWriteWindow magWin;
+    private MV2Window mv2Win;
+    private volatile Rect mv2Rect = null; // MV2's writing box: no ink there while it's open
     private volatile boolean magOn = false, magTwo = false, magThree = true;
     private volatile Rect magRect = null;
     private boolean magMoveBlock = false; // the pen is over or dragging MagWrite's move button
@@ -603,11 +616,114 @@ public class ToolbarModule extends ReactContextBaseJavaModule {
         return f.getAbsolutePath();
     }
 
-    /** An image file, shrunk to fit maxW x maxH, saved as PNG at dst. Resolves dst or "error: …". */
+    /**
+     * A finger double-tap at (x, y) on the screen, to open a new text box for typing (NOTE opens a
+     * box on a double-tap). Unofficial: tries the system's test instrumentation, then the "input"
+     * shell command. Resolves "ok: …" or "refused: …" with what each try said.
+     */
+    @ReactMethod
+    public void injectDoubleTap(double x, double y, Promise p) {
+        new Thread(() -> {
+            StringBuilder why = new StringBuilder();
+            try {
+                android.app.Instrumentation in = new android.app.Instrumentation();
+                for (int i = 0; i < 2; i++) {
+                    long t = android.os.SystemClock.uptimeMillis();
+                    android.view.MotionEvent down = android.view.MotionEvent.obtain(t, t, android.view.MotionEvent.ACTION_DOWN, (float) x, (float) y, 0);
+                    down.setSource(android.view.InputDevice.SOURCE_TOUCHSCREEN);
+                    in.sendPointerSync(down);
+                    android.view.MotionEvent up = android.view.MotionEvent.obtain(t, t + 40, android.view.MotionEvent.ACTION_UP, (float) x, (float) y, 0);
+                    up.setSource(android.view.InputDevice.SOURCE_TOUCHSCREEN);
+                    in.sendPointerSync(up);
+                    down.recycle();
+                    up.recycle();
+                    if (i == 0) Thread.sleep(90);
+                }
+                p.resolve("ok: instrumentation");
+                return;
+            } catch (Throwable e) {
+                why.append("instrumentation: ").append(e.getClass().getSimpleName()).append(' ').append(e.getMessage());
+            }
+            try {
+                int code = 0;
+                for (int i = 0; i < 2 && code == 0; i++) {
+                    Process pr = Runtime.getRuntime().exec(new String[]{"input", "tap", String.valueOf((int) x), String.valueOf((int) y)});
+                    code = pr.waitFor();
+                    if (i == 0) Thread.sleep(60);
+                }
+                if (code == 0) {
+                    p.resolve("ok: input command (" + why + ")");
+                    return;
+                }
+                why.append("; input command: exit ").append(code);
+            } catch (Throwable e) {
+                why.append("; input command: ").append(e.getClass().getSimpleName()).append(' ').append(e.getMessage());
+            }
+            p.resolve("refused: " + why);
+        }).start();
+    }
+
+    /** How long the last prepareImage took, step by step (for Diagnostics). */
+    private static volatile String prepTiming = "not used yet";
+
+    /** Whether prepareImage may save photos as JPEG (turned off if NOTE refuses one). */
+    private static volatile boolean jpegOk = true;
+
+    /**
+     * "Insert as handwriting": a picture file redrawn as rows of pen strokes (see Filler). Resolves
+     * JSON {w, h, step, strokes: [[shade, x, y, x, y, …], …], points, cut, timing} in the picture's
+     * pixels (decoded to fit maxW x maxH), or "error: …".
+     */
+    @ReactMethod
+    public void fillImage(String src, double maxW, double maxH, double step, boolean cleanup, double maxStrokes, double maxPoints, Promise p) {
+        new Thread(() -> {
+            try {
+                long t0 = System.currentTimeMillis();
+                BitmapFactory.Options o = new BitmapFactory.Options();
+                o.inJustDecodeBounds = true;
+                BitmapFactory.decodeFile(src, o);
+                int sample = 1;
+                while (o.outWidth / (sample * 2) >= maxW && o.outHeight / (sample * 2) >= maxH) sample *= 2;
+                o = new BitmapFactory.Options();
+                o.inSampleSize = sample;
+                Bitmap b = BitmapFactory.decodeFile(src, o);
+                if (b == null) {
+                    p.resolve("error: this picture can't be read");
+                    return;
+                }
+                b = fitBitmap(b, (int) maxW, (int) maxH);
+                long t1 = System.currentTimeMillis();
+                String out = Filler.fill(b, (int) step, cleanup, (int) maxStrokes, (int) maxPoints);
+                b.recycle();
+                org.json.JSONObject j = new org.json.JSONObject(out);
+                j.put("timing", "decode " + (t1 - t0) + " ms, " + j.optString("timing"));
+                p.resolve(j.toString());
+            } catch (Throwable e) {
+                p.resolve("error: " + e);
+            }
+        }).start();
+    }
+
+    @ReactMethod
+    public void setPrepareJpeg(boolean ok) {
+        jpegOk = ok;
+    }
+
+    @ReactMethod
+    public void prepareTiming(Promise p) {
+        p.resolve(prepTiming);
+    }
+
+    /**
+     * An image file, shrunk to fit maxW x maxH, saved at dst. Decoded straight to its final size;
+     * a photo (no see-through parts) is saved as JPEG (much faster than PNG) next to dst with a .jpg
+     * name. Resolves the saved path or "error: …".
+     */
     @ReactMethod
     public void prepareImage(String src, String dst, double maxW, double maxH, Promise p) {
         new Thread(() -> {
             try {
+                long t0 = System.currentTimeMillis();
                 Bitmap b = null;
                 if (Build.VERSION.SDK_INT >= 28) {
                     try {
@@ -615,10 +731,10 @@ public class ToolbarModule extends ReactContextBaseJavaModule {
                         b = android.graphics.ImageDecoder.decodeBitmap(source, (decoder, info, s) -> {
                             decoder.setAllocator(android.graphics.ImageDecoder.ALLOCATOR_SOFTWARE);
                             int w = info.getSize().getWidth(), h = info.getSize().getHeight();
-                            float k = Math.min(1f, Math.min((float) (maxW * 2) / w, (float) (maxH * 2) / h));
+                            float k = Math.min(1f, Math.min((float) maxW / w, (float) maxH / h));
                             if (k < 1f) decoder.setTargetSize(Math.max(1, Math.round(w * k)), Math.max(1, Math.round(h * k)));
                         });
-                    } catch (Exception e) {
+                    } catch (Throwable e) {
                         b = null;
                     }
                 }
@@ -636,13 +752,41 @@ public class ToolbarModule extends ReactContextBaseJavaModule {
                     p.resolve("error: this picture can't be read");
                     return;
                 }
+                long t1 = System.currentTimeMillis();
                 b = fitBitmap(b, (int) maxW, (int) maxH);
-                p.resolve(savePng(b, dst));
+                long t2 = System.currentTimeMillis();
+                String out;
+                String kind;
+                if (jpegOk && !b.hasAlpha()) {
+                    try {
+                        out = saveJpeg(b, dst.replaceAll("\\.png$", "") + ".jpg");
+                        kind = "JPEG";
+                    } catch (Throwable e) {
+                        out = savePng(b, dst);
+                        kind = "PNG (JPEG failed: " + e.getMessage() + ")";
+                    }
+                } else {
+                    out = savePng(b, dst);
+                    kind = "PNG (see-through)";
+                }
+                long t3 = System.currentTimeMillis();
+                prepTiming = "decode " + (t1 - t0) + " ms, fit " + (t2 - t1) + " ms, save " + kind + " " + (t3 - t2) + " ms, " + b.getWidth() + "x" + b.getHeight();
                 b.recycle();
+                p.resolve(out);
             } catch (Throwable e) {
                 p.resolve("error: " + e.getMessage());
             }
         }).start();
+    }
+
+    private static String saveJpeg(Bitmap b, String dst) throws java.io.IOException {
+        java.io.File f = new java.io.File(dst);
+        java.io.File dir = f.getParentFile();
+        if (dir != null && !dir.isDirectory()) dir.mkdirs();
+        try (java.io.FileOutputStream out = new java.io.FileOutputStream(f)) {
+            if (!b.compress(Bitmap.CompressFormat.JPEG, 92, out)) throw new java.io.IOException("compress refused");
+        }
+        return f.getAbsolutePath();
     }
 
     /** How many pages a PDF has (0 if it can't be opened). */
@@ -722,41 +866,72 @@ public class ToolbarModule extends ReactContextBaseJavaModule {
      */
     @ReactMethod
     public void listFolders(com.facebook.react.bridge.ReadableArray dirs, double maxLines, Promise p) {
+        java.util.List<String> list = new java.util.ArrayList<>();
+        for (int i = 0; i < dirs.size(); i++) list.add(dirs.getString(i));
         new Thread(() -> {
+            // Every file under the folders, newest first, with size and time. Never throws: Android
+            // may refuse a folder (a SecurityException once crashed the plugin host).
             StringBuilder sb = new StringBuilder();
-            int[] left = {(int) maxLines};
-            java.text.SimpleDateFormat f = new java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US);
-            for (int i = 0; i < dirs.size(); i++) {
-                String d = dirs.getString(i);
-                java.io.File dir = new java.io.File(d);
-                sb.append("[").append(d).append("] ");
-                if (!dir.exists()) sb.append("not found (or not visible to the plugin)\n");
-                else if (!dir.canRead()) sb.append("not readable by the plugin\n");
-                else {
-                    sb.append("\n");
-                    listInto(dir, dir.getPath().length(), sb, left, f, 0);
+            try {
+                java.text.SimpleDateFormat f = new java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss", java.util.Locale.US);
+                for (String d : list) {
+                    sb.append("[").append(d).append("] ");
+                    try {
+                        java.io.File dir = new java.io.File(d);
+                        if (!dir.exists()) {
+                            sb.append("not found (or not visible to the plugin)\n");
+                            continue;
+                        }
+                        if (!dir.canRead()) {
+                            sb.append("not readable by the plugin\n");
+                            continue;
+                        }
+                        java.util.List<java.io.File> files = new java.util.ArrayList<>();
+                        java.util.List<String> refused = new java.util.ArrayList<>();
+                        collectFiles(dir, files, refused, 0);
+                        java.util.Collections.sort(files, (x, y) -> Long.compare(y.lastModified(), x.lastModified()));
+                        sb.append(files.size()).append(" files\n");
+                        int base = dir.getPath().length();
+                        int n = 0;
+                        for (java.io.File k : files) {
+                            if (n++ >= (int) maxLines) {
+                                sb.append("  … (").append(files.size() - (int) maxLines).append(" more)\n");
+                                break;
+                            }
+                            sb.append("  ").append(f.format(new java.util.Date(k.lastModified()))).append("  ")
+                              .append(k.length()).append(" B  ").append(k.getPath().substring(base)).append("\n");
+                        }
+                        for (String r : refused) sb.append("  (can't list ").append(r.substring(Math.min(base, r.length()))).append("/)\n");
+                    } catch (Throwable e) {
+                        sb.append("listing failed: ").append(e).append("\n");
+                    }
                 }
+            } catch (Throwable e) {
+                sb.append("listing failed: ").append(e).append("\n");
             }
-            if (left[0] <= 0) sb.append("… (list cut short)\n");
             p.resolve(sb.toString());
         }).start();
     }
 
-    private static void listInto(java.io.File dir, int base, StringBuilder sb, int[] left, java.text.SimpleDateFormat f, int depth) {
-        java.io.File[] kids = dir.listFiles();
+    private static void collectFiles(java.io.File dir, java.util.List<java.io.File> out, java.util.List<String> refused, int depth) {
+        java.io.File[] kids;
+        try {
+            kids = dir.listFiles();
+        } catch (Throwable e) {
+            kids = null;
+        }
         if (kids == null) {
-            sb.append("  ").append(dir.getPath().substring(base)).append("/  (can't list)\n");
+            refused.add(dir.getPath());
             return;
         }
-        java.util.Arrays.sort(kids);
         for (java.io.File k : kids) {
-            if (left[0]-- <= 0) return;
-            sb.append("  ").append(k.getPath().substring(base));
-            if (k.isDirectory()) {
-                sb.append("/\n");
-                if (depth < 6) listInto(k, base, sb, left, f, depth + 1);
-            } else {
-                sb.append("  ").append(k.length()).append(" B  ").append(f.format(new java.util.Date(k.lastModified()))).append("\n");
+            if (out.size() > 20000) return;
+            try {
+                if (k.isDirectory()) {
+                    if (depth < 10) collectFiles(k, out, refused, depth + 1);
+                } else out.add(k);
+            } catch (Throwable e) {
+                refused.add(k.getPath());
             }
         }
     }
@@ -838,7 +1013,7 @@ public class ToolbarModule extends ReactContextBaseJavaModule {
             if (!pickerShown) return;
             pickerShown = false;
             lastAreas = null;
-            if (toolbarAttached || magRect != null || previewShown || settingsInkBlock) updateDisabledAreas();
+            if (toolbarAttached || magRect != null || mv2Rect != null || previewShown || settingsInkBlock) updateDisabledAreas();
             else areas.execute(HostPen::clearDisabledAreas);
         });
     }
@@ -896,6 +1071,22 @@ public class ToolbarModule extends ReactContextBaseJavaModule {
         });
     }
 
+    /** Strokes just erased: [[x, y, x, y, …], …] in page pixels, painted out of the box at once. */
+    @ReactMethod
+    public void magErased(ReadableArray strokes, double widthPagePx) {
+        java.util.List<float[]> list = new java.util.ArrayList<>();
+        for (int i = 0; i < strokes.size(); i++) {
+            ReadableArray a = strokes.getArray(i);
+            if (a == null) continue;
+            float[] f = new float[a.size()];
+            for (int j = 0; j < f.length; j++) f[j] = (float) a.getDouble(j);
+            list.add(f);
+        }
+        main.post(() -> {
+            if (magWin != null && magWin.isOpen()) magWin.erasedStrokes(list, (float) widthPagePx);
+        });
+    }
+
     /** The tool the box follows: "pen", "erase", "region" or "lasso". */
     @ReactMethod
     public void magSetTool(String tool) {
@@ -923,9 +1114,126 @@ public class ToolbarModule extends ReactContextBaseJavaModule {
         });
     }
 
+    // ------------------------------------------------------------------ MV2 (two boxes)
+
+    @ReactMethod
+    public void mv2Open(double height, double zoom, boolean live, boolean autoAdvance, Promise p) {
+        main.post(() -> {
+            try {
+                if (mv2Win == null) mv2Win = new MV2Window(ctx(), mv2Listener);
+                mv2Win.open((int) height, (float) zoom, live, autoAdvance);
+                p.resolve(true);
+            } catch (Exception e) {
+                p.resolve("could not show the boxes: " + e);
+            }
+        });
+    }
+
+    @ReactMethod
+    public void mv2Close() {
+        main.post(() -> closeMv2(null));
+    }
+
+    @ReactMethod
+    public void mv2IsOpen(Promise p) {
+        main.post(() -> p.resolve(mv2Win != null && mv2Win.isOpen()));
+    }
+
+    @ReactMethod
+    public void mv2SetPen(double mm, double color) {
+        main.post(() -> {
+            if (mv2Win != null) mv2Win.setPen((float) mm, PenIcon.argbOf((int) color));
+        });
+    }
+
+    @ReactMethod
+    public void mv2Stats(Promise p) {
+        main.post(() -> p.resolve(mv2Win == null ? "not opened yet" : mv2Win.injectStats()));
+    }
+
+    private void closeMv2(String why) {
+        boolean was = mv2Win != null && mv2Win.isOpen();
+        if (mv2Win != null) mv2Win.close();
+        mv2Rect = null;
+        lastAreas = null;
+        if (toolbarAttached || magRect != null || mv2Rect != null || previewShown || settingsInkBlock) updateDisabledAreas();
+        else areas.execute(HostPen::clearDisabledAreas);
+        if (was) {
+            WritableMap m = Arguments.createMap();
+            m.putString("kind", "closed");
+            m.putString("why", why == null ? "" : why);
+            emit("mv2Event", m);
+        }
+    }
+
+    private final MV2Window.Listener mv2Listener = new MV2Window.Listener() {
+        private com.facebook.react.bridge.WritableArray arr(float[] v) {
+            com.facebook.react.bridge.WritableArray a = Arguments.createArray();
+            for (float f : v) a.pushDouble(f);
+            return a;
+        }
+
+        @Override
+        public void onStroke(float[] xyp, boolean live) {
+            WritableMap m = Arguments.createMap();
+            m.putString("kind", "stroke");
+            m.putArray("points", arr(xyp));
+            m.putBoolean("live", live);
+            emit("mv2Event", m);
+        }
+
+        @Override
+        public void onErase(float[] xy) {
+            WritableMap m = Arguments.createMap();
+            m.putString("kind", "erase");
+            m.putArray("points", arr(xy));
+            emit("mv2Event", m);
+        }
+
+        @Override
+        public void onCloseTapped() {
+            closeMv2("closed");
+        }
+
+        @Override
+        public void onPrefs(float zoom) {
+            WritableMap m = Arguments.createMap();
+            m.putString("kind", "prefs");
+            m.putDouble("zoom", zoom);
+            emit("mv2Event", m);
+        }
+
+        @Override
+        public void onRect(Rect box) {
+            mv2Rect = new Rect(box);
+            lastAreas = null;
+            updateDisabledAreas();
+        }
+
+        @Override
+        public void onLog(String s) {
+            WritableMap m = Arguments.createMap();
+            m.putString("kind", "log");
+            m.putString("text", s);
+            emit("mv2Event", m);
+        }
+    };
+
     @ReactMethod
     public void magClose() {
         main.post(() -> closeMag(null));
+    }
+
+    @ReactMethod
+    public void magMessage(String m) {
+        main.post(() -> {
+            if (magWin != null && magWin.isOpen()) magWin.setMessage(m);
+        });
+    }
+
+    @ReactMethod
+    public void magBoxLog(Promise p) {
+        p.resolve(MagWriteWindow.boxLog());
     }
 
     @ReactMethod
@@ -939,7 +1247,7 @@ public class ToolbarModule extends ReactContextBaseJavaModule {
         magRect = null;
         magMoveBlock = false;
         lastAreas = null;
-        if (toolbarAttached || previewShown || settingsInkBlock) updateDisabledAreas();
+        if (toolbarAttached || mv2Rect != null || previewShown || settingsInkBlock) updateDisabledAreas();
         else areas.execute(HostPen::clearDisabledAreas);
         if (was) {
             WritableMap m = Arguments.createMap();
@@ -1201,7 +1509,7 @@ public class ToolbarModule extends ReactContextBaseJavaModule {
         toolbar.setUserDesign(userDesignJson);
         toolbar.setCustoms(customsJson);
         if (fixedShape >= 0) toolbar.setTailUp(false);
-        toolbar.setShape(fixedShape >= 0 ? fixedShape : shape);
+        toolbar.setShape(shownShape());
         toolbar.configure(sizeLevel, showSettings, moveMode, penLabel);
         if (!toolbarAttached) return;
         applyTab(new Rect(toolbarParams.x, toolbarParams.y + toolbar.topFill(),
@@ -1209,7 +1517,7 @@ public class ToolbarModule extends ReactContextBaseJavaModule {
         boolean resized = before.width() != toolbar.viewWidth() || before.height() != toolbar.viewHeight();
         if (posX != UNSET && (shapeSettingsChanged || resized || oldShape != toolbar.shape())) {
             // Turned, switched rules or changed size: choose the shape again for where it sits,
-            // keeping the side against an edge (or its centre), and save the new spot.
+            // keeping the side against an edge (or its center), and save the new spot.
             reshape(before, true);
             if (toolbarParams.x != posX || toolbarParams.y != posY || shape != oldShape) {
                 posX = toolbarParams.x;
@@ -1306,7 +1614,7 @@ public class ToolbarModule extends ReactContextBaseJavaModule {
         toolbar.setHoldForSettings(holdSettings);
         toolbar.setUserDesign(userDesignJson);
         toolbar.setCustoms(customsJson);
-        toolbar.setShape(fixedShape >= 0 ? fixedShape : shape);
+        toolbar.setShape(shownShape());
         toolbar.configure(sizeLevel, showSettings, moveMode, penLabel);
         int type = Build.VERSION.SDK_INT >= 26
                 ? WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
@@ -1352,7 +1660,7 @@ public class ToolbarModule extends ReactContextBaseJavaModule {
         penOverToolbar = false;
         lastAreas = new ArrayList<Rect>().toString(); // the clear below leaves no areas
         areas.execute(HostPen::clearDisabledAreas); // same lane as updates, so it always comes last
-        if (magRect != null || previewShown || settingsInkBlock) {
+        if (magRect != null || mv2Rect != null || previewShown || settingsInkBlock) {
             lastAreas = null;
             updateDisabledAreas(); // what still needs blocking (Settings open, the box, a preview)
         }
@@ -1363,7 +1671,7 @@ public class ToolbarModule extends ReactContextBaseJavaModule {
     // bottom edge a row, and of two edges at once a corner elbow; elsewhere it's the diamond. The
     // zones are judged by the box the finger is dragging (the size the toolbar had when the drag
     // started), so a shape change mid-drag can't flip back and forth. The new shape keeps the side
-    // that is near an edge where it was (or its centre, away from edges). With the magnet on, a
+    // that is near an edge where it was (or its center, away from edges). With the magnet on, a
     // release in a zone moves it flush against the edge(s): its outline touches the screen edge.
 
     private static final float EDGE_ZONE_MM = 15f;
@@ -1394,7 +1702,21 @@ public class ToolbarModule extends ReactContextBaseJavaModule {
         boolean top = r.top < zone, bottom = s[1] - r.bottom < zone;
         int next = autoShape(left, right, top, bottom, s[1] >= s[0]);
         if (fixedShape >= 0) {
-            next = fixedShape; // a shape chosen in Settings never changes
+            // A shape chosen in Settings keeps its family. With Auto rotate, near an edge or corner
+            // it turns to fit it; in the middle it has the turn chosen in Settings.
+            if (autoRotate && !(left || right || top || bottom)) {
+                // In the middle: the turn for whichever edge or corner is closest.
+                int dl = r.left, dr = s[0] - r.right, dt = r.top, db = s[1] - r.bottom;
+                int dx = Math.min(dl, dr), dy = Math.min(dt, db);
+                boolean corner = Math.abs(dx - dy) < zone * 2;
+                boolean nl = dl <= dr, nt = dt <= db;
+                boolean useX = corner || dx < dy, useY = corner || dy <= dx;
+                next = rotatedFixed(useX && nl, useX && !nl, useY && nt, useY && !nt, s[1] >= s[0]);
+            } else {
+                next = autoRotate ? rotatedFixed(left, right, top, bottom, s[1] >= s[0]) : fixedShape;
+            }
+            if (autoRotate && shapeMode == 1 && !snap) next = toolbar.shape(); // "when released"
+            rotatedShape = autoRotate ? next : -1;
         } else {
             if (shapeMode == 1 && !snap) next = toolbar.shape(); // "when released": not mid-drag
             shape = next;
@@ -1456,6 +1778,57 @@ public class ToolbarModule extends ReactContextBaseJavaModule {
                     : ToolbarView.shapeOf(ToolbarView.FAM_LINE, 0);
         }
         return ToolbarView.shapeOf(autoAlt ? ToolbarView.FAM_WIDE : ToolbarView.FAM_DIAMOND, autoTurn);
+    }
+
+    /**
+     * Auto rotate: the turn of the fixed shape's family that fits the zone. Along an edge, the turn
+     * with the most buttons in a line against it (then the longest side along it). In a corner, the
+     * turn with the most buttons against its two edges, favoring the screen's longer edge (so an L
+     * or J has its long arm along it). In the middle: the turn chosen in Settings.
+     */
+    private int rotatedFixed(boolean left, boolean right, boolean top, boolean bottom, boolean portrait) {
+        if (!(left || right || top || bottom)) return fixedShape;
+        int fam = fixedShape / 4;
+        if (fam == ToolbarView.FAM_USER) return fixedShape;
+        int best = fixedShape;
+        float bestScore = -1;
+        for (int t = 0; t < 4; t++) {
+            int cand = ToolbarView.shapeOf(fam, (fixedShape + t) & 3); // the Settings turn first (wins ties)
+            android.graphics.PointF[] c = toolbar.centersFor(cand);
+            if (c.length == 0) continue;
+            float minX = Float.MAX_VALUE, maxX = -Float.MAX_VALUE, minY = Float.MAX_VALUE, maxY = -Float.MAX_VALUE;
+            for (android.graphics.PointF p : c) {
+                minX = Math.min(minX, p.x); maxX = Math.max(maxX, p.x);
+                minY = Math.min(minY, p.y); maxY = Math.max(maxY, p.y);
+            }
+            // Half the smallest distance between two buttons: "in line" means within it.
+            float step = Float.MAX_VALUE;
+            for (int i = 0; i < c.length; i++)
+                for (int j = i + 1; j < c.length; j++) step = Math.min(step, (float) Math.hypot(c[i].x - c[j].x, c[i].y - c[j].y));
+            float tol = (step == Float.MAX_VALUE ? 1 : step) * 0.45f;
+            int onL = 0, onR = 0, onT = 0, onB = 0;
+            for (android.graphics.PointF p : c) {
+                if (p.x - minX < tol) onL++;
+                if (maxX - p.x < tol) onR++;
+                if (p.y - minY < tol) onT++;
+                if (maxY - p.y < tol) onB++;
+            }
+            int vert = left ? onL : right ? onR : 0; // against a side edge
+            int horiz = top ? onT : bottom ? onB : 0; // against the top or bottom
+            float score;
+            if ((left || right) && (top || bottom)) {
+                score = (vert + horiz) * 100 + (portrait ? vert : horiz) * 10;
+            } else if (left || right) {
+                score = vert * 1000 + (maxY - minY) / Math.max(1f, maxX - minX + maxY - minY) * 100;
+            } else {
+                score = horiz * 1000 + (maxX - minX) / Math.max(1f, maxX - minX + maxY - minY) * 100;
+            }
+            if (score > bestScore + 0.01f) {
+                bestScore = score;
+                best = cand;
+            }
+        }
+        return best;
     }
 
     /** Position the window at x/y (or the default spot), kept fully on screen. */
@@ -1568,9 +1941,10 @@ public class ToolbarModule extends ReactContextBaseJavaModule {
 
     /** Tell NOTE not to ink under the toolbar (and the open menu). */
     private void updateDisabledAreas() {
-        if (!toolbarAttached && magRect == null && !previewShown && !settingsInkBlock && !pickerShown) return;
+        if (!toolbarAttached && magRect == null && mv2Rect == null && !previewShown && !settingsInkBlock && !pickerShown) return;
         final List<Rect> rects = new ArrayList<>();
         if (magRect != null) rects.add(new Rect(magRect)); // MagWrite's box: always, while open
+        if (mv2Rect != null) rects.add(new Rect(mv2Rect)); // MV2's writing box
         if ((toolbarAttached && penOnTabBlock) || penDragInkBlock || previewShown || settingsInkBlock || pickerShown || magMoveBlock) {
             int[] sz = screenSize();
             rects.add(new Rect(0, 0, sz[0], sz[1])); // pen dragging the toolbar, or a page preview showing
@@ -1635,6 +2009,9 @@ public class ToolbarModule extends ReactContextBaseJavaModule {
                 if (phase == 0) {
                     menuDragX = menuParams.x;
                     menuDragY = menuParams.y;
+                    // No ink anywhere while the panel is dragged (the pen would draw under it).
+                    penDragInkBlock = true;
+                    updateDisabledAreas();
                     return;
                 }
                 int[] sz = screenSize();
@@ -1652,6 +2029,11 @@ public class ToolbarModule extends ReactContextBaseJavaModule {
                 }
                 if (phase == 2) {
                     prefs().edit().putInt("penPanelX", x).putInt("penPanelY", y).apply();
+                    // Let the pen lift before the page takes ink again.
+                    new Handler(Looper.getMainLooper()).postDelayed(() -> {
+                        penDragInkBlock = false;
+                        updateDisabledAreas();
+                    }, 250);
                     updateDisabledAreas();
                 }
             }

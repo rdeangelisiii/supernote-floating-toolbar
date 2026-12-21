@@ -11,6 +11,7 @@
  */
 import { TurboModuleRegistry } from 'react-native';
 import { PluginCommAPI, PluginFileAPI, PluginNoteAPI } from 'sn-plugin-lib';
+import { Toolbar } from './native';
 
 const ZWSP = '\u200B';
 // NOTE's own new text box (from the system log): this font and size, left-aligned, 82 x 48 at first.
@@ -19,7 +20,7 @@ const FONT_SIZE = 36;
 const BOX_W = 82, BOX_H = 48;
 
 /** For Diagnostics: how the last box was made and what happened to it. */
-export const textBoxDiag = { last: 'not used yet' };
+export const textBoxDiag = { last: 'not used yet', hint: '' };
 
 function errText(res: any): string {
   if (!res) return 'no answer';
@@ -30,13 +31,27 @@ function errText(res: any): string {
 
 type Pending = { path: string; page: number; rect: { left: number; top: number; right: number; bottom: number } };
 let pending: Pending | null = null;
+/** Empty boxes swept during the last cleanup (reported with the next box). */
+let lastSwept = 0;
+
+/** Until NOTE shows the page (no extra settle time). */
+async function waitForPage(page: number, maxMs: number): Promise<void> {
+  const t0 = Date.now();
+  while (Date.now() - t0 < maxMs) {
+    const res: any = await PluginCommAPI.getCurrentPageNum();
+    if (res?.success && res.result === page) return;
+    await Toolbar.delay(100);
+  }
+}
 
 const emptyText = (t: unknown) => typeof t !== 'string' || t.replace(/\u200B/g, '').trim() === '';
 
 /** Put the box in the middle of the screen. Returns null when done, or why it didn't work. */
 export async function insertTextBox(screen: { width: number; height: number }, here: { path: string; page: number }): Promise<string | null> {
-  await cleanUpTextBox(here); // an earlier empty box goes first
-  const swept = await sweepEmptyBoxes(here);
+  const t0 = Date.now();
+  await cleanUpTextBox(here); // an earlier empty box goes first (and other empty ones on this page)
+  const swept = lastSwept;
+  lastSwept = 0;
   const cx = Math.round(screen.width / 2), cy = Math.round(screen.height / 2);
   const rect = { left: cx - BOX_W / 2, top: cy - BOX_H / 2, right: cx + BOX_W / 2, bottom: cy + BOX_H / 2 };
   const box = (text: string) => ({
@@ -73,11 +88,24 @@ export async function insertTextBox(screen: { width: number; height: number }, h
   }
   pending = { path: here.path, page: here.page, rect };
   textBoxDiag.last = `made with ${how}${swept ? `; swept ${swept} empty box${swept === 1 ? '' : 'es'} left earlier` : ''}`;
+  const t1 = Date.now();
   try {
+    // Reload so the box shows, then only a short wait: the double-tap needs the page drawn, not saved.
     await PluginCommAPI.reloadFile();
+    await waitForPage(here.page, 2000);
+    await Toolbar.delay(200);
   } catch {
     // shown at the next redraw
   }
+  // Open it for typing: NOTE opens a box on a finger double-tap.
+  let tap = '';
+  try {
+    tap = await Toolbar.injectDoubleTap(cx, cy);
+  } catch (e) {
+    tap = `refused: ${String(e)}`;
+  }
+  textBoxDiag.last += `; double-tap: ${tap}; timing: box ${t1 - t0} ms, shown and tapped ${Date.now() - t1} ms`;
+  textBoxDiag.hint = tap.startsWith('ok') ? '' : 'Double-tap the box to type';
   return null;
 }
 
@@ -112,6 +140,13 @@ export async function cleanUpTextBox(cur?: { path: string; page: number } | null
     }
     if (!emptyText(box.textBox.textContentFull)) {
       textBoxDiag.last += '; later: you used it, so it stays';
+      // Take out the invisible character it was made with.
+      const t: string = box.textBox.textContentFull;
+      if (same && t.includes(ZWSP)) {
+        box.textBox.textContentFull = t.replace(/\u200B/g, '');
+        const m: any = await PluginCommAPI.modifyPageElements([box], p.page, typeof box.layerNum === 'number' ? box.layerNum : 0);
+        textBoxDiag.last += m?.success && m.result !== false ? ' (invisible character taken out)' : ` (taking out the invisible character failed: ${errText(m)})`;
+      }
       return;
     }
     if (!same) {
@@ -120,6 +155,7 @@ export async function cleanUpTextBox(cur?: { path: string; page: number } | null
     }
     const del: any = await PluginCommAPI.deletePageElements([box.numInPage], p.page);
     textBoxDiag.last += del?.success && del.result !== false ? '; later: still empty, so it was deleted' : `; later: still empty, but deleting failed (${errText(del)})`;
+    if (same && cur) lastSwept = await sweepEmptyBoxes(cur);
   } catch (e) {
     textBoxDiag.last += `; checking it later failed (${String(e)})`;
   }

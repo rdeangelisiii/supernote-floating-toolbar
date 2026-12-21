@@ -10,6 +10,7 @@ interface NativeToolbar {
     shapeMode: number; // Automatic shape changes: 1 when released, 2 while dragging
     fixedShape: number; // a shape chosen in Settings (family * 4 + turn), or -1 for Automatic
     autoAlt: boolean; // Automatic uses the alternate shapes
+    autoRotate: boolean; // a fixed shape turns to fit the edge or corner it's near
     autoTurn: number; // Automatic: the middle shape's quarter turns
     magnet: boolean; // a release near an edge or corner clicks against it
     topGap: boolean; // keep a small space above the toolbar
@@ -69,6 +70,10 @@ interface NativeToolbar {
   fileExists(path: string): Promise<boolean>;
   /** Insert: an image shrunk to fit and saved as PNG at dst (dst, or "error: …"). */
   prepareImage(src: string, dst: string, maxW: number, maxH: number): Promise<string>;
+  prepareTiming(): Promise<string>;
+  setPrepareJpeg(ok: boolean): void;
+  injectDoubleTap(x: number, y: number): Promise<string>;
+  fillImage(src: string, maxW: number, maxH: number, step: number, cleanup: boolean, maxStrokes: number, maxPoints: number): Promise<string>;
   pdfPageCount(path: string): Promise<number>;
   renderPdfPage(path: string, page: number, dst: string, maxW: number, maxH: number): Promise<string>;
   readTextFile(path: string): Promise<string>;
@@ -91,13 +96,21 @@ interface NativeToolbar {
   magOpen(cx: number, cy: number, size: number, zoom: number, regionErase: boolean): Promise<true | string>;
   /** upTo: strokes numbered up to this (since the box opened) are in the picture now. */
   magSetPage(path: string, pageW: number, pageH: number, upTo: number): void;
+  magErased(strokes: number[][], widthPagePx: number): void;
   magClose(): void;
   magIsOpen(): Promise<boolean>;
+  mv2Open(height: number, zoom: number, live: boolean, autoAdvance: boolean): Promise<true | string>;
+  mv2Close(): void;
+  mv2IsOpen(): Promise<boolean>;
+  mv2SetPen(mm: number, color: number): void;
+  mv2Stats(): Promise<string>;
+  magBoxLog(): Promise<string>;
+  magMessage(m: string): void;
 }
 
 export const Toolbar: NativeToolbar = NativeModules.FloatingToolbar;
 
-const emitter = new NativeEventEmitter(NativeModules.FloatingToolbar);
+export const emitter = new NativeEventEmitter(NativeModules.FloatingToolbar);
 
 /** The Test menu's pad (android/.../TestPadView.java). */
 export const TestPad = requireNativeComponent<{ style?: ViewStyle }>('FTTestPad');
@@ -130,7 +143,7 @@ export function onMagEvent(cb: (e: MagEvent) => void) {
   return emitter.addListener('mwEvent', cb);
 }
 
-/** MagWrite: a spread (open) or pinch (close), x/y its centre on screen. */
+/** MagWrite: a spread (open) or pinch (close), x/y its center on screen. */
 export function onMagGesture(cb: (e: { gesture: 'open' | 'close'; x: number; y: number }) => void) {
   return emitter.addListener('mwGesture', cb);
 }
@@ -186,6 +199,11 @@ export type MenuEntry =
   | { type: 'close'; id: string }
   | { type: 'note'; label: string }
   | { type: 'grip' }
+  | { type: 'width'; dp: number } // the panel's width
+  | { type: 'divider' }
+  | { type: 'topbar'; id: string; label?: string; checked: boolean } // Keep open + drag half
+  | { type: 'segments'; options: { id: string; label: string; checked?: boolean }[] }
+  | { type: 'grid'; cols: number; options: { id: string; label: string; checked?: boolean; enabled?: boolean }[] }
   | { type: 'stroke'; mm: number; color: number; minusId: string; plusId: string; taper?: boolean }
   | { type: 'item'; id: string; label: string; checked?: boolean; enabled?: boolean }
   | { type: 'row'; options: { id: string; label: string; checked?: boolean; enabled?: boolean }[] }
