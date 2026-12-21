@@ -1,12 +1,14 @@
 // Plugin view: the toolbar's Settings (from the gear button or the plugin's settings entry).
 import React, { useEffect, useRef, useState } from 'react';
-import { Dimensions, Image, PanResponder, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
-import { PluginManager } from 'sn-plugin-lib';
+import { Dimensions, Image, PanResponder, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
+import { PluginManager, RattaFileSelector } from 'sn-plugin-lib';
 import {
   getSettings,
   subscribeSettings,
   toolCount,
   updateSettings,
+  userLayoutOf,
+  USER_IDS,
   type CaptureTool,
   type CustomAction,
   type CustomButton,
@@ -202,7 +204,7 @@ function ShapesTab({ s }: { s: Settings }) {
         }>
         <View style={[styles.tilePic, { width: picW, height: picH }]}>
           {value === 'user' ? (
-            <UserMini s={s} k={n} w={picW - 8} h={picH - 8} turn={on ? s.shapeTurn : 0} />
+            <UserMini s={s} w={picW - 8} h={picH - 8} turn={on ? s.shapeTurn : 0} />
           ) : pic ? (
             <Image source={{ uri: pic.uri }} style={{ width: pic.w, height: pic.h, maxWidth: picW - 8, maxHeight: picH - 8 }} resizeMode="contain" />
           ) : (
@@ -234,8 +236,8 @@ function ShapesTab({ s }: { s: Settings }) {
       <Text style={styles.tabHint}>
         Pick the toolbar's shape, and tap Rotate to turn it. P Pen, L Lasso and E Eraser always stay
         together; S is Settings, and 1, 2 and 3 are your custom buttons. The toolbar can have 3 to 7
-        buttons, and the pictures show your {toolCount(s)} buttons. User design lets you arrange each
-        count yourself.
+        buttons, and the pictures show your {toolCount(s)} buttons. User design lets you arrange
+        them yourself.
       </Text>
       <Text style={styles.tabHint}>
         Automatic changes the shape near the screen's edges. Normal: a Diamond in the middle, a row or
@@ -263,45 +265,45 @@ function ShapesTab({ s }: { s: Settings }) {
 }
 
 // ------------------------------------------------------------------ User design
-// The user's own arrangement for each number of buttons. Positions are in button steps (the
-// distance between touching buttons), in the order Pen, Lasso, Eraser, Settings, custom buttons.
+// One arrangement for all 7 buttons (P, L, E, S, 1, 2, 3), in button steps (the distance between
+// touching buttons). Buttons that aren't turned on keep their place for when they are.
 
 type Pos = [number, number];
-const lineDesign = (k: number): Pos[] => Array.from({ length: k }, (_, i) => [i, 0] as Pos);
 
-/** The design for k buttons (a Line until it's changed). */
-function designFor(s: Settings, k: number): Pos[] {
-  const d = s.userDesign?.[String(k)];
-  return Array.isArray(d) && d.length === k ? d : lineDesign(k);
-}
-
-/** Letters for k buttons: P, L, E, then S and the custom numbers, as in the pictures. */
-function labelsFor(s: Settings, k: number): string[] {
-  return ['P', 'L', 'E', ...extrasFor(s, k).split('')];
+/** Which of the 7 buttons are on: P, L and E always, S and the custom buttons as set. */
+function activeIds(s: Settings): Set<string> {
+  const on = new Set<string>(['P', 'L', 'E']);
+  if (s.showSettingsButton) on.add('S');
+  (s.customButtons ?? []).forEach((c, i) => {
+    if (c.enabled) on.add(String(i + 1));
+  });
+  return on;
 }
 
 const BTN_FILL: Record<string, string> = { P: '#969696', L: '#cdcdcd', E: '#cdcdcd', S: '#ebebeb' };
 
-/** A small picture of a design (the User design tile). */
-function UserMini({ s, k, w, h, turn }: { s: Settings; k: number; w: number; h: number; turn: number }) {
-  let pts = designFor(s, k);
+/** A small picture of the design with the buttons that are on (the User design tile). */
+function UserMini({ s, w, h, turn }: { s: Settings; k?: number; w: number; h: number; turn: number }) {
+  const lay = userLayoutOf(s);
+  const on = activeIds(s);
+  const ids = USER_IDS.filter(id => on.has(id));
+  let pts = ids.map(id => lay[id]);
   for (let t = 0; t < turn; t++) pts = pts.map(([x, y]) => [-y, x] as Pos);
   const xs = pts.map(p => p[0]), ys = pts.map(p => p[1]);
   const minX = Math.min(...xs), minY = Math.min(...ys);
   const spanX = Math.max(...xs) - minX + 1, spanY = Math.max(...ys) - minY + 1;
   const u = Math.min(w / spanX, h / spanY, 40);
-  const labels = labelsFor(s, k);
   return (
     <View style={{ width: spanX * u, height: spanY * u }}>
       {pts.map(([x, y], i) => (
         <View
-          key={i}
+          key={ids[i]}
           style={[
             styles.udBtn,
             { left: (x - minX) * u + u * 0.04, top: (y - minY) * u + u * 0.04, width: u * 0.92, height: u * 0.92, borderRadius: u * 0.46 },
-            { backgroundColor: BTN_FILL[labels[i]] ?? '#fff' },
+            { backgroundColor: BTN_FILL[ids[i]] ?? '#fff' },
           ]}>
-          <Text style={{ fontSize: Math.max(8, u * 0.4), color: '#000' }}>{labels[i]}</Text>
+          <Text style={{ fontSize: Math.max(8, u * 0.4), color: '#000' }}>{ids[i]}</Text>
         </View>
       ))}
     </View>
@@ -310,61 +312,72 @@ function UserMini({ s, k, w, h, turn }: { s: Settings; k: number; w: number; h: 
 
 /** The 16 compass directions (every 22.5°), as unit steps. */
 const COMPASS: Pos[] = Array.from({ length: 16 }, (_, i) => [Math.cos((i * Math.PI) / 8), Math.sin((i * Math.PI) / 8)] as Pos);
+/** The magnet pulls a button into a compass spot once it's this close (in button steps). */
+const SNAP = 1 / 3;
 
 /**
- * Where a dragged button may go near `want`: with the magnet, the nearest of the 16 spots touching
- * another button; without it, `want` itself. Never overlapping another button. null: nowhere near.
+ * Where a dragged button may go near `want`. With the magnet it clicks into the nearest of the 16
+ * spots touching another button when it's within a third of a step of it; farther away it's
+ * free. Never overlapping another button. null: it can't go there.
  */
 function placeButton(pts: Pos[], i: number, want: Pos, magnet: boolean): Pos | null {
   const others = pts.filter((_, j) => j !== i);
   const free = (p: Pos) => others.every(o => Math.hypot(o[0] - p[0], o[1] - p[1]) >= 0.98);
-  if (!magnet) return free(want) ? want : null;
-  let best: Pos | null = null;
-  let bestD = Infinity;
-  for (const o of others) {
-    for (const [cx, cy] of COMPASS) {
-      const p: Pos = [o[0] + cx, o[1] + cy];
-      const d = Math.hypot(p[0] - want[0], p[1] - want[1]);
-      if (d < bestD && free(p)) {
-        best = p;
-        bestD = d;
+  if (magnet) {
+    let best: Pos | null = null;
+    let bestD = Infinity;
+    for (const o of others) {
+      for (const [cx, cy] of COMPASS) {
+        const p: Pos = [o[0] + cx, o[1] + cy];
+        const d = Math.hypot(p[0] - want[0], p[1] - want[1]);
+        if (d < bestD && free(p)) {
+          best = p;
+          bestD = d;
+        }
       }
     }
+    if (best && bestD <= SNAP) return best;
   }
-  return best;
+  return free(want) ? want : null;
 }
 
 const UD_W = 11, UD_H = 7; // the editing area, in button steps
 const round3 = (v: number) => Math.round(v * 1000) / 1000;
+const lineLayout = (): Record<string, Pos> => Object.fromEntries(USER_IDS.map((id, i) => [id, [i, 0] as Pos]));
 
 /**
- * Settings > Shapes > User design: a box for each number of buttons (3 to 7); drag the buttons
- * with a finger or the pen. Magnet: a button clicks into one of 16 spots around the nearest
- * button (every 22.5°, touching it). Buttons never overlap. Reset puts them back in a Line.
+ * Settings > Shapes > User design: all 7 buttons in one box; drag them with a finger or the pen.
+ * Buttons that aren't turned on have an X but can still be placed. Magnet: a button near a spot
+ * touching another clicks into it. Move all drags the whole design. Reset puts them in a Line.
  */
 function UserDesignEditor({ s }: { s: Settings }) {
-  const mine = Math.min(7, Math.max(3, toolCount(s)));
-  const [k, setK] = useState(mine);
   const [areaW, setAreaW] = useState(600);
   const u = Math.floor(Math.min(areaW / UD_W, 64));
   const [drag, setDrag] = useState<{ i: number; pts: Pos[] } | null>(null);
-  const saved = designFor(s, k);
+  const [moveAll, setMoveAll] = useState(false);
+  const lay = userLayoutOf(s);
+  const saved: Pos[] = USER_IDS.map(id => lay[id]);
   const pts = drag?.pts ?? saved;
-  const labels = labelsFor(s, k);
-  // Centre the design in the area.
-  const xs = saved.map(p => p[0]), ys = saved.map(p => p[1]);
-  const offX = (UD_W - 1) / 2 - (Math.min(...xs) + Math.max(...xs)) / 2;
-  const offY = (UD_H - 1) / 2 - (Math.min(...ys) + Math.max(...ys)) / 2;
-  const stateRef = useRef({ s, k, pts, drag, offX, offY, u });
-  stateRef.current = { s, k, pts, drag, offX, offY, u };
+  const on = activeIds(s);
+  // Centred when the editor opens, then fixed (it doesn't jump while you arrange the buttons).
+  const [off, setOff] = useState<Pos>(() => {
+    const xs = saved.map(p => p[0]), ys = saved.map(p => p[1]);
+    return [(UD_W - 1) / 2 - (Math.min(...xs) + Math.max(...xs)) / 2, (UD_H - 1) / 2 - (Math.min(...ys) + Math.max(...ys)) / 2];
+  });
+  const stateRef = useRef({ s, pts, off, u, moveAll });
+  stateRef.current = { s, pts, off, u, moveAll };
   const save = (list: Pos[]) => {
-    const cur = stateRef.current;
-    updateSettings({ userDesign: { ...(cur.s.userDesign ?? {}), [String(cur.k)]: list.map(([x, y]) => [round3(x), round3(y)] as Pos) } });
+    const out: Record<string, [number, number]> = {};
+    USER_IDS.forEach((id, i) => {
+      out[id] = [round3(list[i][0]), round3(list[i][1])];
+    });
+    updateSettings({ userLayout: out });
   };
+  const clampX = (x: number, o: number) => Math.max(-o, Math.min(UD_W - 1 - o, x));
   const responders = useRef<Record<number, ReturnType<typeof PanResponder.create>>>({}).current;
   const responder = (i: number) => {
     if (!responders[i]) {
-      let start: Pos = [0, 0];
+      let start: Pos[] = [];
       let last: Pos[] = [];
       responders[i] = PanResponder.create({
         onStartShouldSetPanResponder: () => true,
@@ -372,20 +385,26 @@ function UserDesignEditor({ s }: { s: Settings }) {
         onPanResponderTerminationRequest: () => false,
         onPanResponderGrant: () => {
           const cur = stateRef.current;
-          start = cur.pts[i];
-          last = cur.pts;
-          setDrag({ i, pts: cur.pts });
+          start = cur.pts.map(p => [p[0], p[1]] as Pos);
+          last = start;
+          setDrag({ i, pts: start });
         },
         onPanResponderMove: (_e, g) => {
           const cur = stateRef.current;
-          // Kept inside the editing area.
-          const want: Pos = [
-            Math.max(-cur.offX, Math.min(UD_W - 1 - cur.offX, start[0] + g.dx / cur.u)),
-            Math.max(-cur.offY, Math.min(UD_H - 1 - cur.offY, start[1] + g.dy / cur.u)),
-          ];
-          const p = placeButton(last, i, want, cur.s.userMagnet !== false);
-          if (!p) return;
-          last = last.map((q, j) => (j === i ? p : q));
+          const [ox, oy] = cur.off;
+          let dx = g.dx / cur.u, dy = g.dy / cur.u;
+          if (cur.moveAll) {
+            // The whole design, kept inside the area.
+            const xs = start.map(p => p[0]), ys = start.map(p => p[1]);
+            dx = Math.max(-ox - Math.min(...xs), Math.min(UD_W - 1 - ox - Math.max(...xs), dx));
+            dy = Math.max(-oy - Math.min(...ys), Math.min(UD_H - 1 - oy - Math.max(...ys), dy));
+            last = start.map(([x, y]) => [x + dx, y + dy] as Pos);
+          } else {
+            const want: Pos = [clampX(start[i][0] + dx, ox), Math.max(-oy, Math.min(UD_H - 1 - oy, start[i][1] + dy))];
+            const p = placeButton(last, i, want, cur.s.userMagnet !== false);
+            if (!p) return;
+            last = last.map((q, j) => (j === i ? p : q));
+          }
           setDrag({ i, pts: last });
         },
         onPanResponderRelease: () => {
@@ -397,54 +416,73 @@ function UserDesignEditor({ s }: { s: Settings }) {
     }
     return responders[i];
   };
+  const [ox, oy] = off;
   return (
     <View>
       <Section title="User design" />
       <Text style={styles.tabHint}>
-        Arrange the buttons yourself, for each number of buttons. Drag a button with a finger or the
-        pen. Buttons that touch share one outline; a button on its own gets its own tight outline, and
-        they all move together as one toolbar. Your toolbar has {mine} buttons.
+        Arrange the buttons yourself. All 7 are here; the ones that aren't turned on have an X, but you
+        can place them too, so they're ready when you turn them on (or push them aside). Drag a button
+        with a finger or the pen. Buttons that touch share one outline; a button on its own gets its own
+        tight outline, and they all move together as one toolbar.
       </Text>
-      <View style={{ flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center' }}>
-        {[3, 4, 5, 6, 7].map(c => (
-          <Pressable key={c} style={[styles.udCount, c === k && styles.udCountOn]} onPress={() => setK(c)}>
-            <Text style={styles.rotateText}>
-              {c} buttons{c === mine ? ' (yours)' : ''}
-            </Text>
-          </Pressable>
-        ))}
+      <View style={{ flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', paddingHorizontal: 16 }}>
+        <Pressable style={[styles.udCount, moveAll && styles.udCountOn]} onPress={() => setMoveAll(!moveAll)}>
+          <Text style={styles.rotateText}>Move all{moveAll ? ' (on)' : ''}</Text>
+        </Pressable>
         <Pressable
           style={styles.udCount}
-          onPress={() => updateSettings({ userDesign: { ...(s.userDesign ?? {}), [String(k)]: lineDesign(k) } })}>
+          onPress={() => {
+            updateSettings({ userLayout: lineLayout() });
+            setOff([(UD_W - 1) / 2 - 3, (UD_H - 1) / 2]);
+          }}>
           <Text style={styles.rotateText}>Reset</Text>
+        </Pressable>
+        <Pressable
+          style={styles.udCount}
+          onPress={() => {
+            const xs = saved.map(p => p[0]), ys = saved.map(p => p[1]);
+            setOff([(UD_W - 1) / 2 - (Math.min(...xs) + Math.max(...xs)) / 2, (UD_H - 1) / 2 - (Math.min(...ys) + Math.max(...ys)) / 2]);
+          }}>
+          <Text style={styles.rotateText}>Centre in the box</Text>
         </Pressable>
       </View>
       <Toggle
         label="Magnet"
-        hint="A dragged button clicks into one of 16 places around the nearest button, touching it, like the points of a compass. Off: it stays where you let go (it still can't overlap another button)."
+        hint="A dragged button clicks into one of 16 places around a nearby button, touching it, like the points of a compass, once it's close to one. Pull it farther away and it moves freely. Off: it stays where you let go. Buttons never overlap."
         value={s.userMagnet !== false}
         onChange={v => updateSettings({ userMagnet: v })}
       />
       <View style={[styles.udArea, { height: UD_H * u }]} onLayout={e => setAreaW(e.nativeEvent.layout.width)}>
-        {pts.map(([x, y], i) => (
-          <View
-            key={`${k}-${i}`}
-            {...responder(i).panHandlers}
-            style={[
-              styles.udBtn,
-              {
-                left: (x + offX) * u + u * 0.04,
-                top: (y + offY) * u + u * 0.04,
-                width: u * 0.92,
-                height: u * 0.92,
-                borderRadius: u * 0.46,
-                backgroundColor: BTN_FILL[labels[i]] ?? '#fff',
-                borderWidth: drag?.i === i ? 3 : 1.2,
-              },
-            ]}>
-            <Text style={{ fontSize: u * 0.38, color: '#000' }}>{labels[i]}</Text>
-          </View>
-        ))}
+        {pts.map(([x, y], i) => {
+          const id = USER_IDS[i];
+          const off2 = !on.has(id);
+          return (
+            <View
+              key={id}
+              {...responder(i).panHandlers}
+              style={[
+                styles.udBtn,
+                {
+                  left: (x + ox) * u + u * 0.04,
+                  top: (y + oy) * u + u * 0.04,
+                  width: u * 0.92,
+                  height: u * 0.92,
+                  borderRadius: u * 0.46,
+                  backgroundColor: BTN_FILL[id] ?? '#fff',
+                  borderWidth: drag?.i === i || (moveAll && drag) ? 3 : 1.2,
+                },
+              ]}>
+              <Text style={{ fontSize: u * 0.38, color: '#000' }}>{id}</Text>
+              {off2 ? (
+                <>
+                  <View style={[styles.udX, { width: u * 0.9, transform: [{ rotate: '45deg' }] }]} />
+                  <View style={[styles.udX, { width: u * 0.9, transform: [{ rotate: '-45deg' }] }]} />
+                </>
+              ) : null}
+            </View>
+          );
+        })}
       </View>
     </View>
   );
@@ -512,8 +550,11 @@ const CUSTOM_ACTIONS: { value: CustomAction | 'off'; label: string }[] = [
   { value: 'backPage', label: 'Back (previous page you were on)' },
   { value: 'insertPage', label: 'Insert page' },
   { value: 'insert', label: 'Insert (picture, PDF or note page, text file)' },
+  { value: 'textBox', label: 'Text box' },
   { value: 'magwrite', label: 'MagWrite (open/close)' },
   { value: 'rotate', label: 'Rotate toolbar' },
+  { value: 'eraseAll', label: 'Erase All (undoable)' },
+  { value: 'clearPage', label: 'Clear page' },
 ];
 
 /** One custom button's settings: on/off, what it does, and its eraser or favorite slot. */
@@ -565,6 +606,13 @@ function CustomEditor({ s, index }: { s: Settings; index: number }) {
             <Text style={styles.tabHint}>
               Saves the note, adds a new page after this one (with the same template when it can be
               read) and turns to it.
+            </Text>
+          ) : null}
+          {c.action === 'textBox' ? (
+            <Text style={styles.tabHint}>
+              Puts an empty text box in the middle of the screen with NOTE's text settings. Tap it to
+              type or write in it. If it's still empty when you move on (another tool, page or note),
+              it's deleted.
             </Text>
           ) : null}
           {c.action === 'rotate' ? (
@@ -668,17 +716,6 @@ const MOVE_MODES: { value: Settings['moveMode']; label: string }[] = [
   { value: 'locked', label: 'Locked' },
 ];
 
-const ERASE_ALL_MODES: { value: 'undoable' | 'hidden' | 'direct'; label: string }[] = [
-  { value: 'undoable', label: 'Undoable' },
-  { value: 'hidden', label: 'Undoable, hidden' },
-  { value: 'direct', label: 'Direct' },
-];
-const ERASE_BACKUPS: { value: 'off' | 'memory' | 'file'; label: string }[] = [
-  { value: 'off', label: 'Off' },
-  { value: 'memory', label: 'Memory' },
-  { value: 'file', label: 'Backup file' },
-];
-
 const SIZES: { value: SizeLevel; label: string }[] = [
   { value: 0, label: 'Small' },
   { value: 1, label: 'Medium' },
@@ -723,8 +760,11 @@ function PermissionScreen({ onDone }: { onDone: () => void }): React.JSX.Element
         <Text style={styles.title}>Floating Toolbar</Text>
       </View>
       <Text style={styles.permText}>
-        The toolbar needs to read and change files for Select All, Erase All and the Region Eraser. Please allow
-        both when asked. This screen closes by itself.
+        The toolbar needs to read and change files for Select All, Erase All, Clear page and Insert. Please allow
+        both when asked.{'\n\n'}
+        Internet: used only by Send to Claude (Test menu), to upload a test report to your private GitHub
+        repository. Nothing else goes online.{'\n\n'}
+        Choose "Always allow" so you aren't asked again. This screen closes by itself.
       </Text>
     </View>
   );
@@ -740,6 +780,231 @@ const TEST_FOCUS: { value: TestFocus; label: string }[] = [
   { value: 'button', label: 'Button' },
   { value: 'proximity', label: 'Proximity' },
 ];
+/** Test: NOTE's private folders, to find where its lasso clipboard is kept (sent with the next report). */
+const NOTE_FOLDERS = [
+  '/data/user/0/com.ratta.supernote.note/cache',
+  '/data/user/0/com.ratta.supernote.note/files',
+  '/data/user/0/com.ratta.supernote.note/shared_prefs',
+];
+let cacheListing = '';
+
+/** Everything the plugin knows that helps testing, as text (Send to Claude). Never the token. */
+async function buildReport(note: string, testLines: TestLine[]): Promise<string> {
+  const s = getSettings();
+  const { githubToken, ...rest } = s;
+  void githubToken;
+  const out: string[] = [];
+  out.push('Floating Toolbar report, build 0.5.34, ' + new Date().toString());
+  if (note.trim()) out.push('', 'User note: ' + note.trim());
+  const d = getDiagnostics(), r = getRefreshDiagnostics(), a = getActionDiagnostics();
+  out.push('', '===== Diagnostics =====');
+  out.push('Last tool from NOTE: ' + d.log, 'Pen info from SDK: ' + d.sdk);
+  out.push(`NOTE refreshes undone: ${r.undone} (toolbar's tool in use: ${r.toolbarToolInUse ? 'yes' : 'no'})`);
+  for (const [k, v] of Object.entries(a)) out.push(`${k}: ${v}`);
+  try {
+    const h = await Toolbar.hoverStats();
+    out.push(`Pen hover over toolbar: ${h.events} events; fast mode: ${h.fast ?? '?'}`);
+  } catch {}
+  try {
+    out.push('', '===== Capture / input monitor =====', await Toolbar.captureStats());
+  } catch {}
+  out.push('', '===== MagWrite =====');
+  out.push('Opened: ' + magDiag.open, 'Stroke format: ' + magDiag.points, 'Writing: ' + magDiag.write, 'Erasing: ' + magDiag.erase);
+  out.push('Picture folder: ' + magDiag.folder, 'NOTE redraw: ' + magDiag.redraw, 'Last gesture: ' + magDiag.gesture);
+  out.push('Box log: ' + (magDiag.log.length ? magDiag.log.join(' | ') : 'nothing'));
+  out.push('', '===== Capture log =====');
+  for (const l of captureLines().slice(0, 30)) out.push(new Date(l.t).toTimeString().slice(0, 8) + '  ' + l.text);
+  out.push('', '===== Test menu lines (newest first) =====');
+  for (const l of testLines.slice(0, 60)) out.push(new Date(l.t).toTimeString().slice(0, 8) + '  ' + l.text + (l.count && l.count > 1 ? ` (x${l.count})` : ''));
+  try {
+    const dev = await Toolbar.deviceInfo();
+    out.push('', '===== Device =====', JSON.stringify(dev));
+  } catch {}
+  try {
+    if (cacheListing) out.push('', "===== NOTE's folders (from the Test menu) =====", cacheListing);
+  } catch {}
+  out.push('', '===== Settings (no token) =====', JSON.stringify(rest, null, 1));
+  return out.join('\n');
+}
+
+const INTERNET = 'plugin.permission.INTERNET';
+/** Send to Claude needs the internet permission; asks for it when it isn't granted. */
+async function internetAllowed(): Promise<boolean> {
+  try {
+    if ((await PluginManager.hasPermission(INTERNET)) === 1) return true;
+  } catch {
+    // ask below
+  }
+  try {
+    const got = await PluginManager.requestPermission(INTERNET, 'Send to Claude uploads a test report to your private GitHub repository.');
+    return got === 1 || got === 2;
+  } catch {
+    return false;
+  }
+}
+
+/** Result of the last token file read, shown by the Send panel. */
+let tokenFileStatus = '';
+/**
+ * Pick the token file and save the token. Supernote's chooser opens behind the plugin's screen, so
+ * Settings is closed first and opened again afterwards.
+ */
+async function tokenFromFile(): Promise<void> {
+  try {
+    await PluginManager.closePluginView();
+  } catch {
+    // not open
+  }
+  await Toolbar.delay(300);
+  try {
+    const files = await RattaFileSelector.selectFile({ selectType: 1, suffixList: ['txt', '.txt'], maxNum: 1, title: 'Token file' });
+    const path = files?.[0];
+    if (!path) {
+      tokenFileStatus = 'No file chosen.';
+    } else {
+      const text = await Toolbar.readTextFile(path);
+      const words = text.split(/\s+/).filter(Boolean);
+      const t = words.find(w => /^(github_pat_|ghp_)/.test(w)) ?? words[0] ?? '';
+      if (!t) {
+        tokenFileStatus = 'That file is empty.';
+      } else {
+        updateSettings({ githubToken: t });
+        tokenFileStatus = `Token read from ${path.split('/').pop()} and saved. You can delete that file now.`;
+      }
+    }
+  } catch (e: any) {
+    tokenFileStatus = 'Could not read the token file: ' + String(e?.message ?? e);
+  }
+  await Toolbar.delay(200);
+  try {
+    await PluginManager.showPluginView();
+  } catch {
+    // stays closed; the status shows next time
+  }
+}
+
+/**
+ * Test menu > Send to Claude: uploads a report and the recent system log (and the last recording)
+ * to the private GitHub repository for testing, with your token. Testing only.
+ */
+function SendPanel({ lines, recording }: { lines: TestLine[]; recording: string }) {
+  const s = useSettings();
+  const [token, setToken] = useState('');
+  const [editing, setEditing] = useState(!s.githubToken);
+  const [note, setNote] = useState('');
+  const [withRec, setWithRec] = useState(true);
+  const [status, setStatus] = useState(() => {
+    const t = tokenFileStatus;
+    tokenFileStatus = '';
+    return t;
+  });
+  const [busy, setBusy] = useState(false);
+  /** Read the token from a .txt file (Settings is closed while the chooser is open). */
+  const fromFile = async () => {
+    await tokenFromFile();
+    try {
+      setStatus(tokenFileStatus);
+      if (getSettings().githubToken) {
+        setToken('');
+        setEditing(false);
+      }
+    } catch {
+      // the screen was rebuilt; it shows the status when it opens
+    }
+  };
+  /** Paste the token from the clipboard into the box. */
+  const paste = async () => {
+    try {
+      const t = (await Toolbar.readClipboard()).trim();
+      if (t) setToken(t);
+      setStatus(t ? 'Pasted. Tap Save token.' : 'The clipboard is empty.');
+    } catch (e: any) {
+      setStatus('Could not read the clipboard: ' + String(e?.message ?? e));
+    }
+  };
+  const send = async () => {
+    if (busy) return;
+    setBusy(true);
+    setStatus('Sending…');
+    try {
+      if (!(await internetAllowed())) {
+        setStatus('Not sent: the plugin may not use the internet. Tap Send again and choose "Always allow".');
+        setBusy(false);
+        return;
+      }
+      const report = await buildReport(note, lines);
+      const r = await Toolbar.sendToGitHub(s.githubToken, report, withRec && recording ? recording : '');
+      setStatus(r + ' Tell Claude "sent".');
+      setNote('');
+    } catch (e: any) {
+      setStatus('Not sent: ' + String(e?.message ?? e));
+    }
+    setBusy(false);
+  };
+  return (
+    <View style={styles.sendBox}>
+      <Text style={styles.testStatus}>Send to Claude</Text>
+      {editing ? (
+        <View style={styles.testRow}>
+          <TextInput
+            style={styles.sendInput}
+            value={token}
+            onChangeText={setToken}
+            placeholder="Paste your GitHub token"
+            secureTextEntry
+            autoCapitalize="none"
+            autoCorrect={false}
+          />
+          <Pressable
+            style={styles.testBtn}
+            onPress={() => {
+              if (!token.trim()) return;
+              updateSettings({ githubToken: token.trim() });
+              setToken('');
+              setEditing(false);
+            }}>
+            <Text style={styles.testBtnText}>Save token</Text>
+          </Pressable>
+          <Pressable style={styles.testBtn} onPress={paste}>
+            <Text style={styles.testBtnText}>Paste</Text>
+          </Pressable>
+          <Pressable style={styles.testBtn} onPress={fromFile}>
+            <Text style={styles.testBtnText}>Read from a .txt file</Text>
+          </Pressable>
+        </View>
+      ) : (
+        <>
+          <View style={styles.noteRow}>
+            <Text style={styles.noteLabel}>User note:</Text>
+            <TextInput
+              style={styles.noteInput}
+              value={note}
+              onChangeText={setNote}
+              placeholder="What happened? (optional)"
+              multiline
+              textAlignVertical="top"
+            />
+          </View>
+          <View style={styles.testRow}>
+            <Pressable style={[styles.testBtn, busy && styles.testBtnOn]} onPress={send}>
+              <Text style={[styles.testBtnText, busy && styles.testBtnTextOn]}>Send</Text>
+            </Pressable>
+            {recording ? (
+              <Pressable style={[styles.testBtn, withRec && styles.testBtnOn]} onPress={() => setWithRec(!withRec)}>
+                <Text style={[styles.testBtnText, withRec && styles.testBtnTextOn]}>With the recording</Text>
+              </Pressable>
+            ) : null}
+            <Pressable style={styles.testBtn} onPress={() => setEditing(true)}>
+              <Text style={styles.testBtnText}>Change token</Text>
+            </Pressable>
+          </View>
+        </>
+      )}
+      {status ? <Text style={styles.testNote}>{status}</Text> : null}
+    </View>
+  );
+}
+
 const TEST_KEEP = 60; // lines kept
 const TEST_SHOW = 15; // lines shown
 
@@ -764,6 +1029,7 @@ function TestTab() {
   const [recAt, setRecAt] = useState<number | null>(null);
   const [now, setNow] = useState(Date.now());
   const [saved, setSaved] = useState('');
+  const [recFile, setRecFile] = useState('');
   const pausedRef = useRef(false);
   const screen = useRef({ tool: 0, at: 0, moves: 0, pointers: 0, hoverMoves: 0, hovering: false });
 
@@ -858,7 +1124,9 @@ function TestTab() {
       setRecAt(null);
       setSaved('Saving…');
       try {
-        setSaved('Saved: ' + (await Toolbar.testRecordStop()));
+        const f = await Toolbar.testRecordStop();
+        setSaved('Saved: ' + f);
+        if (f.startsWith('/')) setRecFile(f);
       } catch (e) {
         setSaved('Not saved: ' + String(e));
       }
@@ -884,6 +1152,14 @@ function TestTab() {
           setLines([]);
           Toolbar.testPadClear();
         })}
+        {btn("List NOTE's cache folder", false, async () => {
+          try {
+            cacheListing = await Toolbar.listFolders(NOTE_FOLDERS, 400);
+            setStatus(`NOTE's folders listed (${cacheListing.split('\n').length} lines); they go in the next report. Tap Send.`);
+          } catch (e: any) {
+            setStatus('Listing failed: ' + String(e?.message ?? e));
+          }
+        })}
       </View>
       {recAt !== null ? (
         <Text style={styles.testNote}>
@@ -893,6 +1169,7 @@ function TestTab() {
       ) : saved ? (
         <Text style={styles.testNote}>{saved}</Text>
       ) : null}
+      <SendPanel lines={lines} recording={recFile} />
       <TestPad style={{ height: padH, marginHorizontal: 16, marginTop: 8 }} />
       <Text style={styles.testStatus}>{status}</Text>
       <Text style={styles.testNote}>Screen-wide listener: {getScreenEventCount()} events received since the plugin started.</Text>
@@ -1054,7 +1331,9 @@ function MagWriteTab({ s }: { s: Settings }) {
         The box follows the tool selected on the toolbar or in NOTE: the pen writes, the eraser erases
         (stroke or region eraser, as chosen; the spot eraser removes whole strokes in the box) and the
         lasso selects a rectangle around the loop you draw. The bar along the bottom moves the box,
-        zooms it and closes it. Works in notes.
+        zooms it and closes it; a finger dragged on the box moves it too (if turned on below). The pen
+        shows at its real size in the box, so on the page your writing is that size shrunk by the zoom.
+        Works in notes.
       </Text>
       <Toggle
         label="MagWrite"
@@ -1087,6 +1366,12 @@ function MagWriteTab({ s }: { s: Settings }) {
         options={MAG_ZOOMS}
         value={String(s.magZoom ?? 2)}
         onChange={v => updateSettings({ magZoom: Number(v) })}
+      />
+      <Toggle
+        label="Move the box with a finger"
+        hint="Drag a finger anywhere on the box to move it; the pen still writes. Off: only the ✥ button moves it."
+        value={s.magFingerMove !== false}
+        onChange={v => updateSettings({ magFingerMove: v })}
       />
       <Dropdown
         label="Box size"
@@ -1269,28 +1554,10 @@ function SettingsScreen(): React.JSX.Element {
           value={s.defaultEraser}
           onChange={v => updateSettings({ defaultEraser: v })}
         />
-        <Choice
-          label="Erase All"
-          hint={
-            'Undoable: erases the whole page the way NOTE does; NOTE\'s undo brings it back. The selection flashes for a moment.\n' +
-            'Undoable, hidden: the same, with the selection hidden as soon as it\'s made (testing: the flash may be shorter).\n' +
-            'Direct: erases at once with no flash, but can\'t be undone.'
-          }
-          options={ERASE_ALL_MODES}
-          value={s.eraseAllMode}
-          onChange={v => updateSettings({ eraseAllMode: v })}
-        />
-        <Choice
-          label="Backup before Erase All"
-          hint={
-            'Keeps a copy of the page before Erase All, so Restore page in the eraser panel can bring it back (the last erase of each page).\n' +
-            'Memory: kept until the plugin restarts.\n' +
-            'Backup file: a hidden copy of the note in the plugin\'s own storage; it lasts until the next Erase All of that page.'
-          }
-          options={ERASE_BACKUPS}
-          value={s.eraseBackup ?? 'off'}
-          onChange={v => updateSettings({ eraseBackup: v })}
-        />
+        <Text style={styles.hint}>
+          {'The eraser panel (a second tap on the Eraser) has Erase All (undoable): NOTE\'s undo brings the page back; the selection box shows for a moment. ' +
+            'And Clear page: everything goes at once, including hidden and off-page items. NOTE\'s undo can\'t bring it back, but Restore page in the same panel can, until the plugin restarts.'}
+        </Text>
 
         <Section title="Custom buttons" />
         <View style={{ flexDirection: 'row' }}>
@@ -1344,14 +1611,16 @@ function SettingsScreen(): React.JSX.Element {
         <Text style={styles.diag}>Select All: {getActionDiagnostics().selectAll}</Text>
         <Text style={styles.diag}>Erase All: {getActionDiagnostics().eraseAll}</Text>
         <Text style={styles.diag}>Restore page: {getActionDiagnostics().restore}</Text>
+        <Text style={styles.diag}>Restored shapes: {getActionDiagnostics().restoreShapes}</Text>
         <Text style={styles.diag}>Read permission: {getActionDiagnostics().permission}</Text>
         <Text style={styles.diag}>Write permission: {getActionDiagnostics().writePermission}</Text>
+        <Text style={styles.diag}>Internet permission: {getActionDiagnostics().internetPermission}</Text>
         <Text style={styles.diag}>
           Pen hover over toolbar: {hover ? `${hover.events} events seen` : 'not read yet'}
         </Text>
         <Text style={styles.diag}>Fast screen mode while dragging: {hover?.fast ?? 'not read yet'}</Text>
         <Text style={styles.footer}>
-          Test build 0.5.30. Uses unofficial Supernote system calls; a firmware update may break them.
+          Test build 0.5.34. Uses unofficial Supernote system calls; a firmware update may break them.
         </Text>
       </ScrollView>
       )}
@@ -1408,6 +1677,11 @@ const styles = StyleSheet.create({
   testBtnTextOn: { color: '#fff' },
   testNote: { fontSize: 15, color: '#000', paddingHorizontal: 20, paddingTop: 4 },
   testStatus: { fontSize: 15, color: '#000', fontWeight: 'bold', paddingHorizontal: 20, paddingTop: 8 },
+  sendBox: { borderWidth: 1.2, borderColor: '#000', borderRadius: 8, marginHorizontal: 16, marginTop: 8, paddingBottom: 6 },
+  noteRow: { flexDirection: 'row', alignItems: 'flex-start', marginHorizontal: 16, marginVertical: 4 },
+  noteLabel: { fontSize: 16, color: '#000', paddingTop: 10, marginRight: 8 },
+  noteInput: { flex: 1, minHeight: 96, borderWidth: 1.2, borderColor: '#000', borderRadius: 6, paddingHorizontal: 10, paddingVertical: 6, fontSize: 16, color: '#000' },
+  sendInput: { flex: 1, minWidth: 260, borderWidth: 1.2, borderColor: '#000', borderRadius: 6, paddingHorizontal: 10, paddingVertical: 6, fontSize: 16, color: '#000', margin: 4 },
   testLine: { fontSize: 14, color: '#222', paddingHorizontal: 20, paddingVertical: 3 },
   testUnknown: { fontStyle: 'italic', color: '#000' },
   tiles: { flexDirection: 'row', flexWrap: 'wrap', paddingHorizontal: TILES_SIDE, paddingVertical: 8 },
@@ -1418,6 +1692,7 @@ const styles = StyleSheet.create({
   udBtn: { position: 'absolute', borderColor: '#000', borderWidth: 1.2, alignItems: 'center', justifyContent: 'center' },
   udCount: { margin: 4, paddingVertical: 6, paddingHorizontal: 10, borderWidth: 1.2, borderColor: '#000', borderRadius: 8 },
   udCountOn: { borderWidth: 3.5 },
+  udX: { position: 'absolute', height: 3, backgroundColor: '#000' },
   udArea: { marginVertical: 8, borderWidth: 1.2, borderColor: '#000', borderRadius: 10, overflow: 'hidden' },
   autoMini: { width: 64, height: 64, margin: 3, alignItems: 'center', justifyContent: 'center', borderWidth: 1, borderColor: '#d0d0d0', borderRadius: 6 },
   autoMiniOn: { borderWidth: 2, borderColor: '#000' },

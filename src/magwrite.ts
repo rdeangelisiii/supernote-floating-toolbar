@@ -11,7 +11,7 @@
 import { PluginCommAPI, PluginFileAPI, PluginNoteAPI, PointUtils } from 'sn-plugin-lib';
 import { onMagEvent, onMagGesture, Toolbar, type MagEvent } from './native';
 import { getSettings, subscribeSettings, updateSettings, type Settings } from './settings';
-import { defaultPen, PEN_MARKER, sizeLabel } from './pens';
+import { COLOR_DARK_GRAY, COLOR_LIGHT_GRAY, defaultPen, PEN_MARKER, sizeLabel } from './pens';
 import { pagePicture, pictureFolder } from './pictures';
 
 type Pt = { x: number; y: number };
@@ -170,12 +170,27 @@ async function startFallbackRefresh() {
   }, 5000);
 }
 
-/** The box draws new strokes at the pen's real width × zoom, in its color. */
+/** The box draws new strokes at the pen's real size, in its color (the page gets them shrunk by the zoom). */
 function sendPen(s: Settings) {
   const pen = s.lastPen ?? defaultPen();
   const mm = Number(sizeLabel(pen.type, pen.width)) || (pen.type === PEN_MARKER ? 3.0 : 0.3);
-  Toolbar.magSetPen(mm, pen.color);
+  Toolbar.magSetPen(mm, pen.color, pen.type === PEN_MARKER, s.magFingerMove !== false);
 }
+
+/**
+ * The color code a stroke is stored with in the note. The pen service's codes differ: dark grey
+ * -101 is 157 in the note, light grey -102 is 201. Markers are stored one higher (1, 158, 202),
+ * as read from a page in the MagWrite tab's Stroke format.
+ */
+function noteColor(type: number, color: number): number {
+  let base = color === COLOR_DARK_GRAY ? 157 : color === COLOR_LIGHT_GRAY ? 201 : color;
+  if (base === 1 || base === 158 || base === 202) base -= 1; // already a marker's code
+  return type === PEN_MARKER && base !== 254 ? base + 1 : base;
+}
+
+/** The pen is over the box: the picture isn't refreshed meanwhile (it would slow the writing). */
+let penInBox = false;
+let refreshWhenPenLeaves = false;
 
 // The picture refresh runs on its own, never in the strokes' queue: strokes never wait for it.
 let refreshing = false;
@@ -184,6 +199,10 @@ let refreshAgain = false;
 /** Save the note and show its current picture in the box. */
 async function refreshPicture() {
   if (!open || !page) return;
+  if (penInBox) {
+    refreshWhenPenLeaves = true;
+    return;
+  }
   if (refreshing) {
     refreshAgain = true;
     return;
@@ -316,9 +335,13 @@ async function addStroke(xyp: number[]) {
     }
     el.type = 0;
     el.pageNum = page.page;
-    el.thickness = pen.width;
+    // The box shows the pen at its real size, so on the page the stroke is that size shrunk by the zoom.
+    const zoom = getSettings().magZoom || 2;
+    const thickness = Math.max(100, Math.round(pen.width / zoom));
+    const color = noteColor(pen.type, pen.color);
+    el.thickness = thickness;
     el.stroke.penType = pen.type;
-    el.stroke.penColor = pen.color;
+    el.stroke.penColor = color;
     if (emr) {
       el.maxX = PointUtils.getRealMaxX({ width: page.w, height: page.h });
       el.maxY = PointUtils.getRealMaxY({ width: page.w, height: page.h });
@@ -339,8 +362,9 @@ async function addStroke(xyp: number[]) {
       diag('write', `NOTE refused the stroke (${errText(res)})`);
       event(`stroke refused (${errText(res)})`);
     } else {
-      diag('write', `added a stroke of ${pts.length} points (type ${pen.type}, color ${pen.color}, thickness ${pen.width})`);
-      event(`wrote a stroke (pen type ${pen.type}, color ${pen.color}, size ${sizeLabel(pen.type, pen.width)})`);
+      diag('write', `added a stroke of ${pts.length} points (type ${pen.type}, color ${color}, thickness ${thickness} = ${pen.width} / ${zoom}×)`);
+      event(`wrote a stroke (type ${pen.type}, color ${color}, thickness ${thickness})`);
+      void checkKept(thickness);
       strokeCache = null; // the page changed
       dirty = true;
     }
@@ -353,6 +377,17 @@ async function addStroke(xyp: number[]) {
     diag('write', `failed (${String(e)})`);
   }
   refreshSoon();
+}
+
+/** Diagnostics: the thickness NOTE kept for the stroke just added (it may round it to a pen size). */
+async function checkKept(sent: number) {
+  try {
+    const res: any = await PluginFileAPI.getLastElement();
+    const t = res?.success ? res.result?.thickness : undefined;
+    if (typeof t === 'number' && t !== sent) event(`NOTE kept thickness ${t} (sent ${sent})`);
+  } catch {
+    // only for Diagnostics
+  }
 }
 
 // ------------------------------------------------------------------ erasing
@@ -493,6 +528,12 @@ function onEvent(e: MagEvent) {
   } else if (e.kind === 'outside') {
     // Written or erased on the page outside the box: refresh the picture once the pen pauses.
     if (open) refreshSoon(1200);
+  } else if (e.kind === 'pen') {
+    penInBox = e.near;
+    if (!e.near && refreshWhenPenLeaves) {
+      refreshWhenPenLeaves = false;
+      refreshSoon(300);
+    }
   } else if (e.kind === 'moved') {
     const p = page;
     event('box moved');
@@ -508,6 +549,8 @@ function onEvent(e: MagEvent) {
     open = false;
     page = null;
     strokeCache = null;
+    penInBox = false;
+    refreshWhenPenLeaves = false;
   }
 }
 

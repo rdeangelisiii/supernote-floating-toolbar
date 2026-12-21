@@ -23,6 +23,9 @@ import org.json.JSONObject;
  *   {type:"favs", options:[{id, empty:true} | {id, deleteId, label, penType, penColor, mm, checked?}]}
  *   {type:"fixed", key}                             (this panel never shrinks while it is updated)
  *   {type:"close", id}                              (a close circle half over the top-right corner)
+ *   {type:"check", id, label, checked}              (a small check box with a label)
+ *   {type:"keepOpen"}                               (touches outside don't close this panel)
+ *   {type:"grip"}                                   (a bar along the top that drags the panel)
  */
 @SuppressLint("ViewConstructor")
 final class OptionMenu extends LinearLayout {
@@ -33,6 +36,8 @@ final class OptionMenu extends LinearLayout {
         void onOutsideTouch(float x, float y);
         /** The pen is hovering over (or touching) the panel, or has left it. */
         void onPenNear(boolean near);
+        /** The grip is being dragged: phase 0 down, 1 move, 2 up; dx/dy since the down, on screen. */
+        void onDrag(int phase, float dx, float dy);
     }
 
     private final float dp;
@@ -124,6 +129,8 @@ final class OptionMenu extends LinearLayout {
         removeAllViews();
         fixedKey = null;
         closeId = null;
+        keepOpen = false;
+        grip = null;
         int p0 = px(10 * scale);
         setBackground(panelBg);
         setPadding(p0, p0, p0, p0);
@@ -137,6 +144,27 @@ final class OptionMenu extends LinearLayout {
 
     private int px(float v) {
         return Math.round(v * dp);
+    }
+
+    /** Touches outside don't close this panel (the pen panel's Keep open). */
+    boolean keepOpen = false;
+
+    /** The drag bar, when this panel has one. */
+    private android.view.View grip;
+    private boolean dragging = false;
+    private float dragX, dragY;
+
+    boolean hasGrip() {
+        return grip != null;
+    }
+
+    private boolean onGrip(float x, float y) {
+        if (grip == null) return false;
+        int[] a = new int[2], b = new int[2];
+        grip.getLocationOnScreen(a);
+        getLocationOnScreen(b);
+        float gx = a[0] - b[0], gy = a[1] - b[1];
+        return x >= gx && x < gx + grip.getWidth() && y >= gy - px(4) && y < gy + grip.getHeight() + px(4);
     }
 
     private TextView label(String text, float sp, boolean bold) {
@@ -159,14 +187,14 @@ final class OptionMenu extends LinearLayout {
                 TextView t = label(o.optString("label"), 13 * scale, true);
                 String note = o.optString("note", "");
                 if (note.isEmpty()) {
-                    t.setPadding(0, px(6 * scale), 0, px(4 * scale));
+                    t.setPadding(0, px(3 * scale), 0, px(2 * scale));
                     addView(t);
                 } else {
                     // A small grey note right of the header.
                     LinearLayout row = new LinearLayout(getContext());
                     row.setOrientation(HORIZONTAL);
                     row.setGravity(android.view.Gravity.BOTTOM);
-                    row.setPadding(0, px(6 * scale), 0, px(4 * scale));
+                    row.setPadding(0, px(3 * scale), 0, px(2 * scale));
                     row.addView(t);
                     TextView n = label(note, 10 * scale, false);
                     n.setTextColor(0xFF666666);
@@ -182,6 +210,36 @@ final class OptionMenu extends LinearLayout {
             }
             case "fixed": {
                 fixedKey = o.optString("key", null);
+                break;
+            }
+            case "keepOpen": {
+                keepOpen = true;
+                break;
+            }
+            case "grip": {
+                // A bar with a move sign: drag it (finger or pen) to move the panel.
+                TextView g = label("\u2725  drag to move", 12 * scale, false);
+                g.setGravity(Gravity.CENTER);
+                g.setTextColor(0xFF333333);
+                g.setPadding(0, px(4 * scale), 0, px(4 * scale));
+                GradientDrawable gb = new GradientDrawable();
+                gb.setColor(0xFFEEEEEE);
+                gb.setStroke(px(1), 0xFF000000);
+                gb.setCornerRadius(px(6 * scale));
+                g.setBackground(gb);
+                LayoutParams gl = new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT);
+                gl.setMargins(0, 0, 0, px(4 * scale));
+                addView(g, gl);
+                grip = g;
+                break;
+            }
+            case "check": {
+                boolean on = o.optBoolean("checked", false);
+                TextView t = label((on ? "\u2611  " : "\u2610  ") + o.optString("label"), 13 * scale, false);
+                t.setPadding(0, px(2 * scale), px(12 * scale), px(4 * scale));
+                final String id = o.optString("id");
+                t.setOnClickListener(v -> listener.onOption(id));
+                addView(t);
                 break;
             }
             case "favs": {
@@ -214,7 +272,7 @@ final class OptionMenu extends LinearLayout {
                     chip.setBackground(g);
                     chip.setTextColor(on ? 0xFFFFFFFF : enabled ? 0xFF000000 : 0xFFBBBBBB);
                     LayoutParams lp = new LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT);
-                    lp.setMargins(0, 0, px(6 * scale), px(6 * scale));
+                    lp.setMargins(0, 0, px(6 * scale), px(4 * scale));
                     final String id = c.optString("id");
                     if (enabled) chip.setOnClickListener(v -> listener.onOption(id));
                     row.addView(chip, lp);
@@ -241,7 +299,7 @@ final class OptionMenu extends LinearLayout {
         LinearLayout row = new LinearLayout(getContext());
         row.setOrientation(HORIZONTAL);
         row.setGravity(Gravity.CENTER_VERTICAL);
-        row.setPadding(0, px(8 * scale), 0, px(8 * scale));
+        row.setPadding(0, px(2 * scale), 0, px(2 * scale));
         row.addView(roundButton("\u2212", o.optString("minusId"), scale));
         final float mm = (float) o.optDouble("mm", 0.3);
         final int color = o.optInt("color", 0xFF000000);
@@ -297,7 +355,7 @@ final class OptionMenu extends LinearLayout {
                 }
             }
         };
-        LayoutParams wl = new LayoutParams(px(170 * scale), px(48 * scale));
+        LayoutParams wl = new LayoutParams(px(170 * scale), px(40 * scale));
         wl.setMargins(px(8 * scale), 0, px(8 * scale), 0);
         row.addView(wave, wl);
         row.addView(roundButton("+", o.optString("plusId"), scale));
@@ -317,7 +375,9 @@ final class OptionMenu extends LinearLayout {
         LinearLayout row = new LinearLayout(getContext());
         row.setOrientation(HORIZONTAL);
         int pad = px(6 * scale);
-        row.setPadding(pad, pad, 0, pad / 2);
+        row.setPadding(pad, 0, 0, px(2 * scale)); // the x's may sit over the box's top line
+        row.setClipChildren(false);
+        row.setClipToPadding(false);
         GradientDrawable box = new GradientDrawable();
         box.setColor(0xFFFFFFFF);
         box.setStroke(px(1.2f), 0xFF000000);
@@ -328,7 +388,7 @@ final class OptionMenu extends LinearLayout {
         final float xdpi = getResources().getDisplayMetrics().xdpi;
         final float density = dp;
         final int side = px(56 * scale);
-        final int dotRow = Math.round(MAX_DOT_MM / 25.4f * xdpi) + px(16 * scale);
+        final int dotRow = Math.round(MAX_DOT_MM / 25.4f * xdpi) + px(6 * scale);
         for (int i = 0; i < n; i++) {
             JSONObject f = favs.optJSONObject(i);
             if (f == null) continue;
@@ -424,9 +484,11 @@ final class OptionMenu extends LinearLayout {
             column.addView(tile, new LayoutParams(side, side));
             column.addView(dot, new LayoutParams(side, dotRow));
             android.widget.FrameLayout cell = new android.widget.FrameLayout(getContext());
-            final int xr = px(13 * scale); // the x's touch radius: the cell reaches this far past the tile's corner
+            final int xr = px(13 * scale); // the x's touch radius
+            final int off = px(7 * scale); // how far the cell reaches past the tile's corner (the x overhangs it)
+            cell.setClipChildren(false);
             android.widget.FrameLayout.LayoutParams colLp = new android.widget.FrameLayout.LayoutParams(side, LayoutParams.WRAP_CONTENT);
-            colLp.setMargins(0, xr, xr, 0);
+            colLp.setMargins(0, off, off, 0);
             cell.addView(column, colLp);
             if (!empty) {
                 // Circled x at the tile's top-right corner: empties the slot. Its touch area is
@@ -456,10 +518,11 @@ final class OptionMenu extends LinearLayout {
                 int xs = 2 * xr;
                 android.widget.FrameLayout.LayoutParams xl = new android.widget.FrameLayout.LayoutParams(xs, xs);
                 xl.gravity = Gravity.TOP | Gravity.END;
+                xl.setMargins(0, off - xr, off - xr, 0); // centred on the tile's corner
                 cell.addView(x, xl); // added last: on top of the tile, and found first by taps
             }
-            LayoutParams lp = new LayoutParams(side + xr, LayoutParams.WRAP_CONTENT);
-            lp.setMargins(0, 0, px(4 * scale), 0);
+            LayoutParams lp = new LayoutParams(side + off, LayoutParams.WRAP_CONTENT);
+            lp.setMargins(0, 0, px(2 * scale), 0);
             row.addView(cell, lp);
         }
         return row;
@@ -489,6 +552,23 @@ final class OptionMenu extends LinearLayout {
             return true;
         }
         pen.onTouch(ev);
+        // The grip: drag the panel (finger or pen).
+        int act = ev.getActionMasked();
+        if (act == MotionEvent.ACTION_DOWN && ev.getToolType(0) != MotionEvent.TOOL_TYPE_ERASER && onGrip(ev.getX(), ev.getY())) {
+            dragging = true;
+            dragX = ev.getRawX();
+            dragY = ev.getRawY();
+            listener.onDrag(0, 0, 0);
+            return true;
+        }
+        if (dragging) {
+            if (act == MotionEvent.ACTION_MOVE) listener.onDrag(1, ev.getRawX() - dragX, ev.getRawY() - dragY);
+            else if (act == MotionEvent.ACTION_UP || act == MotionEvent.ACTION_CANCEL) {
+                dragging = false;
+                listener.onDrag(2, ev.getRawX() - dragX, ev.getRawY() - dragY);
+            }
+            return true;
+        }
         if (closeId != null && ev.getActionMasked() == MotionEvent.ACTION_DOWN && onClose(ev)) {
             listener.onOption(closeId);
             return true;

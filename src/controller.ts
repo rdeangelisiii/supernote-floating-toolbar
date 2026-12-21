@@ -2,6 +2,8 @@
 import { magToolChanged, toggleMagWrite } from './magwrite';
 import { pagePicture, pluginFolder, templatePicture } from './pictures';
 import { insertDiag, runInsert } from './insert';
+import { cleanUpTextBox, insertTextBox, textBoxDiag, textBoxPending } from './textbox';
+import { describe, moveOnto, scanOffPage, shrinkable, shrinkOnto, type OffPageItem, type OffPageScan } from './offpage';
 import { PluginCommAPI, PluginFileAPI, PluginManager, PluginNoteAPI } from 'sn-plugin-lib';
 import {
   Toolbar,
@@ -43,6 +45,7 @@ import {
   shapeNumber,
   subscribeSettings,
   updateSettings,
+  userLayoutOf,
   type CustomButton,
   type PenState,
   type Settings,
@@ -50,6 +53,7 @@ import {
 
 const FILE_READ = 'plugin.permission.FILE:READ';
 const FILE_WRITE = 'plugin.permission.FILE:WRITE';
+const INTERNET = 'plugin.permission.INTERNET';
 
 /** A tool button: Pen, Lasso, Eraser, or a custom button set to a pen, eraser or favorite. */
 type ToolId = Tool | CustomId;
@@ -63,7 +67,7 @@ function setActive(tool: ToolId | null) {
   Toolbar.setActiveTool(tool ?? '');
   magToolChanged(tool);
 }
-let openMenu: 'pen' | 'lasso' | 'eraser' | 'eraseConfirm' | 'note' | null = null;
+let openMenu: 'pen' | 'lasso' | 'eraser' | 'eraseConfirm' | 'note' | 'shrink' | null = null;
 let shown = false; // what the user asked for: toolbar on or off
 /** Whether the Settings screen is open (App.tsx reports it when it opens and closes). */
 let settingsOpen = false;
@@ -111,7 +115,7 @@ function pushConfig(s: Settings = getSettings()) {
     pullTab: !!s.pullTab,
     shape: s.shape,
     customs: customsForToolbar(s),
-    userDesign: JSON.stringify(s.userDesign ?? {}),
+    userDesign: JSON.stringify(userLayoutOf(s)),
     penLabel: sizeLabel(p.type, p.width),
     penType: p.type,
     penColor: p.color,
@@ -179,9 +183,47 @@ export function getRefreshDiagnostics() {
   return { undone: refreshesUndone, toolbarToolInUse };
 }
 
+// NOTE's two-finger hold (a palm resting on the screen can trigger it) switches to NOTE's eraser,
+// and when it ends NOTE puts back the tool it last picked itself (its side bar), not the toolbar's.
+// The toolbar's tool in use when the hold started goes back after it ends.
+let gestureTool: ToolId | null = null;
+let gestureActiveSince = 0;
+let gestureEndedAt = 0;
+const GESTURE_RESTORE_MS = 1500;
+
+function onNoteGesture(start: boolean) {
+  const now = Date.now();
+  if (start) {
+    if (!gestureActiveSince) gestureTool = toolbarToolInUse && activeTool ? activeTool : null;
+    gestureActiveSince = now;
+    return;
+  }
+  if (!gestureActiveSince) gestureTool = toolbarToolInUse && activeTool ? activeTool : null;
+  gestureActiveSince = 0;
+  gestureEndedAt = now;
+}
+
 /** NOTE sent a tool (from the system log): follow it, unless it is only NOTE refreshing. */
-function onNoteTool(e: { kind: Tool; type?: number; size?: number; color?: number; line: string }) {
+function onNoteTool(e: { kind: Tool | 'gesture'; type?: number; size?: number; color?: number; line: string }) {
   logWorks = true;
+  if (e.kind === 'gesture') {
+    onNoteGesture(e.type === 1);
+    return;
+  }
+  const now = Date.now();
+  if (gestureActiveSince && now - gestureActiveSince < 30000 && gestureTool) {
+    noteSig = `${e.kind}|${e.type}|${e.size}|${e.color}`;
+    return; // NOTE's temporary eraser during the hold: the toolbar's tool comes back after it
+  }
+  if (gestureEndedAt && now - gestureEndedAt < GESTURE_RESTORE_MS && gestureTool) {
+    const t = gestureTool;
+    gestureTool = null;
+    gestureEndedAt = 0;
+    noteSig = `${e.kind}|${e.type}|${e.size}|${e.color}`;
+    actionDiag.twoFingerHold = `NOTE switched to ${e.kind} after a two-finger hold; put back ${t}`;
+    selectTool(t).catch(err => log('gesture restore failed', err));
+    return;
+  }
   diag.log = e.line.replace(/^.*HandWriteClient[^:]*:\s*/, '');
   const sig = `${e.kind}|${e.type}|${e.size}|${e.color}`;
   if (e.kind === 'lasso' && Date.now() < ownLassoUntil) {
@@ -274,7 +316,7 @@ function customTool(id: CustomId) {
 function customsForToolbar(s: Settings): string {
   const symbols: Record<string, string> = {
     prevPage: '\u25C0', nextPage: '\u25B6', firstPage: '|\u25C0', lastPage: '\u25B6|',
-    backPage: '\u21B6', insertPage: '+\u25A1',
+    backPage: '\u21B6', insertPage: '+\u25A1', textBox: 'T',
   };
   const list = (s.customButtons ?? []).flatMap<Record<string, unknown>>((c, i) => {
     if (!c.enabled) return [];
@@ -326,12 +368,34 @@ async function onCustom(id: CustomId): Promise<void> {
     closeMenu();
     let why: string | null;
     try {
-      why = await runInsert(screen);
+      why = await runInsert(screen, settingsOpen, insertPageAfter);
     } catch (e) {
       why = String(e instanceof Error ? e.message : e);
     }
     actionDiag.custom = `insert: ${insertDiag.last}`;
     if (why) showNote(`Insert didn't work: ${why}`);
+    return;
+  }
+  if (c.action === 'textBox') {
+    closeMenu();
+    const cur = await currentPage();
+    if (!cur) {
+      showNote(`Text box didn't work: ${pageError}`);
+      return;
+    }
+    let why: string | null;
+    try {
+      why = await insertTextBox(screen, cur);
+    } catch (e) {
+      why = String(e instanceof Error ? e.message : e);
+    }
+    actionDiag.custom = `textBox: ${textBoxDiag.last}`;
+    if (why) showNote(`Text box didn't work: ${why}`);
+    else watchTextBox();
+    return;
+  }
+  if (c.action === 'eraseAll' || c.action === 'clearPage') {
+    showEraseConfirm(c.action === 'clearPage');
     return;
   }
   if (c.action === 'rotate') {
@@ -356,8 +420,43 @@ async function onCustom(id: CustomId): Promise<void> {
 
 const ACTION_NAMES: Record<string, string> = {
   prevPage: 'Previous page', nextPage: 'Next page', firstPage: 'First page', lastPage: 'Last page',
-  backPage: 'Back', insertPage: 'Insert page', insert: 'Insert', magwrite: 'MagWrite', rotate: 'Rotate',
+  backPage: 'Back', insertPage: 'Insert page', insert: 'Insert', textBox: 'Text box', eraseAll: 'Erase All', clearPage: 'Clear page', magwrite: 'MagWrite', rotate: 'Rotate',
 };
+
+// An empty text box made by the Text box button is deleted once you move on: a tap on another
+// toolbar button, or another page or note (checked every 1.5 s while it may still be empty).
+let textBoxTimer: ReturnType<typeof setInterval> | null = null;
+let textBoxSince = 0;
+function watchTextBox() {
+  textBoxSince = Date.now();
+  if (textBoxTimer) return;
+  textBoxTimer = setInterval(async () => {
+    if (!textBoxPending()) {
+      if (textBoxTimer) clearInterval(textBoxTimer);
+      textBoxTimer = null;
+      return;
+    }
+    try {
+      const [pathRes, pageRes]: any[] = await Promise.all([PluginCommAPI.getCurrentFilePath(), PluginCommAPI.getCurrentPageNum()]);
+      const cur = pathRes?.success && typeof pageRes?.result === 'number' ? { path: String(pathRes.result), page: pageRes.result } : null;
+      if (cur && !textBoxHere(cur)) await movedOnFromTextBox(cur);
+    } catch {
+      // not in a note right now
+    }
+  }, 1500);
+}
+let textBoxPlace: { path: string; page: number } | null = null;
+function textBoxHere(cur: { path: string; page: number }): boolean {
+  if (!textBoxPlace) textBoxPlace = cur;
+  return textBoxPlace.path === cur.path && textBoxPlace.page === cur.page;
+}
+async function movedOnFromTextBox(cur?: { path: string; page: number } | null) {
+  if (!textBoxPending()) return;
+  if (Date.now() - textBoxSince < 1500) return; // NOTE is still showing it
+  textBoxPlace = null;
+  await cleanUpTextBox(cur === undefined ? await currentPage().catch(() => null) : cur);
+  actionDiag.custom = `textBox: ${textBoxDiag.last}`;
+}
 
 /** Page actions through the plugin SDK. Returns null when done, or why it didn't work. */
 async function runPageAction(action: CustomButton['action']): Promise<string | null> {
@@ -569,8 +668,12 @@ function showPenMenu() {
   // shows a + and saves the pen in use there. The pen that matches the one in use is outlined.
   const same = (f: PenState) =>
     f.type === p.type && f.color === p.color && snapWidth(f.type, f.width) === snapWidth(p.type, p.width);
+  const keep = !!getSettings().penKeepOpen;
   const entries: MenuEntry[] = [
     { type: 'close', id: 'menuClose' }, // the pen panel stays open after a choice: a visible way to close it
+    // Keep open: writing on the page doesn't close the panel (✕ or the Pen button still do).
+    { type: 'check', id: 'keepOpen', label: 'Keep open while writing', checked: keep },
+    ...(keep ? [{ type: 'keepOpen' as const }, { type: 'grip' as const }] : []),
     { type: 'header', label: 'Favorites', note: "(toolbar only, not NOTE's saved pens)" },
     {
       type: 'favs',
@@ -640,6 +743,7 @@ let eraserNote = '';
 function showLassoMenu() {
   showMenu([
     { type: 'item', id: 'selectAll', label: 'Select All' },
+    { type: 'item', id: 'fixOffPage', label: 'Move off-page items onto the page' },
     ...(lassoNote ? [{ type: 'note' as const, label: lassoNote }] : []),
   ]);
   lassoNote = '';
@@ -652,7 +756,8 @@ function showEraserMenu(restore = false) {
     { type: 'item', id: 'spot', label: 'Spot Eraser', checked: mode === 'spot' },
     { type: 'item', id: 'stroke', label: 'Stroke Eraser', checked: mode === 'stroke' },
     { type: 'item', id: 'region', label: 'Region Eraser', checked: mode === 'region' },
-    { type: 'item', id: 'eraseAll', label: 'Erase All' },
+    { type: 'item', id: 'eraseAll', label: 'Erase All (undoable)' },
+    { type: 'item', id: 'clearPage', label: 'Clear page' },
     ...(restore ? [{ type: 'item' as const, id: 'restorePage', label: 'Restore page' }] : []),
     ...(eraserNote ? [{ type: 'note' as const, label: eraserNote }] : []),
   ]);
@@ -667,48 +772,41 @@ function showEraserMenu(restore = false) {
   }
 }
 
-// ------------------------------------------------------------------ Erase All backup (Restore page)
-// Before Erase All, the page can be kept: in memory (the page's elements as read from the note)
-// or as a hidden copy of the whole note file in the plugin's own folder. Restore page puts the
-// kept elements back. One backup per page: the last Erase All of it.
+// ------------------------------------------------------------------ Clear page backup (Restore page)
+// Before Clear page, the page's elements are kept in memory (until the plugin restarts). Restore
+// page puts them back. One backup per page: the last Clear page of it.
 
 const memoryBackups = new Map<string, any[]>();
 const pageKey = (cur: { path: string; page: number }) => `${cur.path}#${cur.page}`;
 
-/** Where the backup file of a page goes ('' if the plugin's folder is unknown). */
-async function backupFile(cur: { path: string; page: number }): Promise<string> {
-  const dir = await pluginFolder();
-  if (!dir) return '';
-  let h = 0;
-  for (let i = 0; i < cur.path.length; i++) h = (h * 31 + cur.path.charCodeAt(i)) | 0;
-  const name = cur.path.split('/').pop()!.replace(/\.note$/i, '').replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 40);
-  return Toolbar.picturePath(`${dir}/backups`, `${name}-${(h >>> 0).toString(16)}-p${cur.page}.note`);
+/** 'memory' or null: whether a backup exists for this page. */
+async function backupFor(cur: { path: string; page: number }): Promise<'memory' | null> {
+  return memoryBackups.has(pageKey(cur)) ? 'memory' : null;
 }
 
-/** 'memory', 'file' or null: the backup that exists for this page. */
-async function backupFor(cur: { path: string; page: number }): Promise<'memory' | 'file' | null> {
-  if (memoryBackups.has(pageKey(cur))) return 'memory';
-  const f = await backupFile(cur);
-  return f && (await Toolbar.fileExists(f)) ? 'file' : null;
-}
-
-/** Keep the page before Erase All (as set in Settings). Returns why it couldn't, or null. */
+/** Keep the page in memory before Clear page. Returns why it couldn't, or null. */
 async function backUpPage(cur: { path: string; page: number }): Promise<string | null> {
-  const how = getSettings().eraseBackup ?? 'off';
-  if (how === 'off') return null;
   await PluginNoteAPI.saveCurrentNote();
-  if (how === 'memory') {
-    if (!(await ensureRead())) return 'no permission to read the page';
-    const res: any = await PluginFileAPI.getElements(cur.page, cur.path);
-    if (!res?.success || !Array.isArray(res.result)) return `reading the page failed (${sdkError(res)})`;
-    memoryBackups.set(pageKey(cur), res.result);
-    return null;
-  }
-  const f = await backupFile(cur);
-  if (!f) return "the plugin's folder isn't known";
-  if (!(await Toolbar.copyFile(cur.path, f))) return "the note couldn't be copied";
-  memoryBackups.delete(pageKey(cur)); // the file is the newer backup
+  if (!(await ensureRead())) return 'no permission to read the page';
+  const res: any = await PluginFileAPI.getElements(cur.page, cur.path);
+  if (!res?.success || !Array.isArray(res.result)) return `reading the page failed (${sdkError(res)})`;
+  memoryBackups.set(pageKey(cur), res.result);
   return null;
+}
+
+/** Shapes (circles, ellipses, lines, polygons) in a list of elements, in words, for Diagnostics. */
+function geoSummary(elements: any[]): string {
+  const r = (v: unknown) => (typeof v === 'number' ? Math.round(v * 10) / 10 : String(v));
+  const out = elements
+    .filter(e => e?.geometry)
+    .slice(0, 4)
+    .map(e => {
+      const g = e.geometry;
+      const c = g.ellipseCenterPoint;
+      const pts = Array.isArray(g.points) ? g.points : [];
+      return `${g.type} centre ${c ? `${r(c.x)},${r(c.y)}` : '-'} radii ${r(g.ellipseMajorAxisRadius)}/${r(g.ellipseMinorAxisRadius)} angle ${r(g.ellipseAngle)} width ${g.penWidth} points ${pts.length}${pts[0] ? ` first ${r(pts[0].x)},${r(pts[0].y)}` : ''}`;
+    });
+  return out.length ? out.join('; ') : 'no shapes';
 }
 
 /** Restore page: put the kept elements back on the page. */
@@ -717,17 +815,10 @@ async function restorePage(): Promise<string | null> {
   if (!cur) return pageError;
   const which = await backupFor(cur);
   if (!which) return 'No backup of this page.';
-  let elements: any[] = [];
-  if (which === 'memory') {
-    elements = memoryBackups.get(pageKey(cur)) ?? [];
-  } else {
-    const f = await backupFile(cur);
-    const res: any = await PluginFileAPI.getElements(cur.page, f);
-    if (!res?.success || !Array.isArray(res.result)) return `reading the backup failed (${sdkError(res)})`;
-    elements = res.result;
-  }
+  const elements: any[] = memoryBackups.get(pageKey(cur)) ?? [];
   if (elements.length === 0) return 'The backup of this page is empty.';
   if (!(await ensureWrite())) return NO_PERMISSION;
+  actionDiag.restoreShapes = `kept: ${geoSummary(elements)}`;
   // One insert per layer; if a layer's insert is refused, its elements go one at a time.
   const byLayer = new Map<number, any[]>();
   for (const e of elements) {
@@ -755,7 +846,14 @@ async function restorePage(): Promise<string | null> {
   log('restore page', which, put, failed, lastErr);
   actionDiag.restore = `${which}: put back ${put}, failed ${failed}${failed ? ` (${lastErr})` : ''}`;
   if (put === 0) return `nothing could be put back (${lastErr})`;
-  if (which === 'memory') memoryBackups.delete(pageKey(cur));
+  memoryBackups.delete(pageKey(cur));
+  try {
+    await PluginNoteAPI.saveCurrentNote();
+    const after: any = await PluginFileAPI.getElements(cur.page, cur.path);
+    if (after?.success && Array.isArray(after.result)) actionDiag.restoreShapes += ` | put back: ${geoSummary(after.result)}`;
+  } catch {
+    // only for Diagnostics
+  }
   try {
     await PluginCommAPI.reloadFile();
     await PluginCommAPI.jumpToPage(cur.page);
@@ -779,16 +877,22 @@ async function clearLassoBox(): Promise<void> {
   }
 }
 
-async function showEraseConfirm() {
-  const direct = getSettings().eraseAllMode === 'direct';
-  // Like NOTE's own erase page: everything goes (handwriting, text boxes, pictures, titles).
-  const warning = direct ? "This can't be undone (Erase All is set to Direct in the toolbar's Settings)." : '';
-  showMenu([
-    { type: 'header', label: 'Erase everything on this page?' },
-    ...(warning ? [{ type: 'note' as const, label: warning }] : []),
-    { type: 'item', id: 'eraseAllYes', label: 'Erase page' },
-    { type: 'item', id: 'eraseAllNo', label: 'Cancel' },
-  ]);
+function showEraseConfirm(clear = false) {
+  if (clear) {
+    showMenu([
+      { type: 'header', label: 'Clear everything on this page?' },
+      { type: 'note', label: "Includes hidden and off-page items. NOTE's undo can't bring it back; Restore page in the eraser panel can (until the plugin restarts)." },
+      { type: 'item', id: 'clearPageYes', label: 'Clear page' },
+      { type: 'item', id: 'eraseAllNo', label: 'Cancel' },
+    ]);
+  } else {
+    showMenu([
+      { type: 'header', label: 'Erase everything on this page?' },
+      { type: 'note', label: "NOTE's undo brings it back. The selection box shows for a moment." },
+      { type: 'item', id: 'eraseAllYes', label: 'Erase page' },
+      { type: 'item', id: 'eraseAllNo', label: 'Cancel' },
+    ]);
+  }
   openMenu = 'eraseConfirm';
 }
 
@@ -811,6 +915,7 @@ async function hasPerm(perm: string): Promise<boolean> {
 const PERMS = [
   { perm: FILE_READ, why: 'The toolbar reads the open page for Select All and Erase All.', key: 'permission' as const },
   { perm: FILE_WRITE, why: 'The toolbar deletes handwriting for Erase All.', key: 'writePermission' as const },
+  { perm: INTERNET, why: 'Used only by Send to Claude, to upload a test report to your private GitHub repository.', key: 'internetPermission' as const },
 ];
 let permissionAsk: { resolve: () => void } | null = null;
 const permissionAskListeners = new Set<() => void>();
@@ -880,7 +985,7 @@ async function checkPermissionsOnce(): Promise<void> {
   if (firstRunChecked) return;
   firstRunChecked = true;
   try {
-    const missing = !(await hasPerm(FILE_READ)) || !(await hasPerm(FILE_WRITE));
+    const missing = !(await hasPerm(FILE_READ)) || !(await hasPerm(FILE_WRITE)) || !(await hasPerm(INTERNET));
     if (missing) await askThroughScreen();
   } catch (e) {
     log('permission check failed', e);
@@ -928,9 +1033,13 @@ const actionDiag = {
   custom: 'not used yet',
   selectAll: 'not used yet',
   eraseAll: 'not used yet',
+  offPage: 'not checked yet',
   restore: 'not used yet',
+  restoreShapes: 'not used yet',
   permission: 'not asked yet',
   writePermission: 'not asked yet',
+  internetPermission: 'not asked yet',
+  twoFingerHold: 'nothing put back yet',
 };
 export function getActionDiagnostics() {
   return { ...actionDiag };
@@ -956,6 +1065,54 @@ async function currentPage(): Promise<{ path: string; page: number } | null> {
 const NO_PERMISSION =
   "the plugin isn't allowed to read notes. Allow it in Settings > Apps > Plugins > FloatingToolbar.";
 
+// ------------------------------------------------------------------ off-page items
+// The lasso fails when something runs past the page's edge. Text boxes and pictures are moved back
+// onto the page; ones bigger than the page are shrunk, after asking. Anything else: a warning.
+
+/** Returned instead of a reason when a question panel is showing (nothing more to show). */
+const ASKED = '\u0000asked';
+const OFFPAGE_HINT = 'Something on this page may run past its edge: tap it to shorten it, or use Clear page in the eraser panel.';
+
+/** The question waiting for an answer: shrink these items, then run that action again. */
+let shrinkAsk: { cur: { path: string; page: number }; scan: OffPageScan; list: OffPageItem[]; then: 'selectAll' | 'eraseAll' | null } | null = null;
+
+/**
+ * Fix what blocks the lasso. Returns null when items were moved (try the lasso again), ASKED when
+ * the shrink question is showing, or a message for the user.
+ */
+async function lassoRescue(then: 'selectAll' | 'eraseAll' | null): Promise<string | null> {
+  const cur = await currentPage();
+  if (!cur) return pageError;
+  if (!(await ensureRead())) return NO_PERMISSION;
+  const scan = await scanOffPage(cur);
+  if (scan.error) return `NOTE refused the lasso, and the page couldn't be checked (${scan.error}).`;
+  actionDiag.offPage = scan.items.length ? scan.items.map(i => `${i.kind} past ${i.side}${i.tooBig ? ' (bigger than the page)' : ''}`).join('; ') : 'nothing off the page';
+  if (scan.items.length === 0) return then ? `NOTE refused the lasso. ${OFFPAGE_HINT}` : 'Nothing runs off this page.';
+  const moved = await moveOnto(cur, scan);
+  if (moved.error) return `${describe(scan.items)}, and moving it failed: ${moved.error}`;
+  const { ok, tooSmall } = shrinkable(scan);
+  if (ok.length) {
+    shrinkAsk = { cur, scan, list: ok, then };
+    showMenu([
+      { type: 'header', label: `${describe(ok)}, and it's bigger than the page.` },
+      { type: 'note', label: `Shrink it to fit${ok.some(i => i.kind === 'text box') ? ' (smaller text)' : ''}? NOTE's undo can't reverse this.` },
+      { type: 'item', id: 'shrinkYes', label: 'Shrink to fit' },
+      { type: 'item', id: 'shrinkNo', label: 'Cancel' },
+    ]);
+    openMenu = 'shrink';
+    return ASKED;
+  }
+  if (tooSmall.length) return `${describe(tooSmall)}; it's too long to shrink onto the page. Tap it to shorten it, or use Clear page.`;
+  if (!then) return `Moved ${moved.moved} item${moved.moved === 1 ? '' : 's'} onto the page.`;
+  return null;
+}
+
+/** "Move off-page items onto the page" in the lasso panel. Returns a message, or ASKED. */
+async function fixOffPage(): Promise<string> {
+  const r = await lassoRescue(null);
+  return r ?? 'Done.';
+}
+
 /** Select everything on the page with NOTE's lasso. Returns null when done, or why it failed. */
 async function selectAll(): Promise<string | null> {
   const canRead = await ensureRead();
@@ -977,59 +1134,50 @@ async function selectAll(): Promise<string | null> {
   if (!(width > 0 && height > 0)) return "couldn't tell the page size.";
   await Toolbar.delay(150); // let the panel close first
   const rect = { left: 0, top: 0, right: Math.max(1, Math.floor(width)), bottom: Math.max(1, Math.floor(height)) };
-  const res: any = await PluginCommAPI.lassoElements(rect);
+  let res: any = await PluginCommAPI.lassoElements(rect);
   log('select all', rect, res);
   if (!res?.success || res.result === false) {
-    return `NOTE refused the lasso (${sdkError(res)})` + (canRead ? '.' : `; also, ${NO_PERMISSION}`);
+    if (!canRead) return `NOTE refused the lasso (${sdkError(res)}); also, ${NO_PERMISSION}`;
+    const r = await lassoRescue('selectAll');
+    if (r === ASKED) return ASKED;
+    if (r) return r;
+    res = await PluginCommAPI.lassoElements(rect);
+    if (!res?.success || res.result === false) return `NOTE refused the lasso (${sdkError(res)}). ${OFFPAGE_HINT}`;
   }
   const show: any = await PluginCommAPI.setLassoBoxState(0);
   if (show && !show.success) log('select all: could not show the box', show);
   return null;
 }
 
-/**
- * Delete the handwriting (strokes and shapes) on the current page, keeping pictures and text boxes.
- * Uses the lasso like Select All, so it needs no permission to read the note file.
- * Returns null when done, or why not.
- */
+/** Erase All (undoable): NOTE's lasso selects the whole page and deletes it; NOTE's undo works. */
 async function eraseAll(): Promise<string | null> {
   eraseAllRoute = '';
-  const here = await currentPage();
-  if (here && (getSettings().eraseBackup ?? 'off') !== 'off') {
-    const why = await backUpPage(here);
-    if (why) return `the backup failed (${why}), so nothing was erased`;
-  }
-  // "Undoable" (default): select the whole page and use the lasso's delete, which NOTE records in
-  // its undo history. With pictures or text boxes on the page, only the handwriting is deleted, by
-  // number, which can't be undone.
-  if (getSettings().eraseAllMode !== 'direct') return eraseAllByLasso();
-  // "Direct": read the page and delete its strokes by number. No selection flashes on screen, but
-  // NOTE's undo can't bring them back.
-  const cur = await currentPage();
-  if (!cur) return pageError;
-  if (await ensureRead()) {
-    const res: any = await PluginFileAPI.getElements(cur.page, cur.path);
-    if (res?.success && Array.isArray(res.result)) {
-      const nums = (res.result as any[])
-        .map(e => e?.numInPage) // everything, like NOTE's own erase page
-        .filter((n): n is number => typeof n === 'number' && n >= 0);
-      if (nums.length === 0) return 'Nothing on this page to erase.';
-      await ensureWrite();
-      const del: any = await PluginCommAPI.deletePageElements(nums, cur.page);
-      log('erase all', nums.length, del);
-      if (del?.success && del.result !== false) {
-        eraseAllRoute = 'directly (not undoable)';
-        return null;
-      }
-      eraseAllRoute = `with the lasso (direct delete refused: ${sdkError(del)})`;
-    } else {
-      eraseAllRoute = `with the lasso (reading the page failed: ${sdkError(res)})`;
-    }
-  } else {
-    eraseAllRoute = 'with the lasso (no read permission)';
-  }
   return eraseAllByLasso();
 }
+
+/**
+ * Clear page: every item on the page deleted by number, including hidden and off-page ones, with
+ * no selection on screen. Kept in memory first, for Restore page. NOTE's undo can't bring it back.
+ */
+async function clearPage(): Promise<string | null> {
+  const cur = await currentPage();
+  if (!cur) return pageError;
+  if (!(await ensureRead())) return NO_PERMISSION;
+  const why = await backUpPage(cur);
+  if (why) return `the backup failed (${why}), so nothing was cleared`;
+  const els = memoryBackups.get(pageKey(cur)) ?? [];
+  const nums = els.map(e => e?.numInPage).filter((n): n is number => typeof n === 'number' && n >= 0);
+  if (nums.length === 0) {
+    memoryBackups.delete(pageKey(cur));
+    return 'Nothing on this page to clear.';
+  }
+  await ensureWrite();
+  const del: any = await PluginCommAPI.deletePageElements(nums, cur.page);
+  log('clear page', nums.length, del);
+  if (!del?.success || del.result === false) return `NOTE refused the delete (${sdkError(del)})`;
+  return null;
+}
+
 /** How the last Erase All went about it, for Diagnostics. */
 let eraseAllRoute = '';
 
@@ -1040,10 +1188,17 @@ async function eraseAllByLasso(): Promise<string | null> {
   await Toolbar.setPen(LASSO.type, LASSO.width, LASSO.color);
   try {
     const rect = { left: 0, top: 0, right: Math.max(1, screen.width), bottom: Math.max(1, screen.height) };
-    const sel: any = await PluginCommAPI.lassoElements(rect);
-    if (!sel?.success || sel.result === false) return `NOTE refused the lasso (${sdkError(sel)}).`;
-    // "Undoable, hidden": hide the selection box at once, to shorten the flash.
-    if (getSettings().eraseAllMode === 'hidden') await PluginCommAPI.setLassoBoxState(1);
+    let sel: any = await PluginCommAPI.lassoElements(rect);
+    if (!sel?.success || sel.result === false) {
+      const r = await lassoRescue('eraseAll');
+      if (r === ASKED) return ASKED;
+      if (r) return r;
+      sel = await PluginCommAPI.lassoElements(rect);
+      if (!sel?.success || sel.result === false) return `NOTE refused the lasso (${sdkError(sel)}). ${OFFPAGE_HINT}`;
+    }
+    // Hide the selection box and the selected strokes ("for custom toolbars"), so nothing flashes.
+    const hide: any = await PluginCommAPI.setLassoBoxState(3);
+    const hidden = !!hide?.success && hide.result !== false;
     const res: any = await PluginCommAPI.getLassoElementTypeCounts();
     const counts = res?.success ? res.result : null;
     const total = counts ? Object.values(counts).reduce<number>((a, v) => a + (typeof v === 'number' ? v : 0), 0) : 0;
@@ -1054,7 +1209,7 @@ async function eraseAllByLasso(): Promise<string | null> {
     // Everything selected, deleted the way NOTE's lasso deletes: NOTE's undo brings it back.
     const del: any = await PluginCommAPI.deleteLassoElements();
     if (!del?.success || del.result === false) throw new Error(`delete refused: ${sdkError(del)}`);
-    eraseAllRoute = getSettings().eraseAllMode === 'hidden' ? 'with the hidden lasso (undoable)' : 'with the lasso (undoable)';
+    eraseAllRoute = `with the lasso (undoable; box ${hidden ? 'hidden' : `not hidden: ${sdkError(hide)}`})`;
     return null;
   } catch (e) {
     return String(e instanceof Error ? e.message : e);
@@ -1064,6 +1219,9 @@ async function eraseAllByLasso(): Promise<string | null> {
 }
 
 async function onButton(button: ButtonId): Promise<void> {
+  if (textBoxPending() && !(button.startsWith('custom') && customOf(button as CustomId)?.action === 'textBox')) {
+    void movedOnFromTextBox();
+  }
   if (button === 'settingsHold') {
     // A 3 s finger hold on the toolbar: open Settings (never closes it).
     closeMenu();
@@ -1116,6 +1274,11 @@ async function onMenuOption(id: string): Promise<void> {
     closeMenu();
     return;
   }
+  if (id === 'keepOpen') {
+    updateSettings({ penKeepOpen: !getSettings().penKeepOpen });
+    showPenMenu();
+    return;
+  }
   if (id.startsWith('type:') || id.startsWith('size:') || id.startsWith('color:')) {
     const p = { ...pen() };
     const v = Number(id.split(':')[1]);
@@ -1161,6 +1324,7 @@ async function onMenuOption(id: string): Promise<void> {
       } catch (e) {
         why = `it failed: ${String(e)}`;
       }
+      if (why === ASKED) return;
       actionDiag.selectAll = why ?? 'selected the page';
       if (why) {
         lassoNote = why.startsWith('Nothing') ? why : `Select All didn't work: ${why}`;
@@ -1177,8 +1341,62 @@ async function onMenuOption(id: string): Promise<void> {
       await selectTool('eraser');
       return;
     case 'eraseAll':
-      await showEraseConfirm();
+      showEraseConfirm(false);
       return;
+    case 'clearPage':
+      showEraseConfirm(true);
+      return;
+    case 'clearPageYes': {
+      closeMenu();
+      let why: string | null;
+      try {
+        why = await clearPage();
+      } catch (e) {
+        why = `it failed: ${String(e)}`;
+      }
+      actionDiag.eraseAll = `Clear page: ${why ?? 'cleared the page (kept in memory)'}`;
+      if (why) {
+        eraserNote = why.startsWith('Nothing') ? why : `Clear page didn't work: ${why}`;
+        showEraserMenu();
+      }
+      return;
+    }
+    case 'fixOffPage': {
+      closeMenu();
+      let msg: string;
+      try {
+        msg = await fixOffPage();
+      } catch (e) {
+        msg = `It didn't work: ${String(e)}`;
+      }
+      if (msg === ASKED) return;
+      lassoNote = msg;
+      showLassoMenu();
+      return;
+    }
+    case 'shrinkNo':
+      shrinkAsk = null;
+      closeMenu();
+      return;
+    case 'shrinkYes': {
+      closeMenu();
+      const ask = shrinkAsk;
+      shrinkAsk = null;
+      if (!ask) return;
+      const why = await shrinkOnto(ask.cur, ask.scan, ask.list).catch(e => String(e));
+      actionDiag.offPage += why ? ` | shrink failed: ${why}` : ' | shrunk to fit';
+      if (why) {
+        lassoNote = `Shrinking didn't work: ${why}`;
+        showLassoMenu();
+        return;
+      }
+      if (ask.then) await onMenuOption(ask.then === 'selectAll' ? 'selectAll' : 'eraseAllYes');
+      else {
+        lassoNote = 'Shrunk to fit the page.';
+        showLassoMenu();
+      }
+      return;
+    }
     case 'restorePage': {
       closeMenu();
       let why: string | null;
@@ -1201,6 +1419,7 @@ async function onMenuOption(id: string): Promise<void> {
       } catch (e) {
         why = `it failed: ${String(e)}`;
       }
+      if (why === ASKED) return;
       actionDiag.eraseAll = (why ?? 'erased the page') + (eraseAllRoute ? `, ${eraseAllRoute}` : '');
       if (!why) await clearLassoBox();
       if (why) {

@@ -2,14 +2,15 @@
   "name": "FloatingToolbar",
   "desc": "A floating Pen / Lasso / Eraser / Settings toolbar for Supernote notes.",
   "iconPath": "assets/icon.png",
-  "versionName": "0.5.30",
-  "versionCode": "60",
+  "versionName": "0.5.34",
+  "versionCode": "64",
   "pluginID": "ftbar7k2q9xw4m1c",
   "pluginKey": "FloatingToolbar",
   "jsMainPath": "index",
   "author": "FloatingToolbar",
   "uses-permissions": [
     "plugin.permission.FILE:READ",
-    "plugin.permission.FILE:WRITE"
+    "plugin.permission.FILE:WRITE",
+    "plugin.permission.INTERNET"
   ]
 }

@@ -32,8 +32,6 @@ export interface Settings {
   fourFingerToggle: boolean;
   moveMode: 'drag' | 'longPress' | 'locked'; // how a finger moves the toolbar
   hideDuringSettings: boolean; // hide the toolbar while this Settings screen is open
-  eraseAllMode: 'undoable' | 'hidden' | 'direct'; // Erase All: the lasso (undoable), the lasso hidden, or by number
-  eraseBackup: 'off' | 'memory' | 'file'; // keep a copy of the page before Erase All, for Restore page
   x: number; // -1 = default spot
   y: number;
   lastPen: PenState | null;
@@ -67,13 +65,18 @@ export interface Settings {
   /** User design: per number of buttons ('3'..'7'), [x, y] for each button (Pen, Lasso, Eraser, Settings, customs), in button steps. */
   userDesign: Record<string, [number, number][]>;
   userMagnet: boolean; // User design editor: buttons click into place touching another, 16 directions
+  /** User design: one place for each of the 7 buttons by name (P, L, E, S, 1, 2, 3), in button steps. */
+  userLayout: Record<string, [number, number]>;
+  penKeepOpen: boolean; // the pen panel stays open while writing
+  magFingerMove: boolean; // MagWrite: a finger dragged anywhere on the box moves it
+  githubToken: string; // Test menu > Send to Claude: the user's GitHub token (only on the tablet)
 }
 
 /** What a custom button does when tapped. */
 export type CustomAction =
   | 'eraser' | 'favorite'
-  | 'prevPage' | 'nextPage' | 'firstPage' | 'lastPage' | 'backPage' | 'insertPage' | 'insert' | 'magwrite'
-  | 'rotate';
+  | 'prevPage' | 'nextPage' | 'firstPage' | 'lastPage' | 'backPage' | 'insertPage' | 'insert' | 'textBox' | 'magwrite'
+  | 'rotate' | 'eraseAll' | 'clearPage';
 
 export interface CustomButton {
   enabled: boolean;
@@ -136,8 +139,6 @@ export const DEFAULTS: Settings = {
   fourFingerToggle: false,
   moveMode: 'drag',
   hideDuringSettings: false,
-  eraseAllMode: 'undoable',
-  eraseBackup: 'off',
   x: -1,
   y: -1,
   lastPen: null,
@@ -168,7 +169,25 @@ export const DEFAULTS: Settings = {
   customButtons: [{ ...DEFAULT_CUSTOM }, { ...DEFAULT_CUSTOM }, { ...DEFAULT_CUSTOM }],
   userDesign: {},
   userMagnet: true,
+  userLayout: {},
+  penKeepOpen: false,
+  magFingerMove: true,
+  githubToken: '',
 };
+
+/** The User design's button names, in Line order for Reset. */
+export const USER_IDS = ['1', 'P', 'L', 'E', 'S', '2', '3'] as const;
+
+/** The User design for all 7 buttons: the saved one, else from an older per-count design, else a Line. */
+export function userLayoutOf(s: Settings): Record<string, [number, number]> {
+  const out: Record<string, [number, number]> = {};
+  const saved = s.userLayout ?? {};
+  USER_IDS.forEach((id, i) => {
+    const p = saved[id];
+    out[id] = Array.isArray(p) && p.length === 2 ? [p[0], p[1]] : [i, 0];
+  });
+  return out;
+}
 
 let current: Settings = { ...DEFAULTS };
 const listeners = new Set<(s: Settings) => void>();
@@ -204,6 +223,25 @@ export async function loadSettings(): Promise<Settings> {
       if (current.shapeChoice !== 'auto' && !(current.shapeChoice in SHAPE_FAMILIES)) current.shapeChoice = 'auto';
       const cb = Array.isArray(current.customButtons) ? current.customButtons : [];
       current.customButtons = [0, 1, 2].map(i => migrateCustom({ ...DEFAULT_CUSTOM, ...(cb[i] ?? {}) }, current.favorites));
+      // Before 0.5.31 the User design was kept per number of buttons: take the largest one.
+      if (!saved.userLayout && saved.userDesign && typeof saved.userDesign === 'object') {
+        const keys = Object.keys(saved.userDesign).filter(k => Array.isArray(saved.userDesign[k])).sort();
+        const k = keys[keys.length - 1];
+        if (k) {
+          const pts: [number, number][] = saved.userDesign[k];
+          // That design was in the order Pen, Lasso, Eraser, then Settings and custom buttons in use.
+          const order = ['P', 'L', 'E', ...(current.showSettingsButton ? ['S'] : []), '1', '2', '3'];
+          const lay: Record<string, [number, number]> = {};
+          pts.forEach((p, i) => {
+            if (order[i]) lay[order[i]] = p;
+          });
+          // The rest go in a row under it.
+          const maxY = Math.max(...pts.map(p => p[1])) + 1.5;
+          let x = Math.min(...pts.map(p => p[0]));
+          for (const id of USER_IDS) if (!lay[id]) lay[id] = [x++, maxY];
+          current.userLayout = lay;
+        }
+      }
       void strokesUnderToolbar;
       void activeFavorite;
     }

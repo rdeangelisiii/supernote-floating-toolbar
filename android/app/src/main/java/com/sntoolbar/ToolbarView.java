@@ -202,6 +202,291 @@ final class ToolbarView extends View {
         invalidate();
     }
 
+    /** Screen edges the toolbar is near (left, top, right, bottom): the tab keeps away from them. */
+    private boolean[] tabEdges = new boolean[4];
+
+    void setTabEdges(boolean left, boolean top, boolean right, boolean bottom) {
+        boolean[] e = {left, top, right, bottom};
+        if (java.util.Arrays.equals(e, tabEdges)) return;
+        tabEdges = e;
+        if (tabKind == TAB_SIDE) {
+            relayout();
+            requestLayout();
+            invalidate();
+        }
+    }
+
+    /** Whether direction (ux, uy) points at a screen edge the toolbar is near. */
+    private boolean towardEdge(float ux, float uy) {
+        return (ux < -0.5f && tabEdges[0]) || (uy < -0.5f && tabEdges[1]) || (ux > 0.5f && tabEdges[2]) || (uy > 0.5f && tabEdges[3]);
+    }
+
+    /** How much (ux, uy) faces the middle of the screen (tabDirX/Y point there). */
+    private float facing(float ux, float uy) {
+        float l = (float) Math.hypot(tabDirX, tabDirY);
+        return l == 0 ? 0 : (ux * tabDirX + uy * tabDirY) / l;
+    }
+
+    /** {ux, uy, v0}: the tab points along u from the outline, on the line v0 across. */
+    private static float[] tabAt(float px, float py, float ux, float uy) {
+        float l = (float) Math.hypot(ux, uy);
+        ux /= l;
+        uy /= l;
+        return new float[]{ux, uy, -px * uy + py * ux};
+    }
+
+    /**
+     * Where the pull tab goes away from the top edge, by the shape (null: centred on the long side
+     * facing the middle, as for a Line or an even Block):
+     * - Full corner, L and J: in the inside corner of the bend (between the two middle buttons
+     *   for an even Full corner).
+     * - Diamonds with a tail: beside the tail's first button, facing the middle (on the longer
+     *   tail; with tails of the same length, the one toward the middle).
+     * - Other Diamonds, odd Blocks: in the open spot where the next button would go.
+     * - Tetris: the next spot in the shorter row.
+     * - User design: nearly straight, the long side; otherwise the snuggest gap touching two or
+     *   more buttons.
+     * A spot that points at a screen edge the toolbar is near is skipped for the next best one.
+     */
+    private float[] tabSpot(PointF[] c, java.util.List<int[]> lk, int fam, float step, float s) {
+        int n = c.length;
+        if (n < 2) return null;
+        if (fam == FAM_LINE || (fam == FAM_BLOCK && n % 2 == 0)) return null;
+        if (fam == FAM_CORNER || fam == FAM_L || fam == FAM_J) {
+            // The bend: the button(s) farthest from the line between the two ends.
+            PointF a = c[0], b = c[n - 1];
+            float lx = b.x - a.x, ly = b.y - a.y, ll = (float) Math.hypot(lx, ly);
+            if (ll == 0) return null;
+            float best = -1;
+            for (PointF p : c) best = Math.max(best, Math.abs((p.x - a.x) * ly - (p.y - a.y) * lx) / ll);
+            float sx = 0, sy = 0;
+            int k = 0;
+            for (PointF p : c) {
+                if (Math.abs((p.x - a.x) * ly - (p.y - a.y) * lx) / ll > best - step * 0.1f) { sx += p.x; sy += p.y; k++; }
+            }
+            sx /= k;
+            sy /= k;
+            float ux = (a.x + b.x) / 2 - sx, uy = (a.y + b.y) / 2 - sy;
+            if (Math.hypot(ux, uy) < 1e-3) return null;
+            float[] t = tabAt(sx, sy, ux, uy);
+            return towardEdge(t[0], t[1]) ? null : t;
+        }
+        if (fam == FAM_USER) return userGap(c, step);
+        if (fam == FAM_TETRIS) return tetrisSpot(c, step);
+        if (fam == FAM_DIAMOND || fam == FAM_WIDE) {
+            float[] t = tailSpot(c, lk);
+            if (t != null) return t;
+        }
+        return nextSpot(c, fam, step, s);
+    }
+
+    /** Links plus the outline polygon's edges: which buttons are joined. */
+    private int[] degrees(PointF[] c, java.util.List<int[]> lk, java.util.List<int[]> edges) {
+        int[] deg = new int[c.length];
+        edges.addAll(lk);
+        for (int i = 0; i < polyCount && polyCount > 2; i++) edges.add(new int[]{i, (i + 1) % polyCount});
+        for (int[] e : edges) { deg[e[0]]++; deg[e[1]]++; }
+        return deg;
+    }
+
+    /** Beside a tail's first button (the one joined to the body), facing the middle. */
+    private float[] tailSpot(PointF[] c, java.util.List<int[]> lk) {
+        java.util.List<int[]> edges = new java.util.ArrayList<>();
+        int[] deg = degrees(c, lk, edges);
+        float[] best = null;
+        int bestLen = 0;
+        float bestFace = -9;
+        for (int end = 0; end < c.length; end++) {
+            if (deg[end] != 1) continue;
+            // Walk from the tail's end toward the body: the last button before it is the first.
+            int prev = -1, cur = end, len = 0, first = end, body = -1;
+            while (true) {
+                int next = -1;
+                for (int[] e : edges) {
+                    int o = e[0] == cur ? e[1] : e[1] == cur ? e[0] : -1;
+                    if (o >= 0 && o != prev) { next = o; break; }
+                }
+                len++;
+                if (next < 0) break;
+                if (deg[next] > 2 || next < polyCount) { first = cur; body = next; break; }
+                prev = cur;
+                cur = next;
+                if (len > c.length) break;
+            }
+            if (body < 0) continue;
+            float tx = c[first].x - c[body].x, ty = c[first].y - c[body].y;
+            float px = -ty, py = tx;
+            // Beside it: the side facing the middle (or the other side, away from a near edge).
+            float f = facing(px, py);
+            if (f < 0 || (f == 0 && towardEdge(px, py))) { px = -px; py = -py; }
+            if (towardEdge(px, py)) { px = -px; py = -py; }
+            float face = facing(c[first].x - c[body].x, c[first].y - c[body].y); // the tail toward the middle
+            if (len > bestLen || (len == bestLen && face > bestFace)) {
+                bestLen = len;
+                bestFace = face;
+                best = tabAt(c[first].x, c[first].y, px, py);
+            }
+        }
+        return best;
+    }
+
+    /** The open spot where the next button would go: the shape laid out with one more button. */
+    private float[] nextSpot(PointF[] c, int fam, float step, float s) {
+        Custom[] saved = customs;
+        int savedPoly = polyCount;
+        PointF[] more;
+        try {
+            Custom extra = new Custom();
+            extra.id = "custom9";
+            customs = java.util.Arrays.copyOf(customs, customs.length + 1);
+            customs[customs.length - 1] = extra;
+            more = layoutFor(buildOrder(), fam, shape % 4, step, s, new java.util.ArrayList<>(), new java.util.ArrayList<>());
+        } catch (Exception e) {
+            more = null;
+        } finally {
+            customs = saved;
+            polyCount = savedPoly;
+        }
+        if (more == null || more.length != c.length + 1) return null;
+        // Line the two layouts up on the Pen, then take the new place farthest from every button.
+        int pi = 0;
+        for (int i = 0; i < order.length; i++) if (PEN.equals(order[i])) pi = i;
+        String[] names2 = buildOrderWith("custom9");
+        int pj = java.util.Arrays.asList(names2).indexOf(PEN);
+        if (pj < 0 || pj >= more.length) return null;
+        float ox = c[pi].x - more[pj].x, oy = c[pi].y - more[pj].y;
+        java.util.List<float[]> spots = new java.util.ArrayList<>();
+        for (PointF q : more) {
+            float qx = q.x + ox, qy = q.y + oy, near = Float.MAX_VALUE;
+            for (PointF p : c) near = (float) Math.min(near, Math.hypot(p.x - qx, p.y - qy));
+            if (near > step * 0.8f) spots.add(new float[]{qx, qy, near});
+        }
+        spots.sort((a, b) -> Float.compare(b[2], a[2]));
+        for (float[] sp : spots) {
+            float[] t = intoSpot(c, sp[0], sp[1], step);
+            if (t != null && !towardEdge(t[0], t[1])) return t;
+        }
+        // The spot faces an edge: the same spot mirrored to the other side of the shape.
+        for (float[] sp : spots) {
+            float mx = 0, my = 0;
+            for (PointF p : c) { mx += p.x; my += p.y; }
+            mx /= c.length;
+            my /= c.length;
+            float[] t = intoSpot(c, 2 * mx - sp[0], 2 * my - sp[1], step);
+            if (t != null && !towardEdge(t[0], t[1])) return t;
+        }
+        return null;
+    }
+
+    /** buildOrder() as if a custom button with this id were also on. */
+    private String[] buildOrderWith(String id) {
+        Custom[] saved = customs;
+        Custom extra = new Custom();
+        extra.id = id;
+        customs = java.util.Arrays.copyOf(customs, customs.length + 1);
+        customs[customs.length - 1] = extra;
+        try {
+            return buildOrder();
+        } finally {
+            customs = saved;
+        }
+    }
+
+    /** The tab pointing into a spot from the buttons it touches (null: it touches none). */
+    private static float[] intoSpot(PointF[] c, float sx, float sy, float step) {
+        float mx = 0, my = 0;
+        int k = 0;
+        for (PointF p : c) {
+            if (Math.hypot(p.x - sx, p.y - sy) < step * 1.25f) { mx += p.x; my += p.y; k++; }
+        }
+        if (k == 0) return null;
+        mx /= k;
+        my /= k;
+        if (Math.hypot(sx - mx, sy - my) < 1e-3) return null;
+        return tabAt(sx, sy, sx - mx, sy - my);
+    }
+
+    /** Tetris: the next place in the shorter row (at the end facing the middle, if there's a choice). */
+    private float[] tetrisSpot(PointF[] c, float step) {
+        int turn = shape % 4;
+        boolean rowsAcross = turn % 2 == 0; // rows run left-right
+        // Group the buttons into rows.
+        java.util.List<java.util.List<PointF>> rows = new java.util.ArrayList<>();
+        for (PointF p : c) {
+            float key = rowsAcross ? p.y : p.x;
+            java.util.List<PointF> row = null;
+            for (java.util.List<PointF> r : rows) {
+                PointF q = r.get(0);
+                if (Math.abs((rowsAcross ? q.y : q.x) - key) < step * 0.3f) row = r;
+            }
+            if (row == null) { row = new java.util.ArrayList<>(); rows.add(row); }
+            row.add(p);
+        }
+        rows.sort((a, b) -> a.size() - b.size());
+        float ax = rowsAcross ? 1 : 0, ay = rowsAcross ? 0 : 1; // along the rows
+        for (java.util.List<PointF> row : rows) {
+            float lo = Float.MAX_VALUE, hi = -Float.MAX_VALUE;
+            PointF loP = null, hiP = null;
+            for (PointF p : row) {
+                float a = p.x * ax + p.y * ay;
+                if (a < lo) { lo = a; loP = p; }
+                if (a > hi) { hi = a; hiP = p; }
+            }
+            float[][] ends = {{hiP.x + ax * step, hiP.y + ay * step}, {loP.x - ax * step, loP.y - ay * step}};
+            // The end facing the middle first.
+            if (facing(-ax, -ay) > facing(ax, ay)) { float[] t = ends[0]; ends[0] = ends[1]; ends[1] = t; }
+            for (float[] e : ends) {
+                boolean free = true;
+                for (PointF p : c) if (Math.hypot(p.x - e[0], p.y - e[1]) < step * 0.95f) free = false;
+                if (!free) continue;
+                float[] t = intoSpot(c, e[0], e[1], step);
+                if (t != null && !towardEdge(t[0], t[1])) return t;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * User design: nearly straight, null (the long side); otherwise the snuggest gap, touching the
+     * most buttons (at least two), facing the middle, away from a near edge.
+     */
+    private float[] userGap(PointF[] c, float step) {
+        // Straight: every button close to the line through the two farthest apart.
+        PointF a = c[0], b = c[0];
+        float far = -1;
+        for (PointF p : c) for (PointF q : c) {
+            float dd = (float) Math.hypot(p.x - q.x, p.y - q.y);
+            if (dd > far) { far = dd; a = p; b = q; }
+        }
+        if (far > 0) {
+            float lx = b.x - a.x, ly = b.y - a.y;
+            boolean straight = true;
+            for (PointF p : c) if (Math.abs((p.x - a.x) * ly - (p.y - a.y) * lx) / far > step * 0.35f) straight = false;
+            if (straight) return null;
+        }
+        float[] best = null;
+        float bestScore = -Float.MAX_VALUE;
+        for (PointF o : c) {
+            for (int k = 0; k < 16; k++) {
+                double ang = k * Math.PI / 8;
+                float sx = o.x + step * (float) Math.cos(ang), sy = o.y + step * (float) Math.sin(ang);
+                int touch = 0;
+                boolean free = true;
+                for (PointF p : c) {
+                    double dd = Math.hypot(p.x - sx, p.y - sy);
+                    if (dd < step * 0.98f) free = false;
+                    if (dd < step * 1.1f) touch++;
+                }
+                if (!free || touch < 2) continue;
+                float[] t = intoSpot(c, sx, sy, step);
+                if (t == null || towardEdge(t[0], t[1])) continue;
+                float score = touch * 10 + facing(t[0], t[1]);
+                if (score > bestScore) { bestScore = score; best = t; }
+            }
+        }
+        return best;
+    }
+
     /** The middle of the buttons' box, in view coordinates (to keep the toolbar still when the tab moves). */
     float buttonsCenterX() {
         float a = Float.MAX_VALUE, b = -Float.MAX_VALUE;
@@ -292,14 +577,15 @@ final class ToolbarView extends View {
     }
 
     // ---------------------------------------------------------------- user design
-    // The user's own arrangement for each number of buttons (3 to 7), from Settings > Shapes >
-    // User design: one x, y per button in the order Pen, Lasso, Eraser, Settings, custom buttons,
-    // in units of the distance between touching buttons. Buttons that touch share one outline;
-    // separate ones get their own; all of them move together as one toolbar.
+    // The user's own arrangement, from Settings > Shapes > User design: one place for each of the 7
+    // buttons by name (P, L, E, S, 1, 2, 3), in units of the distance between touching buttons. Only
+    // the buttons turned on show, each at its own place (gaps allowed). Buttons that touch share one
+    // outline; separate ones get their own; all of them move together as one toolbar.
 
-    private final java.util.Map<Integer, float[][]> userDesign = new java.util.HashMap<>();
+    private static final String[] USER_IDS = {"1", "P", "L", "E", "S", "2", "3"}; // Line order (the default)
+    private final java.util.Map<String, float[]> userDesign = new java.util.HashMap<>();
 
-    /** {"3": [[x, y], ...], ...} */
+    /** {"P": [x, y], "L": [x, y], ...} */
     void setUserDesign(String json) {
         userDesign.clear();
         try {
@@ -307,14 +593,8 @@ final class ToolbarView extends View {
             java.util.Iterator<String> keys = o.keys();
             while (keys.hasNext()) {
                 String k = keys.next();
-                org.json.JSONArray a = o.getJSONArray(k);
-                float[][] pos = new float[a.length()][2];
-                for (int i = 0; i < a.length(); i++) {
-                    org.json.JSONArray p = a.getJSONArray(i);
-                    pos[i][0] = (float) p.getDouble(0);
-                    pos[i][1] = (float) p.getDouble(1);
-                }
-                userDesign.put(Integer.parseInt(k), pos);
+                org.json.JSONArray p = o.optJSONArray(k);
+                if (p != null && p.length() == 2) userDesign.put(k, new float[]{(float) p.getDouble(0), (float) p.getDouble(1)});
             }
         } catch (Exception ignored) {
         }
@@ -323,6 +603,15 @@ final class ToolbarView extends View {
             requestLayout();
             invalidate();
         }
+    }
+
+    /** A button's name in the User design: P, L, E, S, or the custom button's number. */
+    private String userKey(String id) {
+        if (PEN.equals(id)) return "P";
+        if (LASSO.equals(id)) return "L";
+        if (ERASER.equals(id)) return "E";
+        if (SETTINGS.equals(id)) return "S";
+        return id.startsWith("custom") ? id.substring(6) : id;
     }
 
     private Custom custom(String id) {
@@ -527,11 +816,20 @@ final class ToolbarView extends View {
         hullR = d / 2 + pad;
         float step = d + 4 * dp * s; // centre distance of neighbouring buttons
         String[] names = buildOrder();
-        int n = names.length;
         int fam = shape / 4, turn = shape % 4;
-        java.util.List<PointF> pts = new java.util.ArrayList<>();
         java.util.List<String> nm = new java.util.ArrayList<>();
         java.util.List<int[]> lk = new java.util.ArrayList<>();
+        PointF[] c = layoutFor(names, fam, turn, step, s, nm, lk);
+        order = nm.toArray(new String[0]);
+        links = lk.toArray(new int[0][]);
+        finishLayout(c, lk, fam, step, s);
+    }
+
+    /** The button centres for names in a shape (before placing them in the view); sets polyCount. */
+    private PointF[] layoutFor(String[] names, int fam, int turn, float step, float s,
+                               java.util.List<String> nm, java.util.List<int[]> lk) {
+        int n = names.length;
+        java.util.List<PointF> pts = new java.util.ArrayList<>();
         polyCount = 0;
         if (fam == FAM_DIAMOND || fam == FAM_WIDE) {
             layoutDiamond(names, fam == FAM_WIDE, step, s, pts, nm, lk);
@@ -543,11 +841,11 @@ final class ToolbarView extends View {
             layoutTetris(names, step, pts, nm);
             neighbourLinks(pts, step, lk);
         } else if (fam == FAM_USER) {
-            String[] all = coreFirst();
-            float[][] pos = userDesign.get(n);
-            for (int i = 0; i < n; i++) {
-                boolean has = pos != null && i < pos.length;
-                add(pts, nm, all[i], (has ? pos[i][0] : i) * step, (has ? pos[i][1] : 0) * step);
+            for (String id : coreFirst()) {
+                String key = userKey(id);
+                float[] p = userDesign.get(key);
+                if (p == null) p = new float[]{java.util.Arrays.asList(USER_IDS).indexOf(key), 0};
+                add(pts, nm, id, p[0] * step, p[1] * step);
             }
             neighbourLinks(pts, step, lk);
         } else {
@@ -568,9 +866,10 @@ final class ToolbarView extends View {
                 for (int r = 0; r < turn; r++) p.set(-p.y, p.x); // a quarter turn clockwise
             }
         }
-        PointF[] c = pts.toArray(new PointF[0]);
-        order = nm.toArray(new String[0]);
-        links = lk.toArray(new int[0][]);
+        return pts.toArray(new PointF[0]);
+    }
+
+    private void finishLayout(PointF[] c, java.util.List<int[]> lk, int fam, float step, float s) {
         float minX = Float.MAX_VALUE, minY = Float.MAX_VALUE, maxX = -Float.MAX_VALUE, maxY = -Float.MAX_VALUE;
         for (PointF p : c) {
             minX = Math.min(minX, p.x); maxX = Math.max(maxX, p.x);
@@ -583,6 +882,7 @@ final class ToolbarView extends View {
         if (tabShown) {
             // Direction the tab points (ux, uy) and where across it sits (v0).
             float ux = 0, uy = 1, v0;
+            float[] spot;
             float cx = (minX + maxX) / 2, cy = (minY + maxY) / 2;
             if (tabKind == TAB_CORNER) {
                 float k = (float) Math.sqrt(0.5);
@@ -592,6 +892,11 @@ final class ToolbarView extends View {
                 PointF deep = c[0];
                 for (PointF p : c) if (p.x * ux + p.y * uy < deep.x * ux + deep.y * uy) deep = p;
                 v0 = -deep.x * uy + deep.y * ux;
+            } else if (tabKind == TAB_SIDE && (spot = tabSpot(c, lk, fam, step, s)) != null) {
+                // An open spot, the inside of a bend, or beside a tail: spot = {ux, uy, v0}.
+                ux = spot[0];
+                uy = spot[1];
+                v0 = spot[2];
             } else if (tabKind == TAB_SIDE) {
                 float w = maxX - minX, h = maxY - minY;
                 boolean vertical; // the tab goes above or below

@@ -49,6 +49,8 @@ interface NativeToolbar {
   testRaw(lines: string[]): void;
   testPadClear(): void;
   testRecordState(): Promise<number>;
+  /** Send to Claude: upload the report (+ recent system log) and a recording to the test repository. */
+  sendToGitHub(token: string, report: string, recordingPath: string): Promise<string>;
   /** Capture: start/stop the screen-wide input monitor; waitForDouble delays single clicks. */
   captureConfig(on: boolean, enabled: string): void;
   captureStats(): Promise<string>;
@@ -70,12 +72,18 @@ interface NativeToolbar {
   pdfPageCount(path: string): Promise<number>;
   renderPdfPage(path: string, page: number, dst: string, maxW: number, maxH: number): Promise<string>;
   readTextFile(path: string): Promise<string>;
+  /** Text split into parts that each fit a box of widthPx x heightPx (NOTE's font and size). */
+  splitText(text: string, fontPath: string, sizePx: number, widthPx: number, heightPx: number, maxParts: number): Promise<string[]>;
+  /** Test: files under these folders (name, size, time), one per line. */
+  listFolders(dirs: string[], maxLines: number): Promise<string>;
+  /** The clipboard's text ("" when empty). */
+  readClipboard(): Promise<string>;
   /** Insert's page chooser (events: onPickerEvent). */
-  pickerOpen(title: string, count: number, start: number): void;
+  pickerOpen(title: string, count: number, start: number, isNote: boolean): void;
   pickerSetPicture(page: number, path: string): void;
   pickerClose(): void;
-  /** The pen MagWrite's box draws with (width in mm, NOTE color code). */
-  magSetPen(mm: number, color: number): void;
+  /** The pen MagWrite's box draws with (width in mm, NOTE color code, marker look); fingerMove: a finger drag moves the box. */
+  magSetPen(mm: number, color: number, marker: boolean, fingerMove: boolean): void;
   /** The tool the box follows. */
   magSetTool(tool: 'pen' | 'erase' | 'region' | 'lasso'): void;
   /** Whether Capture's input monitor is running. */
@@ -109,10 +117,11 @@ export type MagEvent =
   | { kind: 'lasso'; points: number[] }
   | { kind: 'outside' }
   | { kind: 'moved' }
+  | { kind: 'pen'; near: boolean }
   | { kind: 'closed'; why: string };
 
 /** Insert's page chooser: show a page, insert one, or cancel. */
-export function onPickerEvent(cb: (e: { kind: 'page' | 'pick' | 'cancel'; page: number }) => void) {
+export function onPickerEvent(cb: (e: { kind: 'page' | 'pick' | 'pickInk' | 'cancel'; page: number }) => void) {
   return emitter.addListener('pkEvent', cb);
 }
 
@@ -159,7 +168,7 @@ export function onVisible(cb: (e: { visible: boolean; pkg: string; activity: str
 }
 
 export interface HostToolEvent {
-  kind: 'pen' | 'eraser' | 'lasso';
+  kind: 'pen' | 'eraser' | 'lasso' | 'gesture'; // gesture: NOTE's two-finger hold, type 1 start / 0 end
   type?: number;
   size?: number;
   color?: number;
@@ -176,10 +185,13 @@ export type MenuEntry =
   | { type: 'header'; label: string; note?: string }
   | { type: 'close'; id: string }
   | { type: 'note'; label: string }
+  | { type: 'grip' }
   | { type: 'stroke'; mm: number; color: number; minusId: string; plusId: string; taper?: boolean }
   | { type: 'item'; id: string; label: string; checked?: boolean; enabled?: boolean }
   | { type: 'row'; options: { id: string; label: string; checked?: boolean; enabled?: boolean }[] }
   | { type: 'fixed'; key: string } // this panel never shrinks between updates (per key)
+  | { type: 'check'; id: string; label: string; checked: boolean }
+  | { type: 'keepOpen' } // touches outside don't close the panel
   | {
       type: 'favs';
       options: (

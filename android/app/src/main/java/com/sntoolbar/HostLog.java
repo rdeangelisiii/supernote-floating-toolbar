@@ -25,6 +25,8 @@ final class HostLog {
     private static final Pattern ERASER = Pattern.compile("sendEraserInfo\\s+(-?\\d+)");
     private static final Pattern RECOG_ERASER = Pattern.compile("sendRecognitionEraserInfo:\\s*(-?\\d+)");
     private static final Pattern LASSO = Pattern.compile("\\bsendRegionInfo\\b");
+    /** NOTE's two-finger hold (its temporary eraser) starting (true) and ending (false). */
+    private static final Pattern GESTURE = Pattern.compile("eventCallBack\\s+(true|false)");
 
     private static final String[] FOLLOW = {"logcat", "-T", "1", "-v", "brief", "-s", "HandWriteClient:D"};
     private static final String[] RECENT = {"logcat", "-d", "-t", "400", "-v", "brief", "-s", "HandWriteClient:D"};
@@ -56,6 +58,11 @@ final class HostLog {
         m = RECOG_ERASER.matcher(line);
         if (m.find()) {
             listener.onTool("eraser", null, null, null, line);
+            return true;
+        }
+        m = GESTURE.matcher(line);
+        if (m.find()) {
+            listener.onTool("gesture", "true".equals(m.group(1)) ? 1 : 0, null, null, line);
             return true;
         }
         if (LASSO.matcher(line).find()) {

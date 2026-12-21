@@ -51,6 +51,10 @@ final class MagWriteWindow extends View {
         void onMoved();
         /** The box moved or changed size: its screen rect (for the no-ink area). */
         void onRect(Rect r);
+        /** The pen is over the box (hovering or writing), or has left it. */
+        void onPenNear(boolean near);
+        /** The pen is over or dragging the move button: no ink anywhere while it moves the box. */
+        void onMovePen(boolean on);
     }
 
     static final float[] ZOOMS = {1.5f, 2f, 3f, 4f};
@@ -76,7 +80,7 @@ final class MagWriteWindow extends View {
 
     /** Strokes written since the last page picture, in screen pixels (drawn until it refreshes). */
     private final List<float[]> pending = new ArrayList<>();
-    /** Each pending stroke's width (screen px, unzoomed) and color: the pen it was written with. */
+    /** Each pending stroke's pen: {width (screen px, real size), zoom when written, marker 1/0}, and its color. */
     private final List<float[]> pendingPen = new ArrayList<>();
     private final List<Integer> pendingColor = new ArrayList<>();
     /** Each pending stroke's number (1, 2, 3, ... since the box opened). */
@@ -85,6 +89,12 @@ final class MagWriteWindow extends View {
     /** The pen in use: its width on screen in pixels (unzoomed) and its color. */
     private float penPx = 0;
     private int penArgb = 0xFF000000;
+    private boolean penMarker = false;
+    /** A finger dragged anywhere on the page area moves the box (the pen still writes). */
+    private boolean fingerMove = true;
+    /** The magnified page and the strokes written so far, drawn once (redrawn when they change). */
+    private Bitmap cache;
+    private boolean cacheDirty = true;
     private final List<Float> cur = new ArrayList<>(); // the stroke being drawn (screen x, y)
     private boolean drawing = false, erasing = false;
     private int strokeMode = MODE_PEN; // the mode of the stroke being drawn
@@ -179,6 +189,12 @@ final class MagWriteWindow extends View {
         } catch (Exception ignored) {
         }
         attached = false;
+        setPenNear(false);
+        setMovePen(false);
+        if (cache != null) {
+            cache.recycle();
+            cache = null;
+        }
         pending.clear();
         pendingPen.clear();
         pendingColor.clear();
@@ -193,12 +209,21 @@ final class MagWriteWindow extends View {
         invalidate();
     }
 
-    /** The pen in use: width in mm on the page and its color (shown in the box at that width × zoom). */
-    void setPen(float mm, int argb) {
+    /**
+     * The pen in use: its width in mm and color, shown in the box at its real size (the page gets it
+     * shrunk by the zoom). marker: drawn see-through.
+     */
+    void setPen(float mm, int argb, boolean marker) {
         DisplayMetrics m = getResources().getDisplayMetrics();
         penPx = mm > 0 ? mm / 25.4f * m.xdpi : 0;
         penArgb = argb;
+        penMarker = marker;
         invalidate();
+    }
+
+    /** A finger dragged on the page area moves the box. */
+    void setFingerMove(boolean on) {
+        fingerMove = on;
     }
 
     /**
@@ -213,6 +238,7 @@ final class MagWriteWindow extends View {
         this.pageW = pageW > 0 ? pageW : b.getWidth();
         this.pageH = pageH > 0 ? pageH : b.getHeight();
         k = this.pageW / screenW;
+        cacheDirty = true;
         for (int i = pending.size() - 1; i >= 0; i--) {
             if (pendingNo.get(i) <= upTo) {
                 pending.remove(i);
@@ -235,9 +261,24 @@ final class MagWriteWindow extends View {
 
     // ------------------------------------------------------------------ geometry
 
-    /** The content area's centre on screen: the point the magnifier is centred on. */
-    private float ccx() { return lp.x + boxW / 2f; }
-    private float ccy() { return lp.y + (boxH - barH) / 2f; }
+    /*
+     * The part of the screen the box shows: boxW / zoom wide. It moves in proportion to the box, so
+     * with the box against an edge the box shows right up to that edge of the page (in the middle
+     * it's centred under the box).
+     */
+    private float viewW() { return boxW / zoom; }
+    private float viewH() { return (boxH - barH) / zoom; }
+    private float regionLeft() {
+        float span = screenW - boxW;
+        return span > 0 ? lp.x * (screenW - viewW()) / span : lp.x + (boxW - viewW()) / 2f;
+    }
+    private float regionTop() {
+        float span = screenH - boxH;
+        return span > 0 ? lp.y * (screenH - viewH()) / span : lp.y + (boxH - barH - viewH()) / 2f;
+    }
+    /** The centre of the part shown: the point the magnifier is centred on. */
+    private float ccx() { return regionLeft() + viewW() / 2f; }
+    private float ccy() { return regionTop() + viewH() / 2f; }
 
     /** View point in the content -> screen point it magnifies. */
     private float toScreenX(float vx) { return ccx() + (vx - boxW / 2f) / zoom; }
@@ -262,15 +303,27 @@ final class MagWriteWindow extends View {
 
     // ------------------------------------------------------------------ drawing
 
-    @Override
-    protected void onDraw(Canvas c) {
-        c.drawRect(0, 0, boxW, boxH, white);
-        // The magnified page.
-        c.save();
-        c.clipRect(0, 0, boxW, boxH - barH);
+    /** Ink for a stroke: its width (screen px, written at zoom z), color and marker look. */
+    private void inkFor(float px, float z, int argb, boolean marker) {
+        ink.setColor(marker ? (argb & 0x00FFFFFF) | 0x88000000 : argb);
+        ink.setStrokeCap(marker ? Paint.Cap.BUTT : Paint.Cap.ROUND);
+        // Real size as written: the page gets it shrunk by the zoom it was written at.
+        ink.setStrokeWidth(px > 0 ? Math.max(1f, px * zoom / z) : Math.max(1.5f * dp, 0.6f * dp * zoom));
+    }
+
+    /** Draw the magnified page and the strokes written so far into the cache. */
+    private void drawCache() {
+        int w = boxW, h = boxH - barH;
+        if (w <= 0 || h <= 0) return;
+        if (cache == null || cache.getWidth() != w || cache.getHeight() != h) {
+            if (cache != null) cache.recycle();
+            cache = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
+        }
+        Canvas c = new Canvas(cache);
+        c.drawRect(0, 0, w, h, white);
         if (page != null) {
             c.save();
-            c.translate(boxW / 2f, (boxH - barH) / 2f);
+            c.translate(w / 2f, h / 2f);
             c.scale(zoom, zoom);
             c.translate(-ccx(), -ccy());
             float s = screenW / (float) page.getWidth(); // picture pixels -> screen pixels
@@ -278,14 +331,35 @@ final class MagWriteWindow extends View {
             c.drawBitmap(page, 0, 0, bmp);
             c.restore();
         } else {
-            c.drawText("Loading the page…", boxW / 2f, (boxH - barH) / 2f, text);
+            c.drawText("Loading the page…", w / 2f, h / 2f, text);
         }
         for (int i = 0; i < pending.size(); i++) {
             float[] pen = pendingPen.get(i);
-            ink.setColor(pendingColor.get(i));
-            ink.setStrokeWidth(pen[0] > 0 ? Math.max(1f, pen[0] * zoom) : Math.max(1.5f * dp, 0.6f * dp * zoom));
+            inkFor(pen[0], pen.length > 1 ? pen[1] : zoom, pendingColor.get(i), pen.length > 2 && pen[2] > 0);
             drawPolyline(c, pending.get(i), ink);
         }
+        cacheDirty = false;
+    }
+
+    @Override
+    public void invalidate() {
+        cacheDirty = true; // zoom, place, page or strokes changed
+        super.invalidate();
+    }
+
+    /** Redraw only the stroke being drawn (the cached page underneath stays). */
+    private void invalidateStroke() {
+        super.invalidate();
+    }
+
+    @Override
+    protected void onDraw(Canvas c) {
+        c.drawRect(0, 0, boxW, boxH, white);
+        // The magnified page and earlier strokes, from the cache.
+        if (cacheDirty || cache == null) drawCache();
+        if (cache != null) c.drawBitmap(cache, 0, 0, null);
+        c.save();
+        c.clipRect(0, 0, boxW, boxH - barH);
         if (!cur.isEmpty()) {
             float[] p = new float[cur.size()];
             for (int i = 0; i < p.length; i++) p[i] = cur.get(i);
@@ -301,8 +375,7 @@ final class MagWriteWindow extends View {
             } else if (strokeMode == MODE_LASSO) {
                 drawPolyline(c, p, dash);
             } else {
-                ink.setColor(penArgb);
-                ink.setStrokeWidth(penPx > 0 ? Math.max(1f, penPx * zoom) : Math.max(1.5f * dp, 0.6f * dp * zoom));
+                inkFor(penPx, zoom, penArgb, penMarker);
                 drawPolyline(c, p, ink);
             }
         }
@@ -364,7 +437,11 @@ final class MagWriteWindow extends View {
             downRawY = ev.getRawY();
             downLpX = lp.x;
             downLpY = lp.y;
+            // A finger on the page area moves the box, like the move button (if turned on).
+            if (downButton < 0 && y < boxH - barH && !pen && fingerMove) downButton = B_MOVE;
             if (downButton == B_MOVE) EinkFast.set(getContext(), true);
+            if (downButton == B_MOVE && pen) setMovePen(true);
+            if (pen) setPenNear(true);
             if (downButton < 0 && y < boxH - barH && pen) {
                 drawing = true;
                 strokeMode = tool == MotionEvent.TOOL_TYPE_ERASER ? MODE_ERASE : mode;
@@ -373,7 +450,7 @@ final class MagWriteWindow extends View {
                 curP.clear();
                 addPoint(x, y, ev.getPressure());
                 EinkFast.set(getContext(), true);
-                invalidate();
+                invalidateStroke();
             }
             return true;
         }
@@ -381,7 +458,7 @@ final class MagWriteWindow extends View {
             if (drawing) {
                 for (int h = 0; h < ev.getHistorySize(); h++) addPoint(ev.getHistoricalX(h), ev.getHistoricalY(h), ev.getHistoricalPressure(h));
                 addPoint(x, y, ev.getPressure());
-                invalidate();
+                invalidateStroke(); // only the new part of the stroke: the page stays cached
             } else if (downButton == B_MOVE) {
                 int dx = Math.round(ev.getRawX() - downRawX), dy = Math.round(ev.getRawY() - downRawY);
                 if (Math.abs(dx) + Math.abs(dy) > 4 * dp) moved = true;
@@ -403,21 +480,57 @@ final class MagWriteWindow extends View {
             if (drawing) {
                 drawing = false;
                 EinkFast.set(getContext(), false);
-                if (up) finishStroke();
                 cur.clear();
                 curP.clear();
-                invalidate();
+                if (up) finishStroke(); // a pen stroke joins the cached ones (redraws the cache)
+                else invalidateStroke();
             } else if (downButton == B_MOVE) {
                 EinkFast.set(getContext(), false);
                 if (moved) {
                     listener.onRect(rect());
                     listener.onMoved();
                 }
+                if (pen) main.postDelayed(() -> setMovePen(penOverMove), 300);
             } else if (up && downButton >= 0 && buttonAt(x, y) == downButton) {
                 tapButton(downButton);
             }
             downButton = -1;
             return true;
+        }
+        return true;
+    }
+
+    // ------------------------------------------------------------------ the pen near the box
+
+    private boolean penNear = false, movePen = false, penOverMove = false;
+    private final Runnable penLeft = () -> setPenNear(false);
+
+    private void setPenNear(boolean on) {
+        main.removeCallbacks(penLeft);
+        if (on == penNear) return;
+        penNear = on;
+        if (listener != null) listener.onPenNear(on);
+    }
+
+    private void setMovePen(boolean on) {
+        if (on == movePen) return;
+        movePen = on;
+        if (listener != null) listener.onMovePen(on);
+    }
+
+    @Override
+    public boolean onHoverEvent(MotionEvent ev) {
+        int a = ev.getActionMasked();
+        if (a == MotionEvent.ACTION_HOVER_EXIT) {
+            penOverMove = false;
+            if (downButton != B_MOVE) main.postDelayed(() -> { if (!penOverMove && downButton != B_MOVE) setMovePen(false); }, 300);
+            main.removeCallbacks(penLeft);
+            main.postDelayed(penLeft, 400); // the pen may just be touching down
+        } else {
+            setPenNear(true);
+            penOverMove = buttonAt(ev.getX(), ev.getY()) == B_MOVE;
+            if (penOverMove) setMovePen(true);
+            else if (downButton != B_MOVE && movePen) main.postDelayed(() -> { if (!penOverMove && downButton != B_MOVE) setMovePen(false); }, 300);
         }
         return true;
     }
@@ -448,10 +561,11 @@ final class MagWriteWindow extends View {
             xyp[3 * i + 2] = curP.get(i);
         }
         pending.add(screenPts);
-        pendingPen.add(new float[]{penPx});
+        pendingPen.add(new float[]{penPx, zoom, penMarker ? 1 : 0});
         pendingColor.add(penArgb);
         pendingNo.add(++strokeNo);
         listener.onStroke(xyp);
+        invalidate();
     }
 
     private void tapButton(int b) {

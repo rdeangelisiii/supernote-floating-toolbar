@@ -93,6 +93,7 @@ public class ToolbarModule extends ReactContextBaseJavaModule {
     private boolean penOverToolbar = false;
     private boolean penOverMenu = false;
     private final Rect menuRect = new Rect();
+    private int menuDragX, menuDragY; // where the panel was when its grip drag started
     private String lastAreas = null; // what was last sent, to skip repeat binder calls
     private boolean penDragInkBlock = false; // the pen is dragging the toolbar from its tab
     private boolean penOnTabBlock = false;   // the pen is over the drag tab (hovering or touching)
@@ -392,6 +393,18 @@ public class ToolbarModule extends ReactContextBaseJavaModule {
         }, "test-save").start();
     }
 
+    /** Test menu > Send to Claude: upload the report (+ recent system log) and a recording. */
+    @ReactMethod
+    public void sendToGitHub(String token, String report, String recordingPath, Promise p) {
+        new Thread(() -> {
+            try {
+                p.resolve(GitHubSend.send(token, report, recordingPath));
+            } catch (Throwable e) {
+                p.reject("send", e.getMessage() != null ? e.getMessage() : e.toString());
+            }
+        }, "github-send").start();
+    }
+
     /** When the running recording started (ms), or 0: the Test menu shows it again on return. */
     @ReactMethod
     public void testRecordState(Promise p) {
@@ -544,6 +557,7 @@ public class ToolbarModule extends ReactContextBaseJavaModule {
     private MagWriteWindow magWin;
     private volatile boolean magOn = false, magTwo = false, magThree = true;
     private volatile Rect magRect = null;
+    private boolean magMoveBlock = false; // the pen is over or dragging MagWrite's move button
 
     @ReactMethod
     public void magConfig(boolean on, boolean two, boolean three) {
@@ -662,6 +676,110 @@ public class ToolbarModule extends ReactContextBaseJavaModule {
         }).start();
     }
 
+    /**
+     * Split text into page-sized parts: each part fills a box widthPx wide and at most heightPx
+     * tall, laid out with the given font file and size (as NOTE lays out its text boxes). At most
+     * maxParts parts; the last one may hold the rest when the text is longer.
+     */
+    @ReactMethod
+    public void splitText(String text, String fontPath, double sizePx, double widthPx, double heightPx, double maxParts, Promise p) {
+        try {
+            android.text.TextPaint paint = new android.text.TextPaint(android.graphics.Paint.ANTI_ALIAS_FLAG);
+            try {
+                java.io.File f = new java.io.File(fontPath);
+                if (f.exists()) paint.setTypeface(android.graphics.Typeface.createFromFile(f));
+            } catch (Throwable ignored) {
+                // the default font
+            }
+            paint.setTextSize((float) sizePx);
+            int width = Math.max(10, (int) widthPx);
+            com.facebook.react.bridge.WritableArray out = Arguments.createArray();
+            String rest = text;
+            int parts = 0;
+            while (!rest.isEmpty() && parts < (int) maxParts) {
+                android.text.StaticLayout lay = android.text.StaticLayout.Builder
+                        .obtain(rest, 0, rest.length(), paint, width)
+                        .setIncludePad(true)
+                        .build();
+                int lines = lay.getLineCount();
+                int fit = 0;
+                while (fit < lines && lay.getLineBottom(fit) <= heightPx) fit++;
+                if (fit <= 0) fit = 1;
+                int end = fit >= lines || parts == (int) maxParts - 1 ? rest.length() : lay.getLineEnd(fit - 1);
+                out.pushString(rest.substring(0, end).replaceAll("\\s+$", ""));
+                rest = rest.substring(end).replaceAll("^\\n+", "");
+                parts++;
+            }
+            p.resolve(out);
+        } catch (Throwable e) {
+            p.reject("split", String.valueOf(e.getMessage()));
+        }
+    }
+
+    /**
+     * Test: every file under the given folders (name, size, last change), one per line, at most
+     * maxLines. Folders the plugin may not read say so.
+     */
+    @ReactMethod
+    public void listFolders(com.facebook.react.bridge.ReadableArray dirs, double maxLines, Promise p) {
+        new Thread(() -> {
+            StringBuilder sb = new StringBuilder();
+            int[] left = {(int) maxLines};
+            java.text.SimpleDateFormat f = new java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US);
+            for (int i = 0; i < dirs.size(); i++) {
+                String d = dirs.getString(i);
+                java.io.File dir = new java.io.File(d);
+                sb.append("[").append(d).append("] ");
+                if (!dir.exists()) sb.append("not found (or not visible to the plugin)\n");
+                else if (!dir.canRead()) sb.append("not readable by the plugin\n");
+                else {
+                    sb.append("\n");
+                    listInto(dir, dir.getPath().length(), sb, left, f, 0);
+                }
+            }
+            if (left[0] <= 0) sb.append("… (list cut short)\n");
+            p.resolve(sb.toString());
+        }).start();
+    }
+
+    private static void listInto(java.io.File dir, int base, StringBuilder sb, int[] left, java.text.SimpleDateFormat f, int depth) {
+        java.io.File[] kids = dir.listFiles();
+        if (kids == null) {
+            sb.append("  ").append(dir.getPath().substring(base)).append("/  (can't list)\n");
+            return;
+        }
+        java.util.Arrays.sort(kids);
+        for (java.io.File k : kids) {
+            if (left[0]-- <= 0) return;
+            sb.append("  ").append(k.getPath().substring(base));
+            if (k.isDirectory()) {
+                sb.append("/\n");
+                if (depth < 6) listInto(k, base, sb, left, f, depth + 1);
+            } else {
+                sb.append("  ").append(k.length()).append(" B  ").append(f.format(new java.util.Date(k.lastModified()))).append("\n");
+            }
+        }
+    }
+
+    /** The clipboard's text ("" when empty). Rejects when Android won't let the plugin read it. */
+    @ReactMethod
+    public void readClipboard(Promise p) {
+        main.post(() -> {
+            try {
+                android.content.ClipboardManager cm =
+                        (android.content.ClipboardManager) ctx().getSystemService(Context.CLIPBOARD_SERVICE);
+                if (cm == null) { p.reject("clip", "no clipboard service"); return; }
+                if (!cm.hasPrimaryClip()) { p.resolve(""); return; }
+                android.content.ClipData clip = cm.getPrimaryClip();
+                if (clip == null || clip.getItemCount() == 0) { p.resolve(""); return; }
+                CharSequence t = clip.getItemAt(0).coerceToText(ctx());
+                p.resolve(t == null ? "" : t.toString());
+            } catch (Throwable e) {
+                p.reject("clip", String.valueOf(e.getMessage()));
+            }
+        });
+    }
+
     /** A text file's contents (at most 20 000 characters). */
     @ReactMethod
     public void readTextFile(String path, Promise p) {
@@ -677,7 +795,7 @@ public class ToolbarModule extends ReactContextBaseJavaModule {
     }
 
     @ReactMethod
-    public void pickerOpen(String title, double count, double start) {
+    public void pickerOpen(String title, double count, double start, boolean isNote) {
         main.post(() -> {
             if (picker == null) {
                 picker = new PagePickerWindow(ctx(), new PagePickerWindow.Listener() {
@@ -688,12 +806,12 @@ public class ToolbarModule extends ReactContextBaseJavaModule {
                         emit("pkEvent", m);
                     }
                     @Override public void onWantPage(int page) { send("page", page); }
-                    @Override public void onPick(int page) { send("pick", page); }
+                    @Override public void onPick(int page, boolean handwriting) { send(handwriting ? "pickInk" : "pick", page); }
                     @Override public void onCancel() { send("cancel", -1); }
                 });
             }
             try {
-                picker.open(title, (int) count, (int) start);
+                picker.open(title, (int) count, (int) start, isNote);
                 pickerShown = true;
                 lastAreas = null;
                 updateDisabledAreas();
@@ -796,9 +914,12 @@ public class ToolbarModule extends ReactContextBaseJavaModule {
 
     /** The pen MagWrite draws with: width in mm and NOTE color code. */
     @ReactMethod
-    public void magSetPen(double mm, double color) {
+    public void magSetPen(double mm, double color, boolean marker, boolean fingerMove) {
         main.post(() -> {
-            if (magWin != null) magWin.setPen((float) mm, PenIcon.argbOf((int) color));
+            if (magWin != null) {
+                magWin.setPen((float) mm, PenIcon.argbOf((int) color), marker);
+                magWin.setFingerMove(fingerMove);
+            }
         });
     }
 
@@ -816,6 +937,7 @@ public class ToolbarModule extends ReactContextBaseJavaModule {
         boolean was = magWin != null && magWin.isOpen();
         if (magWin != null) magWin.close();
         magRect = null;
+        magMoveBlock = false;
         lastAreas = null;
         if (toolbarAttached || previewShown || settingsInkBlock) updateDisabledAreas();
         else areas.execute(HostPen::clearDisabledAreas);
@@ -883,6 +1005,21 @@ public class ToolbarModule extends ReactContextBaseJavaModule {
         @Override
         public void onRect(Rect r) {
             magRect = new Rect(r);
+            lastAreas = null;
+            updateDisabledAreas();
+        }
+
+        @Override
+        public void onPenNear(boolean near) {
+            WritableMap m = Arguments.createMap();
+            m.putString("kind", "pen");
+            m.putBoolean("near", near);
+            emit("mwEvent", m);
+        }
+
+        @Override
+        public void onMovePen(boolean on) {
+            magMoveBlock = on;
             lastAreas = null;
             updateDisabledAreas();
         }
@@ -1190,7 +1327,7 @@ public class ToolbarModule extends ReactContextBaseJavaModule {
         boolean fill = topGap && posY != UNSET && posY <= mm(TOP_GAP_MM) - toolbar.edgeInset() + 1;
         toolbar.setTopFill(fill ? mm(TOP_GAP_MM) : 0);
         if (fill) posY = -toolbar.edgeInset();
-        if (posY != UNSET && fixedShape < 0) toolbar.setTailUp(posY + toolbar.viewHeight() / 2 > screenSize()[1] / 2);
+        toolbar.setTailUp(false); // the middle shape keeps its own direction (no flip between halves)
         placeToolbar(posX, posY);
         try {
             wm().addView(toolbar, toolbarParams);
@@ -1264,7 +1401,7 @@ public class ToolbarModule extends ReactContextBaseJavaModule {
         }
         // A compact shape's tail of extra buttons points toward the middle of the screen (set on
         // release only, so it doesn't flip while dragging).
-        if (snap && fixedShape < 0) toolbar.setTailUp(r.centerY() > s[1] / 2);
+        toolbar.setTailUp(false); // never flips between the upper and lower half
         // The pull tab: decided on release, so it stays under the finger that is dragging it.
         float keepCx = r.left + toolbar.buttonsCenterX(), keepCy = r.top - oldFill + toolbar.buttonsCenterY();
         if (snap) applyTab(r, true);
@@ -1352,12 +1489,12 @@ public class ToolbarModule extends ReactContextBaseJavaModule {
         boolean left = r.left + in < zone, right = s[0] - (r.right - in) < zone;
         boolean top = r.top + in < zone, bottom = s[1] - (r.bottom - in) < zone;
         if (top) {
-            toolbar.setTab(dragTabOn || pullTabAlways ? ToolbarView.TAB_TOP : ToolbarView.TAB_OFF, left || right, 0, 1);
+            toolbar.setTab(dragTabOn || pullTabAlways ? ToolbarView.TAB_TOP : ToolbarView.TAB_OFF, true, 0, 1);
         } else if (!pullTabAlways) {
             toolbar.setTab(ToolbarView.TAB_OFF, false, 0, 1);
-        } else if (bottom && (left || right)) {
-            toolbar.setTab(ToolbarView.TAB_CORNER, false, left ? 1 : -1, -1);
         } else {
+            // The tab's place follows the shape (ToolbarView.tabSpot), away from the edges near it.
+            toolbar.setTabEdges(left, top, right, bottom);
             float dx = (s[0] / 2f - r.centerX()) / s[0], dy = (s[1] / 2f - r.centerY()) / s[1];
             // Snap small differences, so the side doesn't flip on tiny moves.
             dx = Math.round(dx * 100) / 100f;
@@ -1434,7 +1571,7 @@ public class ToolbarModule extends ReactContextBaseJavaModule {
         if (!toolbarAttached && magRect == null && !previewShown && !settingsInkBlock && !pickerShown) return;
         final List<Rect> rects = new ArrayList<>();
         if (magRect != null) rects.add(new Rect(magRect)); // MagWrite's box: always, while open
-        if ((toolbarAttached && penOnTabBlock) || penDragInkBlock || previewShown || settingsInkBlock || pickerShown) {
+        if ((toolbarAttached && penOnTabBlock) || penDragInkBlock || previewShown || settingsInkBlock || pickerShown || magMoveBlock) {
             int[] sz = screenSize();
             rects.add(new Rect(0, 0, sz[0], sz[1])); // pen dragging the toolbar, or a page preview showing
         }
@@ -1493,10 +1630,38 @@ public class ToolbarModule extends ReactContextBaseJavaModule {
             }
 
             @Override
+            public void onDrag(int phase, float dx, float dy) {
+                if (menu == null) return;
+                if (phase == 0) {
+                    menuDragX = menuParams.x;
+                    menuDragY = menuParams.y;
+                    return;
+                }
+                int[] sz = screenSize();
+                int w = menu.getWidth(), h = menu.getHeight();
+                int x = Math.max(0, Math.min(sz[0] - w, menuDragX + Math.round(dx)));
+                int y = Math.max(0, Math.min(sz[1] - h, menuDragY + Math.round(dy)));
+                if (x == menuParams.x && y == menuParams.y && phase == 1) return;
+                menuParams.x = x;
+                menuParams.y = y;
+                menuRect.set(x, y, x + w, y + h);
+                try {
+                    wm().updateViewLayout(menu, menuParams);
+                } catch (Exception e) {
+                    Log.w(TAG, "drag menu: " + e);
+                }
+                if (phase == 2) {
+                    prefs().edit().putInt("penPanelX", x).putInt("penPanelY", y).apply();
+                    updateDisabledAreas();
+                }
+            }
+
+            @Override
             public void onOutsideTouch(float x, float y) {
                 // A touch on the toolbar is handled by its tap (JS decides); anything else closes.
                 int sx = Math.round(x) + menuParams.x, sy = Math.round(y) + menuParams.y;
                 if (toolbarAttached && toolbarRect().contains(sx, sy)) return;
+                if (menu != null && menu.keepOpen) return; // Keep open: only ✕ or the button closes it
                 closeMenu();
                 emit("ftMenuClosed", Arguments.createMap());
             }
@@ -1533,6 +1698,16 @@ public class ToolbarModule extends ReactContextBaseJavaModule {
         int gap = Math.round(8 * dp);
         Rect t = toolbarRect();
         int x, y;
+        SharedPreferences pp = prefs();
+        if (menu.hasGrip() && pp.contains("penPanelX")) {
+            // The pen panel with Keep open: where it was dragged to last.
+            x = Math.max(0, Math.min(s[0] - mw, pp.getInt("penPanelX", 0)));
+            y = Math.max(0, Math.min(s[1] - mh, pp.getInt("penPanelY", 0)));
+            menuParams.x = x;
+            menuParams.y = y;
+            menuRect.set(x, y, x + mw, y + mh);
+            return;
+        }
         if (t.width() > t.height() * 3 / 2) {
             // A wide toolbar (usually along the top or bottom edge): the panel opens below or above.
             x = Math.max(0, Math.min(s[0] - mw, t.left));
