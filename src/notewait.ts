@@ -15,24 +15,23 @@ export const waitDiag = { last: 'not used yet' };
 export function withTimeout<T>(p: Promise<T>, ms: number, fallback: T): Promise<T> {
   return new Promise(resolve => {
     let done = false;
-    const t = setTimeout(() => {
+    // Not setTimeout: JS timers don't run while a note is showing, so it would never give up.
+    void Toolbar.delay(ms).then(() => {
       if (!done) {
         done = true;
         resolve(fallback);
       }
-    }, ms);
+    });
     p.then(
       v => {
         if (!done) {
           done = true;
-          clearTimeout(t);
           resolve(v);
         }
       },
       () => {
         if (!done) {
           done = true;
-          clearTimeout(t);
           resolve(fallback);
         }
       },

@@ -49,16 +49,11 @@ export interface Settings {
   captureReturn: boolean; // back to the previous tool when the pen leaves the screen
   captureSub?: string; // the Capture sub-tab last open
   magOn: boolean; // MagWrite (Settings > MagWrite)
-  magThree: boolean; // open/close with a three-finger spread/pinch
+  magScale: number; // how much bigger the writing box is than the frame (2: the frame is about half the page wide)
+  magSize: 0 | 1 | 2; // writing box height: small, medium, large
+  magThree: boolean; // three-finger spread and pinch open, zoom and close it
   magTwo: boolean; // ... and with two fingers
-  magZoom: number; // 1.5, 2, 3 or 4
-  magSize: 0 | 1 | 2; // small, medium, large
-  magRegion: boolean; // the box's eraser: region (loop) instead of stroke
-  mv2On: boolean; // MV2, the two-box MagWrite (Settings > MV2)
-  mv2Zoom: number; // how much bigger the writing box is than the frame
-  mv2Size: 0 | 1 | 2; // writing box height: small, medium, large
-  mv2LivePen: boolean; // pass the pen on live (else add each stroke when the pen lifts)
-  mv2Advance: boolean; // the frame moves on when writing reaches the box's right side
+  magFingers: boolean; // the zoom window's buttons work with a finger too, not only the pen
   autoAlt: boolean; // Automatic uses the alternate shapes (wide diamond, Tetris, L/J)
   shapeMode: 'released' | 'live'; // Automatic: change when released, or while dragging
   magnet: boolean; // a toolbar released near an edge or corner clicks against it
@@ -73,7 +68,6 @@ export interface Settings {
   /** User design: one place for each of the 7 buttons by name (P, L, E, S, 1, 2, 3), in button steps. */
   userLayout: Record<string, [number, number]>;
   penKeepOpen: boolean; // the pen panel stays open while writing
-  magFingerMove: boolean; // MagWrite: a finger dragged anywhere on the box moves it
   githubToken: string; // Test menu > Send to Claude: the user's GitHub token (only on the tablet)
   /** NOTE doubles circle/ellipse radii when a plugin puts shapes back: 'halve' them first, or 'none' once NOTE is fixed. */
   geoRadiusFix: 'halve' | 'none';
@@ -87,7 +81,7 @@ export interface Settings {
 /** What a custom button does when tapped. */
 export type CustomAction =
   | 'eraser' | 'favorite'
-  | 'prevPage' | 'nextPage' | 'firstPage' | 'lastPage' | 'backPage' | 'insertPage' | 'insert' | 'textBox' | 'magwrite' | 'mv2'
+  | 'prevPage' | 'nextPage' | 'firstPage' | 'lastPage' | 'backPage' | 'insertPage' | 'insert' | 'textBox' | 'magwrite'
   | 'rotate';
 
 export interface CustomButton {
@@ -166,16 +160,11 @@ export const DEFAULTS: Settings = {
   captureSeen: [],
   captureReturn: false,
   magOn: false,
+  magScale: 2,
+  magSize: 1,
   magThree: true,
   magTwo: false,
-  magZoom: 2,
-  magSize: 1,
-  magRegion: false,
-  mv2On: false,
-  mv2Zoom: 3,
-  mv2Size: 1,
-  mv2LivePen: false, // new names in 0.5.40, so both start off for everyone
-  mv2Advance: false,
+  magFingers: false,
   autoAlt: false,
   shapeMode: 'released',
   magnet: false,
@@ -188,7 +177,6 @@ export const DEFAULTS: Settings = {
   userMagnet: true,
   userLayout: {},
   penKeepOpen: false,
-  magFingerMove: true,
   githubToken: '',
   geoRadiusFix: 'halve',
   fillDetail: 'medium',
@@ -218,8 +206,16 @@ export async function loadSettings(): Promise<Settings> {
   try {
     const raw = await Toolbar.getPrefs();
     if (raw) {
-      const { lockPosition, strokesUnderToolbar, activeFavorite, ...saved } = JSON.parse(raw);
+      const { lockPosition, strokesUnderToolbar, activeFavorite, magZoom, magRegion, magFingerMove, mv2On, mv2Size, mv2Scale, mv2Fingers, mv2Three, mv2Two, mv2Advance, mv2Zoom, mv2LivePen, ...saved } = JSON.parse(raw);
       current = { ...DEFAULTS, ...saved };
+      // 0.5.36-0.5.42 had two of them, MagWrite and MV2. MV2 is MagWrite now: its height, zoom and
+      // finger taps are kept, and MagWrite's own finger gestures.
+      if (mv2On !== undefined) {
+        current.magOn = !!saved.magOn || !!mv2On;
+        current.magSize = mv2Size ?? DEFAULTS.magSize;
+        current.magScale = mv2Scale ?? DEFAULTS.magScale;
+        current.magFingers = !!mv2Fingers;
+      }
       // Builds before 0.4.6 had a Lock position switch instead of the move mode.
       if (lockPosition === true && saved.moveMode === undefined) current.moveMode = 'locked';
       // Before 0.5.2: 'regular' is now called spot, and the lasso stand-in became the real one.
@@ -293,6 +289,7 @@ function migrateCustom(c: CustomButton & { pen?: PenState | null; position?: str
     return { ...rest, action: 'favorite', slot: Math.max(0, slot) };
   }
   if (action === 'addPage' || action === 'star' || action === 'save') return { ...rest, action: 'nextPage' };
+  if (action === 'mv2') return { ...rest, action: 'magwrite' }; // 0.5.36-0.5.42 had both
   // 0.5.34 had Erase All and Clear page as button actions; they live in the Eraser panel now.
   if (action === 'eraseAll' || action === 'clearPage') return { ...rest, enabled: false, action: 'favorite' };
   return rest;

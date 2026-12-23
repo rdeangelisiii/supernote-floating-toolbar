@@ -545,7 +545,7 @@ public class ToolbarModule extends ReactContextBaseJavaModule {
         if (previewShown) {
             previewShown = false;
             lastAreas = null;
-            if (toolbarAttached || magRect != null || mv2Rect != null || settingsInkBlock) updateDisabledAreas();
+            if (toolbarAttached || magRect != null || settingsInkBlock) updateDisabledAreas();
             else areas.execute(HostPen::clearDisabledAreas);
         }
     }
@@ -557,7 +557,7 @@ public class ToolbarModule extends ReactContextBaseJavaModule {
             if (settingsInkBlock == on) return;
             settingsInkBlock = on;
             lastAreas = null;
-            if (toolbarAttached || magRect != null || mv2Rect != null || previewShown || settingsInkBlock) updateDisabledAreas();
+            if (toolbarAttached || magRect != null || previewShown || settingsInkBlock) updateDisabledAreas();
             else areas.execute(HostPen::clearDisabledAreas);
         });
     }
@@ -566,24 +566,9 @@ public class ToolbarModule extends ReactContextBaseJavaModule {
     // The box itself is MagWriteWindow; the page picture and page changes are in src/magwrite.ts.
 
     private MagWriteWindow magWin;
-    private MV2Window mv2Win;
-    private Rect mv2FrameRect = null; // MV2's frame: no ink there, so dragging it never marks the page
-    private boolean mv2FrameBlock = false; // the pen is dragging MV2's frame
-    private volatile Rect mv2Rect = null; // MV2's writing box: no ink there while it's open
-    private volatile boolean magOn = false, magTwo = false, magThree = true;
-    private volatile Rect magRect = null;
-    private boolean magMoveBlock = false; // the pen is over or dragging MagWrite's move button
-
-    @ReactMethod
-    public void magConfig(boolean on, boolean two, boolean three) {
-        main.post(() -> {
-            magOn = on;
-            magTwo = two;
-            magThree = three;
-            if (!on && magWin != null && magWin.isOpen()) closeMag("turned off");
-            updateMonitor();
-        });
-    }
+    private Rect magFrameRect = null; // MagWrite's frame: no ink there, so dragging it never marks the page
+    private boolean magFrameBlock = false; // the pen is over MagWrite's frame or the box's move button (hovering or touching)
+    private volatile Rect magRect = null; // MagWrite's writing box: no ink there while it's open
 
     // ------------------------------------------------------------------ Insert
     // Pictures for Insert: any image Android can read (PNG, JPG, WEBP, BMP, GIF's first frame,
@@ -1015,7 +1000,7 @@ public class ToolbarModule extends ReactContextBaseJavaModule {
             if (!pickerShown) return;
             pickerShown = false;
             lastAreas = null;
-            if (toolbarAttached || magRect != null || mv2Rect != null || previewShown || settingsInkBlock) updateDisabledAreas();
+            if (toolbarAttached || magRect != null || previewShown || settingsInkBlock) updateDisabledAreas();
             else areas.execute(HostPen::clearDisabledAreas);
         });
     }
@@ -1054,76 +1039,11 @@ public class ToolbarModule extends ReactContextBaseJavaModule {
     }
 
     @ReactMethod
-    public void magOpen(double cx, double cy, double size, double zoom, boolean regionErase, Promise p) {
+    public void magOpen(double height, double zoom, double x, double y, Promise p) {
         main.post(() -> {
             try {
                 if (magWin == null) magWin = new MagWriteWindow(ctx(), magListener);
-                magWin.open((int) cx, (int) cy, (int) size, (float) zoom, regionErase);
-                p.resolve(true);
-            } catch (Exception e) {
-                p.resolve("could not show the box: " + e);
-            }
-        });
-    }
-
-    @ReactMethod
-    public void magSetPage(String path, double pageW, double pageH, double upTo) {
-        main.post(() -> {
-            if (magWin != null && magWin.isOpen()) magWin.setPage(path, (float) pageW, (float) pageH, (int) upTo);
-        });
-    }
-
-    /** Strokes just erased: [[x, y, x, y, …], …] in page pixels, painted out of the box at once. */
-    @ReactMethod
-    public void magErased(ReadableArray strokes, double widthPagePx) {
-        java.util.List<float[]> list = new java.util.ArrayList<>();
-        for (int i = 0; i < strokes.size(); i++) {
-            ReadableArray a = strokes.getArray(i);
-            if (a == null) continue;
-            float[] f = new float[a.size()];
-            for (int j = 0; j < f.length; j++) f[j] = (float) a.getDouble(j);
-            list.add(f);
-        }
-        main.post(() -> {
-            if (magWin != null && magWin.isOpen()) magWin.erasedStrokes(list, (float) widthPagePx);
-        });
-    }
-
-    /** The tool the box follows: "pen", "erase", "region" or "lasso". */
-    @ReactMethod
-    public void magSetTool(String tool) {
-        int m = "erase".equals(tool) ? MagWriteWindow.MODE_ERASE : "region".equals(tool) ? MagWriteWindow.MODE_REGION
-                : "lasso".equals(tool) ? MagWriteWindow.MODE_LASSO : MagWriteWindow.MODE_PEN;
-        main.post(() -> {
-            if (magWin != null) magWin.setMode(m);
-        });
-    }
-
-    /** Whether Capture's input monitor is running (MagWrite refreshes on its own without it). */
-    @ReactMethod
-    public void monitorRunning(Promise p) {
-        p.resolve(capture != null && capture.isRunning());
-    }
-
-    /** The pen MagWrite draws with: width in mm and NOTE color code. */
-    @ReactMethod
-    public void magSetPen(double mm, double color, boolean marker, boolean fingerMove) {
-        main.post(() -> {
-            if (magWin != null) {
-                magWin.setPen((float) mm, PenIcon.argbOf((int) color), marker);
-                magWin.setFingerMove(fingerMove);
-            }
-        });
-    }
-
-    // ------------------------------------------------------------------ MV2 (two boxes)
-
-    @ReactMethod
-    public void mv2Open(double height, double zoom, boolean live, boolean autoAdvance, Promise p) {
-        main.post(() -> {
-            try {
-                if (mv2Win == null) mv2Win = new MV2Window(ctx(), mv2Listener);
-                mv2Win.open((int) height, (float) zoom, live, autoAdvance);
+                magWin.open((int) height, (float) zoom, (float) x, (float) y);
                 p.resolve(true);
             } catch (Exception e) {
                 p.resolve("could not show the boxes: " + e);
@@ -1132,174 +1052,66 @@ public class ToolbarModule extends ReactContextBaseJavaModule {
     }
 
     @ReactMethod
-    public void mv2Close() {
-        main.post(() -> closeMv2(null));
+    public void magClose() {
+        main.post(() -> closeMag(null));
     }
 
     @ReactMethod
-    public void mv2IsOpen(Promise p) {
-        main.post(() -> p.resolve(mv2Win != null && mv2Win.isOpen()));
+    public void magIsOpen(Promise p) {
+        main.post(() -> p.resolve(magWin != null && magWin.isOpen()));
     }
 
     @ReactMethod
-    public void mv2SetPen(double mm, double color, boolean marker) {
+    public void magSetPen(double mm, double color, boolean marker) {
         main.post(() -> {
-            if (mv2Win != null) mv2Win.setPen((float) mm, PenIcon.argbOf((int) color), marker);
+            if (magWin != null) magWin.setPen((float) mm, PenIcon.argbOf((int) color), marker);
+        });
+    }
+
+    private volatile boolean magGestures = false, magTwo = false, magThree = false;
+
+    /** Which finger gestures MagWrite answers to (spread and pinch, with two or three fingers). */
+    @ReactMethod
+    public void magGestureConfig(boolean on, boolean two, boolean three) {
+        main.post(() -> {
+            magTwo = two;
+            magThree = three;
+            magGestures = on && (two || three);
+            if (!on && magWin != null && magWin.isOpen()) closeMag("turned off");
+            updateMonitor();
+        });
+    }
+
+    /** MagWrite's height or zoom was changed in Settings while it's open. */
+    @ReactMethod
+    public void magConfigure(double height, double zoom) {
+        main.post(() -> {
+            if (magWin != null) magWin.configure((int) height, (float) zoom);
+        });
+    }
+
+    /** Whether a finger can use the buttons on MagWrite's box (else only the pen). */
+    @ReactMethod
+    public void magSetFingers(boolean on) {
+        main.post(() -> {
+            if (magWin != null) magWin.setFingerButtons(on);
         });
     }
 
     /** A picture of the whole page for the box; strokes numbered up to upTo are in it. */
     @ReactMethod
-    public void mv2SetPage(String path, double upTo) {
+    public void magSetPage(String path, double upTo) {
         main.post(() -> {
-            if (mv2Win != null && mv2Win.isOpen()) mv2Win.setPage(path, (int) upTo);
+            if (magWin != null && magWin.isOpen()) magWin.setPage(path, (int) upTo);
         });
     }
 
     /** Another page shows now: drop the old picture and strokes up to upTo. */
     @ReactMethod
-    public void mv2NewPage(double upTo) {
+    public void magNewPage(double upTo) {
         main.post(() -> {
-            if (mv2Win != null && mv2Win.isOpen()) mv2Win.newPage((int) upTo);
+            if (magWin != null && magWin.isOpen()) magWin.newPage((int) upTo);
         });
-    }
-
-    @ReactMethod
-    public void mv2Message(String m) {
-        main.post(() -> {
-            if (mv2Win != null && mv2Win.isOpen()) mv2Win.setMessage(m);
-        });
-    }
-
-    /** Strokes just erased: [[width, x, y, x, y, …], …] in screen pixels, painted out of the box. */
-    @ReactMethod
-    public void mv2Erased(ReadableArray strokes) {
-        java.util.List<float[]> list = new java.util.ArrayList<>();
-        for (int i = 0; i < strokes.size(); i++) {
-            ReadableArray a = strokes.getArray(i);
-            if (a == null) continue;
-            float[] f = new float[a.size()];
-            for (int j = 0; j < f.length; j++) f[j] = (float) a.getDouble(j);
-            list.add(f);
-        }
-        main.post(() -> {
-            if (mv2Win != null && mv2Win.isOpen()) mv2Win.erased(list);
-        });
-    }
-
-    @ReactMethod
-    public void mv2Stats(Promise p) {
-        main.post(() -> p.resolve(mv2Win == null ? "not opened yet" : mv2Win.injectStats()));
-    }
-
-    private void closeMv2(String why) {
-        boolean was = mv2Win != null && mv2Win.isOpen();
-        if (mv2Win != null) mv2Win.close();
-        mv2Rect = null;
-        mv2FrameRect = null;
-        mv2FrameBlock = false;
-        lastAreas = null;
-        if (toolbarAttached || magRect != null || mv2Rect != null || previewShown || settingsInkBlock) updateDisabledAreas();
-        else areas.execute(HostPen::clearDisabledAreas);
-        if (was) {
-            WritableMap m = Arguments.createMap();
-            m.putString("kind", "closed");
-            m.putString("why", why == null ? "" : why);
-            emit("mv2Event", m);
-        }
-    }
-
-    private final MV2Window.Listener mv2Listener = new MV2Window.Listener() {
-        private com.facebook.react.bridge.WritableArray arr(float[] v) {
-            com.facebook.react.bridge.WritableArray a = Arguments.createArray();
-            for (float f : v) a.pushDouble(f);
-            return a;
-        }
-
-        @Override
-        public void onStroke(float[] xyp, boolean live) {
-            WritableMap m = Arguments.createMap();
-            m.putString("kind", "stroke");
-            m.putArray("points", arr(xyp));
-            m.putBoolean("live", live);
-            emit("mv2Event", m);
-        }
-
-        @Override
-        public void onErase(float[] xy) {
-            WritableMap m = Arguments.createMap();
-            m.putString("kind", "erase");
-            m.putArray("points", arr(xy));
-            emit("mv2Event", m);
-        }
-
-        @Override
-        public void onCloseTapped() {
-            closeMv2("closed");
-        }
-
-        @Override
-        public void onPrefs(float zoom) {
-            WritableMap m = Arguments.createMap();
-            m.putString("kind", "prefs");
-            m.putDouble("zoom", zoom);
-            emit("mv2Event", m);
-        }
-
-        @Override
-        public void onRect(Rect box) {
-            mv2Rect = new Rect(box);
-            lastAreas = null;
-            updateDisabledAreas();
-        }
-
-        @Override
-        public void onFrame(Rect frame) {
-            mv2FrameRect = frame;
-            updateDisabledAreas();
-        }
-
-        @Override
-        public void onFramePen(boolean on) {
-            if (on) {
-                mv2FrameBlock = true;
-                updateDisabledAreas();
-                return;
-            }
-            // Let the pen lift before the page takes ink again.
-            main.postDelayed(() -> {
-                mv2FrameBlock = false;
-                updateDisabledAreas();
-            }, 300);
-        }
-
-        @Override
-        public void onPlaced() {
-            WritableMap m = Arguments.createMap();
-            m.putString("kind", "placed");
-            emit("mv2Event", m);
-        }
-
-        @Override
-        public void onPenNear(boolean near) {
-            WritableMap m = Arguments.createMap();
-            m.putString("kind", "pen");
-            m.putBoolean("near", near);
-            emit("mv2Event", m);
-        }
-
-        @Override
-        public void onLog(String s) {
-            WritableMap m = Arguments.createMap();
-            m.putString("kind", "log");
-            m.putString("text", s);
-            emit("mv2Event", m);
-        }
-    };
-
-    @ReactMethod
-    public void magClose() {
-        main.post(() -> closeMag(null));
     }
 
     @ReactMethod
@@ -1309,29 +1121,36 @@ public class ToolbarModule extends ReactContextBaseJavaModule {
         });
     }
 
+    /** Strokes just erased: [[width, x, y, x, y, …], …] in screen pixels, painted out of the box. */
     @ReactMethod
-    public void magBoxLog(Promise p) {
-        p.resolve(MagWriteWindow.boxLog());
-    }
-
-    @ReactMethod
-    public void magIsOpen(Promise p) {
-        main.post(() -> p.resolve(magWin != null && magWin.isOpen()));
+    public void magErased(ReadableArray strokes) {
+        java.util.List<float[]> list = new java.util.ArrayList<>();
+        for (int i = 0; i < strokes.size(); i++) {
+            ReadableArray a = strokes.getArray(i);
+            if (a == null) continue;
+            float[] f = new float[a.size()];
+            for (int j = 0; j < f.length; j++) f[j] = (float) a.getDouble(j);
+            list.add(f);
+        }
+        main.post(() -> {
+            if (magWin != null && magWin.isOpen()) magWin.erased(list);
+        });
     }
 
     private void closeMag(String why) {
         boolean was = magWin != null && magWin.isOpen();
         if (magWin != null) magWin.close();
         magRect = null;
-        magMoveBlock = false;
+        magFrameRect = null;
+        magFrameBlock = false;
         lastAreas = null;
-        if (toolbarAttached || mv2Rect != null || previewShown || settingsInkBlock) updateDisabledAreas();
+        if (toolbarAttached || magRect != null || previewShown || settingsInkBlock) updateDisabledAreas();
         else areas.execute(HostPen::clearDisabledAreas);
         if (was) {
             WritableMap m = Arguments.createMap();
             m.putString("kind", "closed");
             m.putString("why", why == null ? "" : why);
-            emit("mwEvent", m);
+            emit("magEvent", m);
         }
     }
 
@@ -1347,24 +1166,15 @@ public class ToolbarModule extends ReactContextBaseJavaModule {
             WritableMap m = Arguments.createMap();
             m.putString("kind", "stroke");
             m.putArray("points", arr(xyp));
-            emit("mwEvent", m);
+            emit("magEvent", m);
         }
 
         @Override
-        public void onErase(float[] xy, boolean region) {
+        public void onErase(float[] xy) {
             WritableMap m = Arguments.createMap();
             m.putString("kind", "erase");
             m.putArray("points", arr(xy));
-            m.putBoolean("region", region);
-            emit("mwEvent", m);
-        }
-
-        @Override
-        public void onLasso(float[] xy) {
-            WritableMap m = Arguments.createMap();
-            m.putString("kind", "lasso");
-            m.putArray("points", arr(xy));
-            emit("mwEvent", m);
+            emit("magEvent", m);
         }
 
         @Override
@@ -1373,26 +1183,37 @@ public class ToolbarModule extends ReactContextBaseJavaModule {
         }
 
         @Override
-        public void onPrefs(float zoom, boolean regionErase) {
+        public void onPrefs(float zoom) {
             WritableMap m = Arguments.createMap();
             m.putString("kind", "prefs");
             m.putDouble("zoom", zoom);
-            m.putBoolean("region", regionErase);
-            emit("mwEvent", m);
+            emit("magEvent", m);
         }
 
         @Override
-        public void onMoved() {
-            WritableMap m = Arguments.createMap();
-            m.putString("kind", "moved");
-            emit("mwEvent", m);
-        }
-
-        @Override
-        public void onRect(Rect r) {
-            magRect = new Rect(r);
+        public void onRect(Rect box) {
+            magRect = new Rect(box);
             lastAreas = null;
             updateDisabledAreas();
+        }
+
+        @Override
+        public void onFrame(Rect frame) {
+            magFrameRect = frame;
+            updateDisabledAreas();
+        }
+
+        @Override
+        public void onFramePen(boolean on) {
+            magFrameBlock = on;
+            updateDisabledAreas();
+        }
+
+        @Override
+        public void onPlaced() {
+            WritableMap m = Arguments.createMap();
+            m.putString("kind", "placed");
+            emit("magEvent", m);
         }
 
         @Override
@@ -1400,14 +1221,7 @@ public class ToolbarModule extends ReactContextBaseJavaModule {
             WritableMap m = Arguments.createMap();
             m.putString("kind", "pen");
             m.putBoolean("near", near);
-            emit("mwEvent", m);
-        }
-
-        @Override
-        public void onMovePen(boolean on) {
-            magMoveBlock = on;
-            lastAreas = null;
-            updateDisabledAreas();
+            emit("magEvent", m);
         }
     };
 
@@ -1419,20 +1233,20 @@ public class ToolbarModule extends ReactContextBaseJavaModule {
     }
 
     private void updateMonitor() {
-        boolean want = captureOn || magOn || TestRecorder.isActive();
+        boolean want = captureOn || magGestures || TestRecorder.isActive();
         if (want && capture == null) {
             capture = new CaptureMonitor(ctx(), new CaptureMonitor.Listener() {
                 @Override
                 public void onGesture(String gesture, String words) {
                     if (gesture.endsWith("Spread") || gesture.endsWith("Pinch")) {
                         boolean two = gesture.startsWith("f2");
-                        if (magOn && noteInFront && (two ? magTwo : magThree)) {
+                        if (magGestures && noteInFront && (two ? magTwo : magThree)) {
                             WritableMap g = Arguments.createMap();
                             g.putString("gesture", gesture.endsWith("Spread") ? "open" : "close");
                             String[] xy = words.split(",");
                             g.putInt("x", xy.length == 2 ? Integer.parseInt(xy[0]) : -1);
                             g.putInt("y", xy.length == 2 ? Integer.parseInt(xy[1]) : -1);
-                            emit("mwGesture", g);
+                            emit("magGesture", g);
                         }
                         return;
                     }
@@ -1441,17 +1255,6 @@ public class ToolbarModule extends ReactContextBaseJavaModule {
                     m.putString("gesture", gesture);
                     m.putString("words", words);
                     emit("ftCapture", m);
-                }
-
-                @Override
-                public void onPenUp(int x, int y) {
-                    // MagWrite: the page was written on outside the box, so its picture is out of date.
-                    Rect r = magRect;
-                    if (r != null && !r.contains(x, y)) {
-                        WritableMap m = Arguments.createMap();
-                        m.putString("kind", "outside");
-                        emit("mwEvent", m);
-                    }
                 }
 
                 @Override
@@ -1535,7 +1338,6 @@ public class ToolbarModule extends ReactContextBaseJavaModule {
                     main.post(() -> {
                         noteInFront = note;
                         if (!note && magWin != null && magWin.isOpen()) closeMag("left NOTE");
-                        if (!note && mv2Win != null && mv2Win.isOpen()) closeMv2("left NOTE");
                         frontPkg = fp;
                         frontActivity = fa;
                         syncVisibility();
@@ -1739,7 +1541,7 @@ public class ToolbarModule extends ReactContextBaseJavaModule {
         penOverToolbar = false;
         lastAreas = new ArrayList<Rect>().toString(); // the clear below leaves no areas
         areas.execute(HostPen::clearDisabledAreas); // same lane as updates, so it always comes last
-        if (magRect != null || mv2Rect != null || previewShown || settingsInkBlock) {
+        if (magRect != null || previewShown || settingsInkBlock) {
             lastAreas = null;
             updateDisabledAreas(); // what still needs blocking (Settings open, the box, a preview)
         }
@@ -2020,12 +1822,11 @@ public class ToolbarModule extends ReactContextBaseJavaModule {
 
     /** Tell NOTE not to ink under the toolbar (and the open menu). */
     private void updateDisabledAreas() {
-        if (!toolbarAttached && magRect == null && mv2Rect == null && !previewShown && !settingsInkBlock && !pickerShown) return;
+        if (!toolbarAttached && magRect == null && !previewShown && !settingsInkBlock && !pickerShown) return;
         final List<Rect> rects = new ArrayList<>();
-        if (magRect != null) rects.add(new Rect(magRect)); // MagWrite's box: always, while open
-        if (mv2Rect != null) rects.add(new Rect(mv2Rect)); // MV2's writing box
-        if (mv2Rect != null && mv2FrameRect != null) rects.add(new Rect(mv2FrameRect));
-        if ((toolbarAttached && penOnTabBlock) || penDragInkBlock || previewShown || settingsInkBlock || pickerShown || magMoveBlock || mv2FrameBlock) {
+        if (magRect != null) rects.add(new Rect(magRect)); // MagWrite's writing box
+        if (magRect != null && magFrameRect != null) rects.add(new Rect(magFrameRect));
+        if ((toolbarAttached && penOnTabBlock) || penDragInkBlock || previewShown || settingsInkBlock || pickerShown || magFrameBlock) {
             int[] sz = screenSize();
             rects.add(new Rect(0, 0, sz[0], sz[1])); // pen dragging the toolbar, or a page preview showing
         }

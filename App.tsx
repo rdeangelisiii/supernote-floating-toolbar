@@ -34,10 +34,9 @@ import {
   stickerTest,
 } from './src/controller';
 import { onTestEvent, TestPad, Toolbar, type TestLine } from './src/native';
-import { magDiag, watchMagDiag } from './src/magwrite';
 import { waitDiag } from './src/notewait';
 import { layerDiag } from './src/layers';
-import { mv2Diag } from './src/mv2';
+import { magDiag } from './src/magwrite';
 import { cancelInsert, insertScreenOn, onInsertScreen } from './src/insertscreen';
 import { CAPTURE_EVENTS, CAPTURE_TOOL_NAMES, captureLines, captureRule, watchCaptureLines, type CaptureLine } from './src/capture';
 
@@ -782,7 +781,6 @@ const CUSTOM_ACTIONS: { value: CustomAction | 'off'; label: string }[] = [
   { value: 'insertPage', label: 'Insert page' },
   { value: 'lastPage', label: 'Last page' },
   { value: 'magwrite', label: 'MagWrite (open/close)' },
-  { value: 'mv2', label: 'MV2, two-box MagWrite (open/close)' },
   { value: 'nextPage', label: 'Next page' },
   { value: 'prevPage', label: 'Previous page' },
   { value: 'rotate', label: 'Rotate toolbar' },
@@ -1074,7 +1072,7 @@ async function buildReport(note: string, testLines: TestLine[]): Promise<string>
   const { githubToken, ...rest } = s;
   void githubToken;
   const out: string[] = [];
-  out.push('Floating Toolbar report, build 0.5.41, ' + new Date().toString());
+  out.push('Floating Toolbar report, build 0.5.42, ' + new Date().toString());
   if (note.trim()) out.push('', 'User note: ' + note.trim());
   const d = getDiagnostics(), r = getRefreshDiagnostics(), a = getActionDiagnostics();
   out.push('', '===== Diagnostics =====');
@@ -1088,15 +1086,10 @@ async function buildReport(note: string, testLines: TestLine[]): Promise<string>
   try {
     out.push('', '===== Capture / input monitor =====', await Toolbar.captureStats());
   } catch {}
-  out.push('', '===== MagWrite =====');
-  out.push('Opened: ' + magDiag.open, 'Stroke format: ' + magDiag.points, 'Writing: ' + magDiag.write, 'Erasing: ' + magDiag.erase);
-  out.push('Picture folder: ' + magDiag.folder, 'NOTE redraw: ' + magDiag.redraw, 'Last gesture: ' + magDiag.gesture);
-  out.push('Box log: ' + (magDiag.log.length ? magDiag.log.join(' | ') : 'nothing'));
   try {
-    out.push('Pen in the box: ' + (await Toolbar.magBoxLog()));
     out.push('Wait for NOTE (last): ' + waitDiag.last);
     out.push('Layers (last insert): ' + layerDiag.last);
-    out.push('', '===== MV2 =====', `Opened: ${mv2Diag.open}`, `Page picture: ${mv2Diag.picture}`, `Live pen: ${mv2Diag.live}`, `Writing: ${mv2Diag.write}`, `Erasing: ${mv2Diag.erase}`);
+    out.push('', '===== MagWrite =====', `Opened: ${magDiag.open}`, `Page picture: ${magDiag.picture}`, `Finger gesture: ${magDiag.gesture}`, `Writing: ${magDiag.write}`, `Erasing: ${magDiag.erase}`);
   } catch {}
   out.push('', '===== Capture log =====');
   for (const l of captureLines().slice(0, 30)) out.push(new Date(l.t).toTimeString().slice(0, 8) + '  ' + l.text);
@@ -1586,24 +1579,8 @@ function CaptureTab({ s }: { s: Settings }) {
   );
 }
 
-const MAG_ZOOMS = [
-  { value: '1.5', label: '1.5×' },
-  { value: '2', label: '2×' },
-  { value: '3', label: '3×' },
-  { value: '4', label: '4×' },
-];
-const MAG_SIZES = [
-  { value: '0', label: 'Small' },
-  { value: '1', label: 'Medium' },
-  { value: '2', label: 'Large' },
-];
-
-/**
- * Settings > MagWrite: a magnifying box to write small (src/magwrite.ts). A test bed for a
- * future separate plugin.
- */
-/** Settings > MV2: the two-box MagWrite. */
-function MV2Tab({ s }: { s: Settings }) {
+/** Settings > MagWrite: write big in a box, small on the page (src/magwrite.ts). */
+function MagWriteTab({ s }: { s: Settings }) {
   const [, bump] = useState(0);
   useEffect(() => {
     const t = setInterval(() => bump(n => n + 1), 2000);
@@ -1612,141 +1589,61 @@ function MV2Tab({ s }: { s: Settings }) {
   return (
     <View>
       <Text style={styles.tabHint}>
-        MV2 is a second take on MagWrite, to compare with it. A dashed frame hovers over the page: drag it
+        MagWrite helps you write small. A dashed frame hovers over the page: drag it
         with a finger or the pen, and a big box shows what's in it, magnified. The frame never marks the
         page. Write
         in the box with the pen; each stroke lands in the frame, shrunk by the zoom. The box moves to the
-        top of the screen while the frame is in the bottom quarter, and back down when it isn't. Its bar works with the pen only: move the
+        top of the screen while the frame is in the bottom quarter, and back down when it isn't. The buttons on its bar: move the
         box, frame up a row, left, right, new row, Pen or Eraser, zoom, and close.
-        Open it with a custom button set to MV2 (Settings tab).
+        Open it with a custom button set to MagWrite (Settings tab), or with your fingers (below).
       </Text>
-      <Toggle label="MV2" hint="Turns on the MV2 custom button." value={!!s.mv2On} onChange={v => updateSettings({ mv2On: v })} />
-      <Toggle
-        label="Live pen"
-        hint="Off: each stroke is added when the pen lifts. On (experimental): the pen is passed on to the page as you write, so NOTE draws the stroke itself; if that doesn't work, MV2 goes back to adding strokes by itself."
-        value={!!s.mv2LivePen}
-        onChange={v => updateSettings({ mv2LivePen: v })}
-      />
-      <Toggle
-        label="Move on by itself"
-        hint="When your writing reaches the right side of the box, the frame moves on along the line (and to the next row at the page's edge)."
-        value={!!s.mv2Advance}
-        onChange={v => updateSettings({ mv2Advance: v })}
-      />
-      <Choice
-        label="Writing box height"
-        options={[
-          { value: '0', label: 'Small' },
-          { value: '1', label: 'Medium' },
-          { value: '2', label: 'Large' },
-        ]}
-        value={String(s.mv2Size ?? 1)}
-        onChange={v => updateSettings({ mv2Size: Number(v) as 0 | 1 | 2 })}
-      />
-      <Choice
-        label="Zoom"
-        hint="How much bigger the writing box is than the frame. Also changed with − and + on the box."
-        options={['2', '3', '4', '5'].map(z => ({ value: z, label: `${z}×` }))}
-        value={String(Math.round(s.mv2Zoom ?? 3))}
-        onChange={v => updateSettings({ mv2Zoom: Number(v) })}
-      />
-      <Section title="Last results" />
-      <Text style={styles.diag}>Opened: {mv2Diag.open}</Text>
-      <Text style={styles.diag}>Page picture: {mv2Diag.picture}</Text>
-      <Text style={styles.diag}>Live pen: {mv2Diag.live}</Text>
-      <Text style={styles.diag}>Writing: {mv2Diag.write}</Text>
-      <Text style={styles.diag}>Erasing: {mv2Diag.erase}</Text>
-      <Text style={styles.tabHint}>
-        Erasing in the box removes every stroke the eraser touches, older writing too (handwriting only,
-        on the current layer).
-      </Text>
-    </View>
-  );
-}
-
-function MagWriteTab({ s }: { s: Settings }) {
-  const [, bump] = useState(0);
-  const [stats, setStats] = useState('');
-  useEffect(() => watchMagDiag(() => bump(n => n + 1)), []);
-  useEffect(() => {
-    const read = () => Toolbar.captureStats().then(t => setStats(t.split('\n')[0]), () => {});
-    read();
-    const t = setInterval(read, 2000);
-    return () => clearInterval(t);
-  }, []);
-  return (
-    <View>
-      <Text style={styles.tabHint}>
-        MagWrite opens a box that shows the page under it enlarged. Write in the box and your writing
-        is added to the page at normal size, so you can fit tiny, neat writing into a small space.
-        The box follows the tool selected on the toolbar or in NOTE: the pen writes, the eraser erases
-        (stroke or region eraser, as chosen; the spot eraser removes whole strokes in the box) and the
-        lasso selects a rectangle around the loop you draw. The bar along the bottom moves the box,
-        zooms it and closes it; a finger dragged on the box moves it too (if turned on below). The pen
-        shows at its real size in the box, so on the page your writing is that size shrunk by the zoom.
-        Works in notes.
-      </Text>
-      <Toggle
-        label="MagWrite"
-        hint="Turns on the gestures below and the MagWrite custom button (choose it for a custom button in the Settings tab)."
-        value={!!s.magOn}
-        onChange={v => updateSettings({ magOn: v })}
-      />
-      <Section title="Open and close" />
+      <Toggle label="MagWrite" hint="Turns on the MagWrite custom button and the finger gestures below." value={!!s.magOn} onChange={v => updateSettings({ magOn: v })} />
       <Toggle
         label="Three fingers"
-        hint="Spread three fingers apart to open the box there; pinch them together to close it."
+        hint="Spread three fingers apart to open MagWrite with the frame there; spread again to zoom in. Pinch to zoom out; at the least zoom (1.5×), a pinch closes it."
         value={s.magThree !== false}
         onChange={v => updateSettings({ magThree: v })}
       />
       <Toggle
         label="Two fingers"
-        hint="The same with two fingers. Off at first: NOTE may use two-finger pinches itself."
+        hint="The same with two fingers. NOTE may use two-finger pinches itself."
         value={!!s.magTwo}
         onChange={v => updateSettings({ magTwo: v })}
       />
-      <Text style={styles.tabHint}>
-        The gestures need Capture's input monitor. The ✕ on the box and the MagWrite custom button
-        always work.
-      </Text>
-      <Text style={styles.diag}>{stats}</Text>
-      <Section title="The box" />
-      <Dropdown
-        label="Zoom"
-        hint="Change it on the box with − and +; the last one is remembered."
-        options={MAG_ZOOMS}
-        value={String(s.magZoom ?? 2)}
-        onChange={v => updateSettings({ magZoom: Number(v) })}
-      />
       <Toggle
-        label="Move the box with a finger"
-        hint="Drag a finger anywhere on the box to move it; the pen still writes. Off: only the ✥ button moves it."
-        value={s.magFingerMove !== false}
-        onChange={v => updateSettings({ magFingerMove: v })}
+        label="Finger taps on the buttons"
+        hint="On: a finger works the zoom window's buttons, and drags the window by its move button, as the pen does. Fingers are ignored while the pen is at the window. Writing is always with the pen."
+        value={!!s.magFingers}
+        onChange={v => updateSettings({ magFingers: v })}
       />
-      <Dropdown
-        label="Box size"
-        options={MAG_SIZES}
+      <Choice
+        label="Zoom window height"
+        hint="The frame's height changes with it."
+        options={[
+          { value: '0', label: 'Small' },
+          { value: '1', label: 'Medium' },
+          { value: '2', label: 'Large' },
+        ]}
         value={String(s.magSize ?? 1)}
         onChange={v => updateSettings({ magSize: Number(v) as 0 | 1 | 2 })}
       />
-      <Section title="For testing" />
+      <Choice
+        label="Zoom"
+        hint="How much bigger the writing box is than the frame: less zoom, larger frame. Also changed with − and + on the box."
+        options={['1.5', '2', '3', '4', '5'].map(z => ({ value: z, label: `${z}×` }))}
+        value={String(s.magScale ?? 2)}
+        onChange={v => updateSettings({ magScale: Number(v) })}
+      />
+      <Section title="Last results" />
       <Text style={styles.diag}>Opened: {magDiag.open}</Text>
-      <Text style={styles.diag}>Stroke format: {magDiag.points}</Text>
+      <Text style={styles.diag}>Page picture: {magDiag.picture}</Text>
+      <Text style={styles.diag}>Finger gesture: {magDiag.gesture}</Text>
       <Text style={styles.diag}>Writing: {magDiag.write}</Text>
       <Text style={styles.diag}>Erasing: {magDiag.erase}</Text>
-      <Text style={styles.diag}>Picture folder: {magDiag.folder}</Text>
-      <Text style={styles.diag}>NOTE redraw: {magDiag.redraw}</Text>
-      <Text style={styles.diag}>Last gesture: {magDiag.gesture}</Text>
-      <Text style={styles.diag}>What the box did (newest first):</Text>
-      {magDiag.log.length === 0 ? <Text style={styles.diag}>  nothing yet</Text> : null}
-      {magDiag.log.map((l, i) => (
-        <Text key={i} style={styles.diag}>
-          {'  '}
-          {l}
-        </Text>
-      ))}
-      <View style={{ height: 40 }} />
+      <Text style={styles.tabHint}>
+        Erasing in the box removes every stroke the eraser touches, older writing too (handwriting only,
+        on the current layer).
+      </Text>
     </View>
   );
 }
@@ -1756,7 +1653,7 @@ function SettingsScreen(): React.JSX.Element {
   const [visible, setVisible] = useState(isShown());
   const [uninstallNote, setUninstallNote] = useState('');
   const [hover, setHover] = useState<{ events: number; near: boolean; fast?: string } | null>(null);
-  const [tab, setTab] = useState<'settings' | 'shapes' | 'tests' | 'capture' | 'magwrite' | 'mv2'>('settings');
+  const [tab, setTab] = useState<'settings' | 'shapes' | 'tests' | 'capture' | 'magwrite'>('settings');
   useEffect(() => {
     Toolbar.hoverStats().then(setHover, () => {});
   }, []);
@@ -1803,10 +1700,10 @@ function SettingsScreen(): React.JSX.Element {
         </Pressable>
       </View>
       <View style={styles.tabBar}>
-        {(['settings', 'shapes', 'tests', 'capture', 'magwrite', 'mv2'] as const).map((t, i) => (
+        {(['settings', 'shapes', 'tests', 'capture', 'magwrite'] as const).map((t, i) => (
           <Pressable key={t} style={[styles.tabBtn, i > 0 && styles.tabDivider, tab === t && styles.tabOn]} onPress={() => setTab(t)}>
             <Text style={[styles.tabText, tab === t && styles.tabTextOn]}>
-              {t === 'settings' ? 'Settings' : t === 'shapes' ? 'Shapes' : t === 'tests' ? 'Test menu' : t === 'capture' ? 'Capture' : t === 'mv2' ? 'MV2' : 'MagWrite'}
+              {t === 'settings' ? 'Settings' : t === 'shapes' ? 'Shapes' : t === 'tests' ? 'Test menu' : t === 'capture' ? 'Capture' : 'MagWrite'}
             </Text>
           </Pressable>
         ))}
@@ -1820,10 +1717,6 @@ function SettingsScreen(): React.JSX.Element {
       ) : tab === 'magwrite' ? (
         <ScrollView {...SCROLL_PROPS}>
           <MagWriteTab s={s} />
-        </ScrollView>
-      ) : tab === 'mv2' ? (
-        <ScrollView {...SCROLL_PROPS}>
-          <MV2Tab s={s} />
         </ScrollView>
       ) : tab === 'shapes' ? (
         <ScrollView {...SCROLL_PROPS}>
@@ -1982,7 +1875,7 @@ function SettingsScreen(): React.JSX.Element {
         </Text>
         <Text style={styles.diag}>Fast screen mode while dragging: {hover?.fast ?? 'not read yet'}</Text>
         <Text style={styles.footer}>
-          Test build 0.5.41. Uses unofficial Supernote system calls; a firmware update may break them.
+          Test build 0.5.42. Uses unofficial Supernote system calls; a firmware update may break them.
         </Text>
       </ScrollView>
       )}

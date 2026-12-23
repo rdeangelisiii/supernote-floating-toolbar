@@ -56,13 +56,11 @@ interface NativeToolbar {
   captureConfig(on: boolean, enabled: string): void;
   captureStats(): Promise<string>;
   deviceInfo(): Promise<{ model: string; board: string; density: number; width: number; height: number }>;
-  /** MagWrite (src/magwrite.ts): gestures on/off, the box, its page picture. */
   /** Back: a full-screen picture of the page being opened, until previewHide (or 5 s). */
   previewShow(path: string): Promise<true | string>;
   previewHide(): void;
   /** Settings open: no ink anywhere on the note under it. */
   setSettingsInkBlock(on: boolean): void;
-  magConfig(on: boolean, two: boolean, three: boolean): void;
   /** Make folder dir if needed; the full path of name in it ('' if it can't be made). */
   picturePath(dir: string, name: string): Promise<string>;
   /** Copy a file (true when done). */
@@ -87,31 +85,24 @@ interface NativeToolbar {
   pickerOpen(title: string, count: number, start: number, isNote: boolean): void;
   pickerSetPicture(page: number, path: string): void;
   pickerClose(): void;
-  /** The pen MagWrite's box draws with (width in mm, NOTE color code, marker look); fingerMove: a finger drag moves the box. */
-  magSetPen(mm: number, color: number, marker: boolean, fingerMove: boolean): void;
-  /** The tool the box follows. */
-  magSetTool(tool: 'pen' | 'erase' | 'region' | 'lasso'): void;
-  /** Whether Capture's input monitor is running. */
-  monitorRunning(): Promise<boolean>;
-  magOpen(cx: number, cy: number, size: number, zoom: number, regionErase: boolean): Promise<true | string>;
-  /** upTo: strokes numbered up to this (since the box opened) are in the picture now. */
-  magSetPage(path: string, pageW: number, pageH: number, upTo: number): void;
-  magErased(strokes: number[][], widthPagePx: number): void;
+  // MagWrite (src/magwrite.ts): the frame on the page and the box that magnifies it.
+  /** x, y: where the frame's center goes (-1: its usual place). */
+  magOpen(height: number, zoom: number, x: number, y: number): Promise<true | string>;
   magClose(): void;
   magIsOpen(): Promise<boolean>;
-  mv2Open(height: number, zoom: number, live: boolean, autoAdvance: boolean): Promise<true | string>;
-  mv2Close(): void;
-  mv2IsOpen(): Promise<boolean>;
-  mv2SetPen(mm: number, color: number, marker: boolean): void;
+  magSetPen(mm: number, color: number, marker: boolean): void;
+  /** Which finger gestures it answers to (events: magGesture). */
+  magGestureConfig(on: boolean, two: boolean, three: boolean): void;
+  /** Its height (0 small, 1 medium, 2 large) or zoom was changed while it's open. */
+  magConfigure(height: number, zoom: number): void;
+  /** Whether a finger can use the buttons on MagWrite's box. */
+  magSetFingers(on: boolean): void;
   /** A picture of the whole page; strokes numbered up to upTo (since the box opened) are in it. */
-  mv2SetPage(path: string, upTo: number): void;
-  mv2NewPage(upTo: number): void;
-  mv2Message(m: string): void;
-  /** Erased strokes, each [width, x, y, x, y, …] in screen pixels, painted out of the box. */
-  mv2Erased(strokes: number[][]): void;
-  mv2Stats(): Promise<string>;
-  magBoxLog(): Promise<string>;
+  magSetPage(path: string, upTo: number): void;
+  magNewPage(upTo: number): void;
   magMessage(m: string): void;
+  /** Erased strokes, each [width, x, y, x, y, …] in screen pixels, painted out of the box. */
+  magErased(strokes: number[][]): void;
 }
 
 export const Toolbar: NativeToolbar = NativeModules.FloatingToolbar;
@@ -129,29 +120,9 @@ export interface TestLine {
   count?: number;
 }
 
-export type MagEvent =
-  | { kind: 'stroke'; points: number[] }
-  | { kind: 'erase'; points: number[]; region: boolean }
-  | { kind: 'prefs'; zoom: number; region: boolean }
-  | { kind: 'lasso'; points: number[] }
-  | { kind: 'outside' }
-  | { kind: 'moved' }
-  | { kind: 'pen'; near: boolean }
-  | { kind: 'closed'; why: string };
-
 /** Insert's page chooser: show a page, insert one, or cancel. */
 export function onPickerEvent(cb: (e: { kind: 'page' | 'pick' | 'pickInk' | 'cancel'; page: number }) => void) {
   return emitter.addListener('pkEvent', cb);
-}
-
-/** MagWrite: something happened in the box. */
-export function onMagEvent(cb: (e: MagEvent) => void) {
-  return emitter.addListener('mwEvent', cb);
-}
-
-/** MagWrite: a spread (open) or pinch (close), x/y its center on screen. */
-export function onMagGesture(cb: (e: { gesture: 'open' | 'close'; x: number; y: number }) => void) {
-  return emitter.addListener('mwGesture', cb);
 }
 
 /** Capture: a screen-wide gesture (arriveHeld, click, doubleClick, fingerTriple, away). */

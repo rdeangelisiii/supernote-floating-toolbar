@@ -92,8 +92,7 @@ Settings, in groups:
   in black, dark gray and light gray (Handwriting detail Coarse/Medium/Fine and Clean up first
   under the custom button); or a text file, from the top of the page and on new pages after it when
   it's longer; a picture always goes on the Main layer; Remove last insert in the eraser panel takes
-  a handwriting insert off again while the page is unchanged), MV2 (opens or closes the two-box
-  MagWrite), Text box (an empty text box with a thin border in the middle of the screen with NOTE's
+  a handwriting insert off again while the page is unchanged), Text box (an empty text box with a thin border in the middle of the screen with NOTE's
   text settings, opened for typing by a double-tap the plugin sends (or double-tap it yourself);
   an empty one is deleted when the next is made), Insert page (saves the note, adds a page after this one with its template, reloads and turns to
   it), or rotate (turns a fixed shape; on Automatic: turns it in the middle, jumps to the opposite edge
@@ -126,30 +125,19 @@ Settings, in groups:
   GitHub token (typed or pasted, or read from a .txt file you pick; saved on the tablet only), Send uploads a report (all diagnostics, settings
   without the token, the test lines) plus the recent system log, and the last recording if chosen,
   to the private test-logs repository.
-- **MagWrite** (fifth tab, a test bed for a future separate plugin; src/magwrite.ts and
-  MagWriteWindow.java): a box that shows the page under it magnified (1.5×-4×, − and + on its
-  bar). Writing in it is shrunk and added to the page as NOTE strokes (official plugin calls:
-  createElement, insertPageElements); the eraser end or the bar's eraser button removes strokes it
-  touches, or (hold the button) those inside a loop. Opens and closes with a three-finger (option:
-  two-finger) spread and pinch, through Capture's input monitor, or with the MagWrite custom button;
-  drag it by ✥ (no ink anywhere while the pen moves it) or with a finger anywhere on it (option).
-  The pen shows at its real size in the box, so the page gets it shrunk by the zoom (thickness =
-  width / zoom). With the box against an edge it shows right up to that edge of the page. The
-  magnified page is cached and each stroke is drawn into it piece by piece as it's written; the
-  page picture isn't refreshed after writing (only after erasing, when the box moves, or when the
-  page changes outside the box). Erased strokes vanish from the box at once; the page's strokes are
-  read once when the box opens and kept up to date locally, not read again for every erase. Marker strokes are stored
-  with NOTE's marker color codes.
-- **MV2** (sixth tab; src/mv2.ts and MV2Window.java): a dashed, see-through frame on the page and
-  a writing box that shows the page under the frame, magnified (2×-5×). The frame only
-  hovers over the page: drag it with a finger or the pen (it has a no-ink area, so it never marks the
-  page) and the box follows what's in it. The box sits at
+- **MagWrite** (fifth tab; src/magwrite.ts and MagWriteWindow.java): small writing made easy. A dashed, see-through frame on the page and
+  a writing box that shows the page under the frame, magnified (1.5×-6×, 2× to start; less zoom, larger frame). The frame only
+  hovers over the page: drag it with a finger or the pen (ink is blocked on the page while the pen
+  hovers over it or drags it) and the box follows what's in it. The box sits at
   the bottom of the screen, or at the top while the frame reaches below three quarters of the screen. Each stroke is added to
-  the page, shrunk, when the pen lifts. Live pen (option, experimental) passes the pen on to the page
-  as input instead, and falls back to adding strokes if NOTE doesn't draw them. The page picture is
-  made on opening, when the frame is let go and after erasing, only while the pen is away. The bar
-  (pen only): move the box, frame up a row, left, right, new row (back to where the frame was dropped,
-  one row down), Pen/Eraser, zoom, close. The frame moving on by itself is an option, off by default.
+  the page, shrunk, when the pen lifts.
+  The page picture is
+  made on opening, when the frame is let go, after erasing, and about 1.5 s after
+  the last touch on the page itself, only while the pen is away. The bar
+  (pen only, or a finger too with an option): move the box, frame up a row, left, right, new row (back to where the frame was dropped,
+  one row down), Pen/Eraser, zoom, close.
+  Finger gestures (options, three or two fingers; they use Capture's input monitor): a spread opens it with the frame
+  there and then zooms in 0.5× at a time; a pinch zooms out, and closes it at 1.5×.
   The box's eraser removes any stroke it touches on the current layer.
 - **Capture** (fourth tab, a test bed for a future separate plugin; sub-tabs Button, Pen tip,
   Eraser, Fingers, Side bar and Log, with the switch and status lines above them): screen-wide gestures, seen

@@ -1,51 +1,51 @@
 /**
- * MagWrite: a magnifying box for writing small. The box (android/.../MagWriteWindow.java) shows
- * the page under it enlarged; strokes written in it come here in page pixels, are turned into
- * NOTE strokes and added to the page. Erasing in the box removes the page's strokes it touches
- * (stroke eraser) or that lie inside the loop (region eraser).
+ * MagWrite: small writing made easy. A dashed frame on the page marks where the writing goes; you write
+ * in a big box that shows the page under the frame, magnified, and each stroke lands in the frame,
+ * shrunk by the zoom.
  *
- * Kept apart from the toolbar (it only reads the pen in use), so it can become its own plugin.
- * Everything here is through the official plugin library, except the gestures (Capture's input
- * monitor) and the no-ink area under the box.
+ * The page picture is made when the box opens, when the frame is let go after dragging
+ * (or moved with the box's arrows), after erasing, and once you stop touching the page itself
+ * (writing or erasing there), never after each stroke in the box, and only while the pen is away.
+ * Strokes are added when the pen lifts.
+ * The native side is android/.../MagWriteWindow.java.
  */
+import { Dimensions, PixelRatio } from 'react-native';
 import { PluginCommAPI, PluginFileAPI, PluginNoteAPI, PointUtils } from 'sn-plugin-lib';
-import { onMagEvent, onMagGesture, Toolbar, type MagEvent } from './native';
-import { getSettings, subscribeSettings, updateSettings, type Settings } from './settings';
+import { Toolbar, emitter } from './native';
+import { getSettings, subscribeSettings, updateSettings } from './settings';
 import { COLOR_DARK_GRAY, COLOR_LIGHT_GRAY, defaultPen, PEN_MARKER, sizeLabel } from './pens';
-import { pagePicture, pictureFolder } from './pictures';
 import { waitForNote, withTimeout } from './notewait';
+import { pagePicture } from './pictures';
 
 type Pt = { x: number; y: number };
+type MagEvent =
+  | { kind: 'stroke'; points: number[] }
+  | { kind: 'erase'; points: number[] }
+  | { kind: 'prefs'; zoom: number }
+  | { kind: 'placed' }
+  | { kind: 'pen'; near: boolean }
+  | { kind: 'closed'; why: string };
 
-/** Last results, for the MagWrite tab. */
-export const magDiag = {
-  open: 'not opened yet',
-  write: 'nothing written yet',
-  erase: 'nothing erased yet',
-  points: 'not checked yet',
-  folder: 'not used yet',
-  redraw: 'not needed yet',
-  gesture: 'none yet',
-  /** The latest things the box did, newest first. */
-  log: [] as string[],
+export const magDiag = { open: 'not opened yet', write: 'nothing written yet', erase: 'nothing erased yet', gesture: 'none seen yet', picture: 'not loaded yet' };
+
+let open = false;
+let page: { path: string; page: number; w: number; h: number; k: number } | null = null;
+type Stroke = { num: number; pts: Pt[]; width: number };
+/** The page's strokes in page pixels, for erasing: read when first needed, forgotten when the page changes. */
+let strokes: Stroke[] | null = null;
+/** NOTE numbers items by their place on the page (they move up when one is deleted), or for good. */
+let positional = true;
+/** Strokes the box has sent since it opened (it counts them the same way), and how many are on the page. */
+let seen = 0;
+let done = 0;
+/** The page was changed and NOTE may not have redrawn it. */
+let dirty = false;
+let penNear = false;
+let queue: Promise<unknown> = Promise.resolve();
+const enqueue = (job: () => Promise<unknown>) => {
+  queue = queue.then(job, job);
+  return queue;
 };
-const diagListeners = new Set<() => void>();
-type DiagKey = Exclude<keyof typeof magDiag, 'log'>;
-function diag(key: DiagKey, text: string) {
-  magDiag[key] = text;
-  diagListeners.forEach(l => l());
-}
-/** Add a line to the event log (the last 8 are kept). */
-function event(text: string) {
-  const t = new Date();
-  const hh = `${t.getHours()}`.padStart(2, '0'), mm = `${t.getMinutes()}`.padStart(2, '0'), ss = `${t.getSeconds()}`.padStart(2, '0');
-  magDiag.log = [`${hh}:${mm}:${ss} ${text}`, ...magDiag.log].slice(0, 8);
-  diagListeners.forEach(l => l());
-}
-export function watchMagDiag(cb: () => void): () => void {
-  diagListeners.add(cb);
-  return () => diagListeners.delete(cb);
-}
 
 function errText(res: any): string {
   if (!res) return 'no answer';
@@ -54,160 +54,167 @@ function errText(res: any): string {
   return JSON.stringify(res).slice(0, 120);
 }
 
-// ------------------------------------------------------------------ state
-
-let open = false;
-let page: { path: string; page: number; w: number; h: number } | null = null;
-let pictureFlip = false; // two picture files in turn, so an old file is never shown as the new one
-let pictureShown = false; // a picture of this page is in the box
-/** Strokes sent by the box since it opened (the box numbers them the same way), and how many
- * of them NOTE has been asked to add so far. */
-let strokesSeen = 0;
-let strokesDone = 0;
-/** The page changed since NOTE last redrew it. */
-let dirty = false;
-/** Stroke points in the note: EMR (the pen's own large grid, the usual) or page pixels. */
-let emr = true;
-/** Pressure scale of the note's strokes (NOTE's own use 0..4095; checked on open). */
-let pressureMax = 4095;
-
-// One page change at a time, in order.
-let queue: Promise<unknown> = Promise.resolve();
-function enqueue<T>(job: () => Promise<T>): Promise<T> {
-  const next = queue.then(job, job);
-  queue = next.catch(() => {});
-  return next;
+function sendPen() {
+  const pen = getSettings().lastPen ?? defaultPen();
+  const mm = Number(sizeLabel(pen.type, pen.width)) || (pen.type === PEN_MARKER ? 3.0 : 0.3);
+  Toolbar.magSetPen(mm, pen.color, pen.type === PEN_MARKER);
 }
 
-// ------------------------------------------------------------------ open / close
+/** The height and zoom the box has now, so it's only told about real changes. */
+let shape = '';
+const shapeKey = (size: number, zoom: number) => `${size}|${zoom}`;
 
-/** Open the box centered at x, y (screen; -1: the default place), or close it if it's open. */
-export async function toggleMagWrite(x = -1, y = -1): Promise<string | null> {
+function sendShape() {
+  const s = getSettings();
+  const size = s.magSize ?? 1, zoom = s.magScale ?? 2;
+  const key = shapeKey(size, zoom);
+  if (key === shape) return;
+  shape = key;
+  Toolbar.magConfigure(size, zoom);
+}
+
+export async function toggleMagWrite(): Promise<string | null> {
   if (open || (await Toolbar.magIsOpen())) {
     closeMagWrite();
     return null;
   }
-  return openMagWrite(x, y);
+  return openMagWrite();
 }
 
-export async function openMagWrite(x = -1, y = -1): Promise<string | null> {
-  const s = getSettings();
-  const [pathRes, pageRes]: any[] = await Promise.all([PluginCommAPI.getCurrentFilePath(), PluginCommAPI.getCurrentPageNum()]);
-  if (!pathRes?.success || !pathRes.result || !pageRes?.success || typeof pageRes.result !== 'number') {
-    diag('open', `no note open (${errText(pathRes)})`);
-    return 'MagWrite works in a note.';
+function closeMagWrite() {
+  Toolbar.magClose();
+  open = false;
+}
+
+let opening = false;
+
+/** Open with the frame's center at x, y (screen; -1: its usual place). Null, or why it didn't work. */
+async function openMagWrite(x = -1, y = -1): Promise<string | null> {
+  if (opening) return null;
+  opening = true;
+  try {
+    return await openAt(x, y);
+  } finally {
+    opening = false;
   }
-  const path: string = pathRes.result;
-  const num: number = pageRes.result;
-  const sizeRes: any = await PluginFileAPI.getPageSize(path, num);
-  const w = sizeRes?.success && sizeRes.result?.width > 0 ? sizeRes.result.width : 0;
-  const h = sizeRes?.success && sizeRes.result?.height > 0 ? sizeRes.result.height : 0;
-  if (!w || !h) {
-    diag('open', `couldn't read the page size (${errText(sizeRes)})`);
-    return "MagWrite couldn't read the page size.";
+}
+
+const ZOOM_MIN = 1.5, ZOOM_MAX = 6, ZOOM_STEP = 0.5; // as the box's own − and +
+
+/** A spread opens MagWrite, then zooms in; a pinch zooms out, and closes it at the least zoom. */
+async function onGesture(e: { gesture: 'open' | 'close'; x: number; y: number }): Promise<void> {
+  const spread = e.gesture === 'open';
+  if (!open) {
+    if (!spread) return;
+    const why = await openMagWrite(e.x, e.y);
+    magDiag.gesture = why ? `spread: ${why}` : 'spread: opened';
+    return;
   }
-  page = { path, page: num, w, h };
-  pictureShown = false;
-  const shown = await Toolbar.magOpen(x, y, s.magSize ?? 1, s.magZoom ?? 2, !!s.magRegion);
-  if (shown !== true) {
-    diag('open', String(shown));
-    return String(shown);
+  if (penNear) return; // a resting hand while writing
+  const zoom = getSettings().magScale ?? 2;
+  if (!spread && zoom <= ZOOM_MIN) {
+    magDiag.gesture = 'pinch at the least zoom: closed';
+    closeMagWrite();
+    return;
   }
-  open = true;
-  strokesSeen = 0;
-  strokesDone = 0;
+  const next = Math.max(ZOOM_MIN, Math.min(ZOOM_MAX, zoom + (spread ? ZOOM_STEP : -ZOOM_STEP)));
+  magDiag.gesture = `${spread ? 'spread' : 'pinch'}: ${next}×`;
+  if (next !== zoom) updateSettings({ magScale: next }); // the box is told by sendShape
+}
+
+async function openAt(x: number, y: number): Promise<string | null> {
+  const got = await currentPage();
+  if (typeof got === 'string') return got;
+  page = got;
+  strokes = null;
+  seen = done = 0;
   dirty = false;
-  sendPen(s);
-  sendTool();
-  startFallbackRefresh();
-  event(`opened on page ${num + 1}, tool: ${boxTool()}`);
-  diag('open', `page ${num + 1}, ${w}×${h}; loading the picture`);
-  void waitForNote(num, 2500).then(() => refreshPicture());
-  void enqueue(checkPointFormat);
-  // Read the page's strokes once now, so the first erase doesn't wait for it.
-  strokeCache = null;
-  void enqueue(() => pageStrokes().then(() => undefined));
+  penNear = false;
+  refreshWaiting = false;
+  pageTouchAt = 0;
+  const s = getSettings();
+  const shown = await Toolbar.magOpen(s.magSize ?? 1, s.magScale ?? 2, x, y);
+  if (shown !== true) return String(shown);
+  open = true;
+  shape = shapeKey(s.magSize ?? 1, s.magScale ?? 2);
+  sendPen();
+  Toolbar.magSetFingers(!!s.magFingers);
+  magDiag.open = `page ${got.page + 1}, ${got.w}×${got.h}; ${s.magScale ?? 2}×`;
+  void waitForNote(got.page, 2500).then(() => refreshPicture());
   return null;
 }
 
-export function closeMagWrite() {
-  open = false;
-  Toolbar.magClose();
+type Page = { path: string; page: number; w: number; h: number; k: number };
+
+/** The page showing now, or why MagWrite can't use it. */
+async function currentPage(): Promise<Page | string> {
+  const [pathRes, pageRes]: any[] = await Promise.all([PluginCommAPI.getCurrentFilePath(), PluginCommAPI.getCurrentPageNum()]);
+  if (!pathRes?.success || !pathRes.result || typeof pageRes?.result !== 'number') return 'MagWrite works in a note.';
+  const path = String(pathRes.result), num = pageRes.result as number;
+  if (page && page.path === path && page.page === num) return page;
+  const size: any = await PluginFileAPI.getPageSize(path, num);
+  const w = size?.success && size.result?.width > 0 ? size.result.width : 0;
+  const h = size?.success && size.result?.height > 0 ? size.result.height : 0;
+  if (!w || !h) return "MagWrite couldn't read the page size.";
+  const screenW = Math.round(Dimensions.get('screen').width * PixelRatio.get()) || w;
+  return { path, page: num, w, h, k: w / screenW };
 }
 
-// ------------------------------------------------------------------ the selected tool
-// The box follows the tool selected on the toolbar or in NOTE (the toolbar reports it).
-
-let tool: 'pen' | 'eraser' | 'lasso' | null = 'pen';
-
-/** The toolbar's tool changed (pen, eraser, lasso; null: something else, treated as the pen). */
-export function magToolChanged(t: string | null) {
-  tool = t === 'eraser' || t === 'lasso' ? t : 'pen';
-  if (open) sendTool();
+/** If the page was turned since, go on with the one showing now (its picture is loaded next). */
+async function followPage(): Promise<void> {
+  const now = await currentPage();
+  if (typeof now === 'string' || !page || now === page) return;
+  page = now;
+  strokes = null;
+  Toolbar.magNewPage(done);
+  refreshSoon(300);
 }
 
-function boxTool(): 'pen' | 'erase' | 'region' | 'lasso' {
-  if (tool === 'lasso') return 'lasso';
-  if (tool === 'eraser') return getSettings().eraserMode === 'region' ? 'region' : 'erase';
-  return 'pen';
-}
+// ------------------------------------------------------------------ the page picture
 
-let sentTool = '';
-function sendTool() {
-  const t = boxTool();
-  if (t !== sentTool || !open) event(`tool: ${t === 'erase' ? 'eraser' : t === 'region' ? 'region eraser' : t}`);
-  sentTool = t;
-  Toolbar.magSetTool(t);
-}
-
-// Without Capture's input monitor the box can't tell when the page is written on outside it, so
-// it refreshes its picture every few seconds instead.
-let fallbackTimer: ReturnType<typeof setInterval> | null = null;
-async function startFallbackRefresh() {
-  if (fallbackTimer) clearInterval(fallbackTimer);
-  fallbackTimer = null;
-  if (await Toolbar.monitorRunning()) return;
-  fallbackTimer = setInterval(() => {
-    if (!open) {
-      if (fallbackTimer) clearInterval(fallbackTimer);
-      fallbackTimer = null;
-      return;
-    }
-    void refreshPicture();
-  }, 5000);
-}
-
-/** The box draws new strokes at the pen's real size, in its color (the page gets them shrunk by the zoom). */
-function sendPen(s: Settings) {
-  const pen = s.lastPen ?? defaultPen();
-  const mm = Number(sizeLabel(pen.type, pen.width)) || (pen.type === PEN_MARKER ? 3.0 : 0.3);
-  Toolbar.magSetPen(mm, pen.color, pen.type === PEN_MARKER, s.magFingerMove !== false);
-}
-
-/**
- * The color code a stroke is stored with in the note. The pen service's codes differ: dark gray
- * -101 is 157 in the note, light gray -102 is 201. Markers are stored one higher (1, 158, 202),
- * as read from a page in the MagWrite tab's Stroke format.
- */
-export function noteColor(type: number, color: number): number {
-  let base = color === COLOR_DARK_GRAY ? 157 : color === COLOR_LIGHT_GRAY ? 201 : color;
-  if (base === 1 || base === 158 || base === 202) base -= 1; // already a marker's code
-  return type === PEN_MARKER && base !== 254 ? base + 1 : base;
-}
-
-/** The pen is over the box: the picture isn't refreshed meanwhile (it would slow the writing). */
-let penInBox = false;
-let refreshWhenPenLeaves = false;
-
-// The picture refresh runs on its own, never in the strokes' queue: strokes never wait for it.
 let refreshing = false;
 let refreshAgain = false;
+let refreshWaiting = false; // wanted while the pen was at the box: made when it leaves
+let pictureFlip = false; // two files in turn, so an old one is never read as the new one
+let refreshJob = 0; // the newest refresh asked for replaces one still waiting
 
-/** Save the note and show its current picture in the box. */
-async function refreshPicture() {
+/** Not with setTimeout: JS timers don't run while a note is showing. */
+function refreshSoon(ms: number) {
+  const job = ++refreshJob;
+  void Toolbar.delay(ms).then(() => {
+    if (job === refreshJob) void refreshPicture();
+  });
+}
+
+let pageTouchAt = 0; // the last touch on the page itself that hasn't ended yet (0: none)
+
+/** The page was changed outside the box: read its strokes again, and renew the picture in a moment. */
+export function magPageChanged(): void {
+  if (!open) return;
+  void enqueue(async () => {
+    strokes = null; // their numbers may have moved: erasing with the old ones could hit another stroke
+  });
+  refreshSoon(1500);
+}
+
+/** A touch on the page, pen or finger (action: 0 down, 1 up, 2 move, 3 canceled). */
+export function magPageTouch(action: number): void {
+  if (!open) return;
+  if (action === 1 || action === 3) {
+    pageTouchAt = 0;
+    magPageChanged();
+  } else pageTouchAt = Date.now();
+}
+
+/** Save the note and show its page in the box. Waits while the pen is at the box. */
+async function refreshPicture(): Promise<void> {
   if (!open || !page) return;
-  if (penInBox) {
-    refreshWhenPenLeaves = true;
+  if (penNear) {
+    refreshWaiting = true;
+    return;
+  }
+  if (pageTouchAt && Date.now() - pageTouchAt < 1500) {
+    refreshSoon(1500); // still writing on the page (its end may never be reported, so look again)
     return;
   }
   if (refreshing) {
@@ -215,160 +222,87 @@ async function refreshPicture() {
     return;
   }
   refreshing = true;
+  const t0 = Date.now();
   try {
+    await queue; // strokes and erasing first, so they are in the picture
+    await followPage();
     const p = page;
-    const upTo = strokesDone; // strokes NOTE has been asked to add before this save
+    const upTo = done;
     await withTimeout(PluginNoteAPI.saveCurrentNote() as Promise<any>, 5000, null);
-    // NOTE sometimes never answers: give up after a few seconds and try once more.
     let res: { path?: string; error?: string } = {};
-    for (let attempt = 0; attempt < 2 && open && page === p; attempt++) {
+    // NOTE sometimes never answers: give up after a few seconds and try once more.
+    for (let i = 0; i < 2 && open && page === p; i++) {
       pictureFlip = !pictureFlip;
-      res = await withTimeout(pagePicture(p.path, p.page, pictureFlip ? 'magwrite-page-a.png' : 'magwrite-page-b.png'), 5000, {
-        error: 'NOTE took too long',
-      });
+      res = await withTimeout(pagePicture(p.path, p.page, pictureFlip ? 'magwrite-page-a.png' : 'magwrite-page-b.png'), 5000, { error: 'NOTE took too long' });
       if (res.path) break;
     }
-    diag('folder', pictureFolder);
-    if (!res.path) {
-      diag('open', `page picture failed (${res.error})`);
-      if (open && page === p && !pictureShown) Toolbar.magMessage("Couldn't load this page");
-    } else if (open && page === p) {
-      pictureShown = true;
-      Toolbar.magSetPage(res.path, p.w, p.h, upTo);
-      if (magDiag.open.endsWith('loading the picture')) diag('open', `page ${p.page + 1}, ${p.w}×${p.h}`);
+    if (!open || page !== p) return;
+    if (res.path) {
+      Toolbar.magSetPage(res.path, upTo);
+      magDiag.picture = `loaded in ${Date.now() - t0} ms`;
+    } else {
+      Toolbar.magMessage("Couldn't load this page");
+      magDiag.picture = `failed (${res.error})`;
     }
   } catch (e) {
-    diag('open', `page picture failed (${String(e)})`);
+    magDiag.picture = `failed (${String(e)})`;
   } finally {
     refreshing = false;
     if (refreshAgain) {
       refreshAgain = false;
-      refreshSoon(500);
+      refreshSoon(300);
     }
   }
-}
-
-let refreshTimer: ReturnType<typeof setTimeout> | null = null;
-/** Refresh the picture once writing pauses (each refresh saves the note and redraws). */
-function refreshSoon(ms = 1500) {
-  if (refreshTimer) clearTimeout(refreshTimer);
-  refreshTimer = setTimeout(() => {
-    refreshTimer = null;
-    void refreshPicture();
-  }, ms);
-}
-
-/**
- * NOTE adds the strokes but may not show them until something else changes: turn to the same
- * page again so it redraws (if that fails, reload the note).
- */
-async function redrawNote(p: { page: number } | null, why: string) {
-  if (!p || !dirty) return;
-  dirty = false;
-  try {
-    const j: any = await PluginCommAPI.jumpToPage(p.page);
-    if (j?.success && j.result !== false) {
-      diag('redraw', `turned to the same page (${why})`);
-      return;
-    }
-    const r: any = await PluginCommAPI.reloadFile();
-    diag('redraw', r?.success && r.result !== false ? `reloaded the note (${why})` : `failed (${errText(j)}; ${errText(r)})`);
-  } catch (e) {
-    diag('redraw', `failed (${String(e)})`);
-  }
-}
-
-/** Look at one of the page's strokes to tell how points and pressures are stored. */
-async function checkPointFormat() {
-  if (!page) return;
-  try {
-    const res: any = await PluginFileAPI.getElements(page.page, page.path);
-    const list: any[] = res?.success && Array.isArray(res.result) ? res.result : [];
-    const st = list.find(e => e?.type === 0 && e.stroke?.points);
-    if (!st) {
-      diag('points', 'no strokes on this page to check; assuming the pen grid (EMR)');
-      return;
-    }
-    const n = Math.min(await st.stroke.points.size(), 50);
-    const pts: Pt[] = await st.stroke.points.getRange(0, n);
-    const maxX = Math.max(...pts.map(p => p.x)), maxY = Math.max(...pts.map(p => p.y));
-    emr = maxX > page.w * 1.2 || maxY > page.h * 1.2;
-    let pmax = 0;
-    try {
-      const pn = Math.min(await st.stroke.pressures.size(), 50);
-      const pr: number[] = await st.stroke.pressures.getRange(0, pn);
-      pmax = Math.max(0, ...pr);
-    } catch {
-      // no pressures
-    }
-    if (pmax > 0 && pmax <= 1.001) pressureMax = 1;
-    // Each different kind of stroke on the page: pen type / color code / thickness.
-    const kinds: string[] = [];
-    for (const e of list) {
-      if (e?.type !== 0 || !e.stroke) continue;
-      const k = `${e.stroke.penType}/${e.stroke.penColor}/${e.thickness}`;
-      if (!kinds.includes(k)) kinds.push(k);
-      if (kinds.length >= 12) break;
-    }
-    diag('points', `${emr ? 'pen grid (EMR)' : 'page pixels'}; pressure up to ${pmax || '?'}; strokes (type/color/thickness): ${kinds.join(', ')}`);
-  } catch (e) {
-    diag('points', `check failed (${String(e)})`);
-  }
-}
-
-// ------------------------------------------------------------------ coordinates
-
-function toNote(p: Pt): Pt {
-  if (!emr || !page) return p;
-  return PointUtils.androidPoint2Emr(p, { width: page.w, height: page.h });
-}
-
-function fromNote(p: Pt): Pt {
-  if (!emr || !page) return p;
-  return PointUtils.emrPoint2Android(p, { width: page.w, height: page.h });
 }
 
 // ------------------------------------------------------------------ writing
 
+/**
+ * The color code a stroke is stored with in the note. The pen service's codes differ: dark gray
+ * -101 is 157 in the note, light gray -102 is 201. Markers are stored one higher (1, 158, 202),
+ * as read from a page in the MagWrite tab's Stroke format.
+ */
+function noteColor(type: number, color: number): number {
+  let base = color === COLOR_DARK_GRAY ? 157 : color === COLOR_LIGHT_GRAY ? 201 : color;
+  if (base === 1 || base === 158 || base === 202) base -= 1; // already a marker's code
+  return type === PEN_MARKER && base !== 254 ? base + 1 : base;
+}
+
+function toNote(p: Pt): Pt {
+  return PointUtils.androidPoint2Emr(p, { width: page!.w, height: page!.h });
+}
+
+/** After each stroke: add it to the page (the pen in use, at its own size). */
 async function addStroke(xyp: number[]) {
+  await followPage();
   if (!page) return;
   const pen = getSettings().lastPen ?? defaultPen();
-  const pts: Pt[] = [];
-  const pressures: number[] = [];
   const pagePts: Pt[] = [];
+  const pressures: number[] = [];
   for (let i = 0; i + 2 < xyp.length; i += 3) {
-    pagePts.push({ x: xyp[i], y: xyp[i + 1] });
-    pts.push(toNote({ x: xyp[i], y: xyp[i + 1] }));
-    pressures.push(Math.round(Math.max(0.05, Math.min(1, xyp[i + 2])) * pressureMax));
+    pagePts.push({ x: xyp[i] * page.k, y: xyp[i + 1] * page.k });
+    pressures.push(Math.round(Math.max(0.05, Math.min(1, xyp[i + 2])) * 4095));
   }
-  if (pts.length === 0) return;
-  if (pts.length === 1) {
-    pts.push({ x: pts[0].x + 1, y: pts[0].y });
+  if (pagePts.length === 1) {
+    pagePts.push({ x: pagePts[0].x + 1, y: pagePts[0].y });
     pressures.push(pressures[0]);
   }
+  if (pagePts.length < 2) return;
+  const pts = pagePts.map(toNote);
   try {
     const made: any = await PluginCommAPI.createElement(0);
     const el = made?.success ? made.result : null;
     if (!el?.stroke) {
-      diag('write', `couldn't create a stroke (${errText(made)})`);
+      magDiag.write = `couldn't create a stroke (${errText(made)})`;
       return;
     }
     el.type = 0;
     el.pageNum = page.page;
-    // The box shows the pen at its real size, so on the page the stroke is that size shrunk by the zoom.
-    const zoom = getSettings().magZoom || 2;
-    const thickness = Math.max(100, Math.round(pen.width / zoom));
-    const color = noteColor(pen.type, pen.color);
-    el.thickness = thickness;
+    el.thickness = pen.width;
     el.stroke.penType = pen.type;
-    el.stroke.penColor = color;
-    if (emr) {
-      el.maxX = PointUtils.getRealMaxX({ width: page.w, height: page.h });
-      el.maxY = PointUtils.getRealMaxY({ width: page.w, height: page.h });
-    } else {
-      el.maxX = page.w;
-      el.maxY = page.h;
-    }
+    el.stroke.penColor = noteColor(pen.type, pen.color);
+    el.maxX = PointUtils.getRealMaxX({ width: page.w, height: page.h });
+    el.maxY = PointUtils.getRealMaxY({ width: page.w, height: page.h });
     const okP = await el.stroke.points.setRange(0, pts.length, pts);
     if (!okP) for (let i = 0; i < pts.length; i++) await el.stroke.points.add(i, pts[i]);
     try {
@@ -378,15 +312,11 @@ async function addStroke(xyp: number[]) {
       // pressures optional
     }
     const res: any = await PluginCommAPI.insertPageElements([el], page.page, null);
-    if (!res?.success || res.result === false) {
-      diag('write', `NOTE refused the stroke (${errText(res)})`);
-      event(`stroke refused (${errText(res)})`);
-    } else {
-      diag('write', `added a stroke of ${pts.length} points (type ${pen.type}, color ${color}, thickness ${thickness} = ${pen.width} / ${zoom}×)`);
-      event(`wrote a stroke (type ${pen.type}, color ${color}, thickness ${thickness})`);
-      // Keep our own copy for erasing (no re-reading the page): its number from NOTE, its points as written.
-      await rememberStroke(thickness, pagePts);
+    if (!res?.success || res.result === false) magDiag.write = `NOTE refused the stroke (${errText(res)})`;
+    else {
+      magDiag.write = `added a stroke of ${pts.length} points`;
       dirty = true;
+      strokes = null; // read again at the next erase
     }
     try {
       await el.recycle();
@@ -394,66 +324,11 @@ async function addStroke(xyp: number[]) {
       // nothing to free
     }
   } catch (e) {
-    diag('write', `failed (${String(e)})`);
-  }
-  // No picture refresh after writing: the box already shows the stroke as written.
-}
-
-/** The stroke just added: its number on the page goes into the erase copy (and its kept thickness to Diagnostics). */
-async function rememberStroke(sent: number, pts: Pt[]) {
-  try {
-    const res: any = await PluginFileAPI.getLastElement();
-    const el = res?.success ? res.result : null;
-    const t = el?.thickness;
-    if (typeof t === 'number' && t !== sent) event(`NOTE kept thickness ${t} (sent ${sent})`);
-    // Only trusted when it's really this stroke (same number of points), else the copy is read again.
-    let same = false;
-    try {
-      same = typeof el?.numInPage === 'number' && (await el.stroke?.points?.size()) === pts.length;
-    } catch {
-      same = false;
-    }
-    if (strokeCache && same) strokeCache.push({ num: el.numInPage, pts });
-    else strokeCache = null; // read again at the next erase
-  } catch {
-    strokeCache = null;
+    magDiag.write = `failed (${String(e)})`;
   }
 }
 
 // ------------------------------------------------------------------ erasing
-
-/** The page's strokes in page pixels, read once and kept until the page changes. */
-let strokeCache: { num: number; pts: Pt[] }[] | null = null;
-let numsPositional = true;
-
-async function pageStrokes(): Promise<{ num: number; pts: Pt[] }[]> {
-  if (strokeCache) return strokeCache;
-  if (!page) return [];
-  await PluginNoteAPI.saveCurrentNote();
-  const res: any = await PluginFileAPI.getElements(page.page, page.path);
-  const list: any[] = res?.success && Array.isArray(res.result) ? res.result : [];
-  const out: { num: number; pts: Pt[] }[] = [];
-  for (const e of list) {
-    if (e?.type !== 0 || !e.stroke?.points || typeof e.numInPage !== 'number') continue;
-    try {
-      const n = await e.stroke.points.size();
-      const pts: Pt[] = await e.stroke.points.getRange(0, n);
-      out.push({ num: e.numInPage, pts: pts.map(fromNote) });
-    } catch {
-      // unreadable stroke: skip
-    }
-  }
-  // How NOTE numbers items: by their place on the page (0, 1, 2, …) or by a lasting number.
-  try {
-    const nl: any = await PluginFileAPI.getElementNumList(page.path, page.page);
-    const list: number[] = nl?.success && Array.isArray(nl.result) ? nl.result : [];
-    numsPositional = list.length === 0 || list.every((n, i) => n === i);
-  } catch {
-    numsPositional = true;
-  }
-  strokeCache = out;
-  return out;
-}
 
 function distToSegment(p: Pt, a: Pt, b: Pt): number {
   const dx = b.x - a.x, dy = b.y - a.y;
@@ -463,7 +338,7 @@ function distToSegment(p: Pt, a: Pt, b: Pt): number {
 }
 
 /** Whether a stroke's line comes within r of the eraser's path (both checked as lines, not dots). */
-export function touches(pts: Pt[], path: Pt[], r: number): boolean {
+function touches(pts: Pt[], path: Pt[], r: number): boolean {
   if (pts.length === 0) return false;
   const near = (p: Pt, line: Pt[]) => {
     if (line.length === 1) return Math.hypot(p.x - line[0].x, p.y - line[0].y) <= r;
@@ -473,180 +348,133 @@ export function touches(pts: Pt[], path: Pt[], r: number): boolean {
   return pts.some(p => near(p, path)) || path.some(p => near(p, pts));
 }
 
-function inside(p: Pt, poly: Pt[]): boolean {
-  let c = false;
-  for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
-    const a = poly[i], b = poly[j];
-    if (a.y > p.y !== b.y > p.y && p.x < ((b.x - a.x) * (p.y - a.y)) / (b.y - a.y) + a.x) c = !c;
-  }
-  return c;
+function fromNote(p: Pt): Pt {
+  return PointUtils.emrPoint2Android(p, { width: page!.w, height: page!.h });
 }
 
-async function erase(xy: number[], region: boolean) {
-  if (!page) return;
-  const path: Pt[] = [];
-  for (let i = 0; i + 1 < xy.length; i += 2) path.push({ x: xy[i], y: xy[i + 1] });
-  if (path.length === 0) return;
-  try {
-    // The eraser reaches about 1.5 mm from its path (page pixels: about 300 per inch on a page
-    // 1404 wide, scaled for other pages).
-    const radius = Math.max(6, (page.w / 1404) * 300 / 25.4 * 1.5);
-    const find = (strokes: { num: number; pts: Pt[] }[]) =>
-      strokes.filter(s => {
-        if (region) {
-          if (path.length < 3) return false;
-          const inCount = s.pts.filter(p => inside(p, path)).length;
-          return s.pts.length > 0 && inCount / s.pts.length >= 0.9;
-        }
-        return touches(s.pts, path, radius);
-      });
-    let hit = find(await pageStrokes());
-    if (hit.length === 0) {
-      // NOTE may not have saved the latest strokes yet: save, wait a moment and read again.
-      strokeCache = null;
-      await new Promise(r => setTimeout(r, 400));
-      hit = find(await pageStrokes());
+/** Every stroke on the page (older writing too). */
+async function pageStrokes(): Promise<Stroke[]> {
+  if (strokes || !page) return strokes ?? [];
+  await withTimeout(PluginNoteAPI.saveCurrentNote() as Promise<any>, 5000, null);
+  const [res, nl]: any[] = await Promise.all([PluginFileAPI.getElements(page.page, page.path), PluginFileAPI.getElementNumList(page.path, page.page)]);
+  const out: Stroke[] = [];
+  for (const e of res?.success && Array.isArray(res.result) ? res.result : []) {
+    if (e?.type !== 0 || !e.stroke?.points || typeof e.numInPage !== 'number') continue;
+    try {
+      const pts: Pt[] = await e.stroke.points.getRange(0, await e.stroke.points.size());
+      // Thickness is about 1200 to a millimeter; a page 1404 wide has 300 pixels to an inch.
+      out.push({ num: e.numInPage, pts: pts.map(fromNote), width: ((e.thickness ?? 400) / 1200) * 11.8 * (page.w / 1404) });
+    } catch {
+      // unreadable stroke: skip
     }
-    if (hit.length === 0) {
-      diag('erase', 'nothing under the eraser');
-      event(`${region ? 'region erase' : 'erase'}: nothing under it`);
+  }
+  const nums: number[] = nl?.success && Array.isArray(nl.result) ? nl.result : [];
+  positional = nums.every((n, i) => n === i);
+  strokes = out;
+  return out;
+}
+
+async function erase(xy: number[]) {
+  await followPage();
+  if (!page) return;
+  const p = page;
+  const path: Pt[] = [];
+  for (let i = 0; i + 1 < xy.length; i += 2) path.push({ x: xy[i] * p.k, y: xy[i + 1] * p.k });
+  if (!path.length) return;
+  const reach = Math.max(6, (p.w / 1404) * 11.8);
+  try {
+    let hit = (await pageStrokes()).filter(m => touches(m.pts, path, reach));
+    if (!hit.length) {
+      // NOTE may not have saved the latest strokes yet: read once more.
+      strokes = null;
+      await Toolbar.delay(400);
+      hit = (await pageStrokes()).filter(m => touches(m.pts, path, reach));
+    }
+    if (!hit.length) {
+      magDiag.erase = 'nothing under the eraser';
       return;
     }
-    const t0 = Date.now();
-    const nums = hit.map(s => s.num);
-    const res: any = await PluginCommAPI.deletePageElements(nums, page.page, null);
+    const nums = hit.map(m => m.num);
+    const res: any = await PluginCommAPI.deletePageElements(nums, p.page, null);
     if (!res?.success || res.result === false) {
-      diag('erase', `NOTE refused (${errText(res)})`);
-      strokeCache = null;
-    } else {
-      // Gone from the box at once (painted out), and from our copy without reading the page again.
-      Toolbar.magErased(
-        hit.map(s => s.pts.flatMap(p => [p.x, p.y])),
-        radius * 1.6,
-      );
-      await forgetStrokes(nums);
-      diag('erase', `erased ${hit.length} stroke${hit.length === 1 ? '' : 's'} in ${Date.now() - t0} ms`);
-      event(`${region ? 'region erase' : 'erase'}: removed ${hit.length} stroke${hit.length === 1 ? '' : 's'}`);
-      dirty = true;
+      magDiag.erase = `NOTE refused (${errText(res)})`;
+      strokes = null;
+      return;
     }
+    dirty = true;
+    Toolbar.magErased(hit.map(m => [(m.width * 1.5 + 6) / p.k, ...m.pts.flatMap(q => [q.x / p.k, q.y / p.k])]));
+    const gone = new Set(nums);
+    const left = (strokes ?? []).filter(m => !gone.has(m.num));
+    if (positional) for (const m of left) m.num -= nums.filter(n => n < m.num).length;
+    strokes = left;
+    magDiag.erase = `erased ${hit.length} stroke${hit.length === 1 ? '' : 's'}`;
+    refreshSoon(4000);
   } catch (e) {
-    diag('erase', `failed (${String(e)})`);
-    strokeCache = null;
+    strokes = null;
+    magDiag.erase = `failed (${String(e)})`;
   }
-  // The real page picture later, once the pen has been away a while.
-  refreshSoon(6000);
 }
 
-/**
- * Take deleted strokes out of our copy. If NOTE numbers items by their place on the page (0, 1, 2,
- * …), the ones after a deleted item move up, so they're renumbered.
- */
-async function forgetStrokes(nums: number[]) {
-  if (!strokeCache) return;
-  const gone = new Set(nums);
-  const left = strokeCache.filter(s => !gone.has(s.num));
-  if (numsPositional) {
-    const sorted = [...nums].sort((a, b) => a - b);
-    for (const s of left) {
-      let shift = 0;
-      while (shift < sorted.length && sorted[shift] < s.num) shift++;
-      s.num -= shift;
-    }
-  }
-  strokeCache = left;
-}
-
-// ------------------------------------------------------------------ lasso
-
-/** Lasso a rectangle around the loop drawn in the box (a plugin can only lasso rectangles). */
-async function lasso(xy: number[]) {
-  if (!page) return;
-  const xs: number[] = [], ys: number[] = [];
-  for (let i = 0; i + 1 < xy.length; i += 2) {
-    xs.push(xy[i]);
-    ys.push(xy[i + 1]);
-  }
-  if (xs.length < 2) return;
-  const rect = {
-    left: Math.round(Math.min(...xs)),
-    top: Math.round(Math.min(...ys)),
-    right: Math.round(Math.max(...xs)),
-    bottom: Math.round(Math.max(...ys)),
-  };
+/** NOTE may not show added or deleted strokes until it redraws: turn to the same page again. */
+async function redrawNote(p: Page | null) {
+  if (!p || !dirty) return;
+  dirty = false;
   try {
-    await PluginNoteAPI.saveCurrentNote();
-    const res: any = await PluginCommAPI.lassoElements(rect);
-    event(res?.success && res.result !== false ? 'lassoed a rectangle around the loop' : `lasso failed (${errText(res)})`);
-  } catch (e) {
-    event(`lasso failed (${String(e)})`);
+    await PluginCommAPI.jumpToPage(p.page);
+  } catch {
+    // shown at the next redraw
   }
 }
-
-// ------------------------------------------------------------------ wiring
 
 function onEvent(e: MagEvent) {
   if (e.kind === 'stroke') {
-    strokesSeen++;
-    const no = strokesSeen;
+    const no = ++seen;
     void enqueue(async () => {
       await addStroke(e.points);
-      strokesDone = Math.max(strokesDone, no);
+      done = Math.max(done, no);
     });
-  } else if (e.kind === 'lasso') {
-    void enqueue(() => lasso(e.points));
-  } else if (e.kind === 'outside') {
-    // Written or erased on the page outside the box: refresh the picture once the pen pauses.
-    if (open) refreshSoon(1200);
-  } else if (e.kind === 'pen') {
-    penInBox = e.near;
-    if (!e.near && refreshWhenPenLeaves) {
-      refreshWhenPenLeaves = false;
+  } else if (e.kind === 'placed') refreshSoon(200);
+  else if (e.kind === 'pen') {
+    penNear = e.near;
+    if (!e.near && refreshWaiting) {
+      refreshWaiting = false;
       refreshSoon(300);
     }
-  } else if (e.kind === 'moved') {
-    const p = page;
-    event('box moved');
-    void enqueue(() => redrawNote(p, 'box moved'));
-    refreshSoon(600);
   }
-  else if (e.kind === 'erase') void enqueue(() => erase(e.points, e.region));
-  else if (e.kind === 'prefs') updateSettings({ magZoom: e.zoom, magRegion: e.region });
+  else if (e.kind === 'erase') void enqueue(() => erase(e.points));
+  else if (e.kind === 'prefs') {
+    // Changed on the box itself: it has it already.
+    const s = getSettings();
+    shape = shapeKey(s.magSize ?? 1, e.zoom);
+    updateSettings({ magScale: e.zoom });
+  }
   else if (e.kind === 'closed') {
     const p = page;
-    event(`closed${e.why && e.why !== 'closed' ? ` (${e.why})` : ''}`);
-    if (e.why === 'closed' || e.why === '') void enqueue(() => redrawNote(p, 'box closed'));
     open = false;
     page = null;
-    strokeCache = null;
-    penInBox = false;
-    refreshWhenPenLeaves = false;
+    strokes = null;
+    if (e.why !== 'left NOTE') void enqueue(() => redrawNote(p));
   }
 }
 
-function configure(s: Settings) {
-  Toolbar.magConfig(!!s.magOn, !!s.magTwo, s.magThree !== false);
-}
-
-/** Start listening (called once from index.js). */
+/** Start listening (called once at startup). */
 export function startMagWrite() {
-  onMagEvent(onEvent);
-  onMagGesture(g => {
-    diag('gesture', `${g.gesture === 'open' ? 'spread' : 'pinch'} at ${g.x}, ${g.y}`);
-    if (!getSettings().magOn) return;
-    if (g.gesture === 'open' && !open) void openMagWrite(g.x, g.y);
-    else if (g.gesture === 'close' && open) closeMagWrite();
-  });
-  configure(getSettings());
-  let last = '';
-  subscribeSettings(s => {
-    const key = `${s.magOn}|${s.magTwo}|${s.magThree}`;
-    if (key !== last) {
-      last = key;
-      configure(s);
-    }
-    if (open) {
-      sendPen(s);
-      sendTool(); // the eraser type may have changed
-    }
+  emitter.addListener('magEvent', onEvent);
+  emitter.addListener('magGesture', e => void onGesture(e));
+  let gestures = '';
+  const sendGestures = () => {
+    const s = getSettings();
+    const key = `${!!s.magOn}|${!!s.magTwo}|${s.magThree !== false}`;
+    if (key === gestures) return;
+    gestures = key;
+    Toolbar.magGestureConfig(!!s.magOn, !!s.magTwo, s.magThree !== false);
+  };
+  sendGestures();
+  subscribeSettings(() => {
+    sendGestures();
+    if (!open) return;
+    sendPen();
+    Toolbar.magSetFingers(!!getSettings().magFingers);
+    sendShape();
   });
 }

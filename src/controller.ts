@@ -1,6 +1,5 @@
 // What the toolbar buttons do. Runs in the plugin's background JS runtime.
-import { magToolChanged, toggleMagWrite } from './magwrite';
-import { toggleMV2 } from './mv2';
+import { magPageChanged, magPageTouch, toggleMagWrite } from './magwrite';
 import { dropInsert } from './insertscreen';
 import { pagePicture, pictureFolders, pluginFolder, templatePicture } from './pictures';
 import { insertDiag, removableInsert, removeLastInsert, runInsert } from './insert';
@@ -70,7 +69,6 @@ function setActive(tool: ToolId | null) {
   if (tool === activeTool) return;
   activeTool = tool;
   Toolbar.setActiveTool(tool ?? '');
-  magToolChanged(tool);
 }
 let openMenu: 'pen' | 'lasso' | 'eraser' | 'eraseConfirm' | 'note' | 'shrink' | null = null;
 let shown = false; // what the user asked for: toolbar on or off
@@ -338,7 +336,6 @@ function customsForToolbar(s: Settings): string {
     if (c.action === 'insertPage') return [{ ...base, icon: 'insert' }];
     if (c.action === 'insert') return [{ ...base, icon: 'tray' }];
     if (c.action === 'magwrite') return [{ ...base, icon: 'magnify' }];
-    if (c.action === 'mv2') return [{ ...base, icon: 'text', text: 'M2' }];
     return [{ ...base, icon: 'text', text: symbols[c.action] ?? '?' }];
   });
   return JSON.stringify(list);
@@ -360,15 +357,6 @@ async function onCustom(id: CustomId): Promise<void> {
       return;
     }
     await selectTool(id);
-    return;
-  }
-  if (c.action === 'mv2') {
-    if (!getSettings().mv2On) {
-      showNote('MV2 is off. Turn it on in Settings > MV2.');
-      return;
-    }
-    const why = await toggleMV2();
-    if (why) showNote(why);
     return;
   }
   if (c.action === 'magwrite') {
@@ -1333,6 +1321,8 @@ async function onButton(button: ButtonId): Promise<void> {
   if (button === 'custom1' || button === 'custom2' || button === 'custom3') {
     closeMenu();
     await onCustom(button);
+    const did = customOf(button)?.action;
+    if (did !== 'favorite' && did !== 'eraser' && did !== 'magwrite') magPageChanged();
     return;
   }
   if (button === 'settings') {
@@ -1368,6 +1358,9 @@ async function onButton(button: ButtonId): Promise<void> {
   else if (button === 'lasso') showLassoMenu();
   else showEraserMenu();
 }
+
+/** Panel items that change what's on the page. */
+const CHANGES_PAGE = new Set(['eraseAllYes', 'clearPageYes', 'restorePage', 'removeInsert', 'shrinkYes']);
 
 async function onMenuOption(id: string): Promise<void> {
   if (id === 'menuClose') {
@@ -1680,6 +1673,7 @@ function listenToTouches() {
         }
         const action = (ev?.action ?? -1) & 0xff;
         if (action === 0) lastTouchAt = Date.now();
+        magPageTouch(action);
         if (tapFingers.size === 0 || ev?.toolType !== 1) return;
         if (action === 0) gestureFingers = 0; // first finger down: new touch
         gestureFingers = Math.max(gestureFingers, ev?.pointerCount ?? 0);
@@ -1722,9 +1716,13 @@ export async function startToolbar(): Promise<void> {
     onButton(b).catch(e => log('tap failed', e));
   });
   onOption(id => {
-    onMenuOption(id).catch(e => {
-      log('option failed', e);
-    });
+    onMenuOption(id)
+      .catch(e => {
+        log('option failed', e);
+      })
+      .then(() => {
+        if (CHANGES_PAGE.has(id)) magPageChanged();
+      });
   });
   onMenuClosed(() => {
     openMenu = null;
