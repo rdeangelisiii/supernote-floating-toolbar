@@ -1,6 +1,7 @@
 // What the toolbar buttons do. Runs in the plugin's background JS runtime.
 import { magToolChanged, toggleMagWrite } from './magwrite';
 import { toggleMV2 } from './mv2';
+import { dropInsert } from './insertscreen';
 import { pagePicture, pictureFolders, pluginFolder, templatePicture } from './pictures';
 import { insertDiag, removableInsert, removeLastInsert, runInsert } from './insert';
 import { checkShapes, prepareForInsert, undoPrepare } from './reinsert';
@@ -383,7 +384,8 @@ async function onCustom(id: CustomId): Promise<void> {
     closeMenu();
     let why: string | null;
     try {
-      why = await runInsert(screen, settingsOpen, insertPageAfter);
+      if (settingsOpen) setSettingsOpen(false); // Insert closes it: the chooser opens behind an open screen
+      why = await runInsert(screen, insertPageAfter);
     } catch (e) {
       why = String(e instanceof Error ? e.message : e);
     }
@@ -1322,6 +1324,7 @@ async function onButton(button: ButtonId): Promise<void> {
     // A 3 s finger hold on the toolbar: open Settings (never closes it).
     closeMenu();
     if (!settingsOpen) {
+      dropInsert();
       setSettingsOpen(true);
       await PluginManager.showPluginView();
     }
@@ -1339,6 +1342,7 @@ async function onButton(button: ButtonId): Promise<void> {
       setSettingsOpen(false);
       await PluginManager.closePluginView();
     } else {
+      dropInsert();
       setSettingsOpen(true);
       await PluginManager.showPluginView();
     }

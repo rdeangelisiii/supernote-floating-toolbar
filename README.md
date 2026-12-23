@@ -141,12 +141,16 @@ Settings, in groups:
   read once when the box opens and kept up to date locally, not read again for every erase. Marker strokes are stored
   with NOTE's marker color codes.
 - **MV2** (sixth tab; src/mv2.ts and MV2Window.java): a dashed, see-through frame on the page and
-  a writing box at the bottom of the screen. Each stroke written in the box lands in the frame,
-  shrunk by the zoom (2×-5×). Live pen (option): the pen is passed on to the page as input while
-  writing, so NOTE draws it (experimental); off: each stroke is added when the pen lifts. The bar:
-  move the box, frame up a line, left, right, new line, Pen/Eraser, zoom, close; the frame moves
-  on by itself when writing reaches the box's right side (option). The box erases strokes written
-  with MV2 since it opened.
+  a writing box that shows the page under the frame, magnified (2×-5×). The frame only
+  hovers over the page: drag it with a finger or the pen (it has a no-ink area, so it never marks the
+  page) and the box follows what's in it. The box sits at
+  the bottom of the screen, or at the top while the frame reaches below three quarters of the screen. Each stroke is added to
+  the page, shrunk, when the pen lifts. Live pen (option, experimental) passes the pen on to the page
+  as input instead, and falls back to adding strokes if NOTE doesn't draw them. The page picture is
+  made on opening, when the frame is let go and after erasing, only while the pen is away. The bar
+  (pen only): move the box, frame up a row, left, right, new row (back to where the frame was dropped,
+  one row down), Pen/Eraser, zoom, close. The frame moving on by itself is an option, off by default.
+  The box's eraser removes any stroke it touches on the current layer.
 - **Capture** (fourth tab, a test bed for a future separate plugin; sub-tabs Button, Pen tip,
   Eraser, Fingers, Side bar and Log, with the switch and status lines above them): screen-wide gestures, seen
   through an Android input monitor (unofficial), switch NOTE's tool whether the toolbar shows or

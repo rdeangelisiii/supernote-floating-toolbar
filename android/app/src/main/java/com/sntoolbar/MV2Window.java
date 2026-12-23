@@ -2,6 +2,8 @@ package com.sntoolbar;
 
 import android.annotation.SuppressLint;
 import android.content.Context;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
 import android.graphics.Canvas;
 import android.graphics.DashPathEffect;
 import android.graphics.Paint;
@@ -10,6 +12,8 @@ import android.graphics.PixelFormat;
 import android.graphics.Rect;
 import android.graphics.RectF;
 import android.os.Build;
+import android.os.Handler;
+import android.os.Looper;
 import android.os.SystemClock;
 import android.util.DisplayMetrics;
 import android.view.Gravity;
@@ -25,16 +29,20 @@ import java.util.concurrent.Executors;
 
 /**
  * MV2 (two boxes): a dashed frame on the page shows where the writing goes; you write in a big box
- * elsewhere (at the bottom by default) and each stroke lands in the frame, shrunk by the zoom.
+ * elsewhere, which shows the page under the frame, magnified, and each stroke lands in the frame,
+ * shrunk by the zoom.
  *
  * Two ways for a stroke to reach the page:
+ *  - after each stroke (the default): the stroke is handed to JS when the pen lifts, which adds it;
  *  - live: the pen's movement is passed on to the page as pen input as you write, so NOTE draws it
- *    itself (experimental: NOTE may only draw what the real pen hardware reports);
- *  - after each stroke: the stroke is handed to JS when the pen lifts, which adds it to the page.
- * The frame lets touches through; the box shows only what's been written in it (no page picture,
- * so nothing to load or refresh: the page itself shows the result in the frame).
+ *    itself (experimental: NOTE may only draw what the real pen hardware reports).
+ * The frame only hovers over the page: drag it with a finger or the pen (no ink is drawn under it),
+ * and the box follows what's in it as it moves. The box sits at the bottom of the screen, or at the
+ * top while the frame is in the bottom quarter. The page picture is a whole page made in JS (setPage);
+ * strokes written since are drawn over it.
  *
- * Bar (top of the box): move, line up, left, right, new line, pen/eraser, zoom −, zoom, zoom +, ✕.
+ * Bar (top of the box, pen only): move, line up, left, right, new line, pen/eraser, zoom −, zoom,
+ * zoom +, ✕.
  */
 @SuppressLint("ViewConstructor")
 final class MV2Window extends View {
@@ -48,6 +56,14 @@ final class MV2Window extends View {
         void onPrefs(float zoom);
         /** The box's rectangle (no ink there). */
         void onRect(Rect box);
+        /** The frame's rectangle: no ink there, so dragging it never marks the page (null: ink allowed). */
+        void onFrame(Rect frame);
+        /** The pen is dragging the frame: no ink anywhere until it's let go. */
+        void onFramePen(boolean on);
+        /** The frame was put somewhere else: the page picture may be out of date. */
+        void onPlaced();
+        /** The pen is over the box (hovering or writing), or has left it. */
+        void onPenNear(boolean near);
         /** Something to note for Diagnostics. */
         void onLog(String s);
     }
@@ -69,10 +85,35 @@ final class MV2Window extends View {
     private boolean autoAdvance = true;
     // The frame on the page (screen pixels).
     private float fx, fy;
-    private int lineLeft; // where a new line starts
+    private int lineLeft; // where a new line starts: the left edge where the frame was last dropped
+    private boolean frameLow = false; // the frame is in the bottom quarter: the box is at the top
+    private boolean dragged = false; // the box was dragged somewhere: it stays there unless the frame is under it
 
-    // Strokes written in this session, in screen pixels (shown in the box where they are on the page).
-    private final List<float[]> strokes = new ArrayList<>();
+    /** Something drawn over the page picture, in screen pixels: a written stroke, or an erased one (painted white). */
+    private static final class Mark {
+        final float[] pts;
+        final float width; // on the page, in screen pixels
+        final int argb;
+        final boolean marker;
+        final int no; // written: its number since the box opened; erased: the last number before it
+        Mark(float[] pts, float width, int argb, boolean marker, int no) {
+            this.pts = pts;
+            this.width = width;
+            this.argb = argb;
+            this.marker = marker;
+            this.no = no;
+        }
+    }
+
+    private final List<Mark> marks = new ArrayList<>();
+    private int strokeNo = 0;
+    private Bitmap page; // the whole page's picture (null: not loaded yet)
+    private String message;
+    private int pageJob = 0; // the newest picture asked for (older ones still loading are dropped)
+    /** The box's contents (page, marks and the stroke being written), drawn once and added to. */
+    private Bitmap cache;
+    private boolean cacheDirty = true;
+    private final Handler main = new Handler(Looper.getMainLooper());
     private final List<Float> cur = new ArrayList<>();
     private final List<Float> curP = new ArrayList<>();
     private boolean drawing = false;
@@ -81,8 +122,10 @@ final class MV2Window extends View {
     private String injectError = "";
 
     private final Paint white = new Paint(), line = new Paint(Paint.ANTI_ALIAS_FLAG), ink = new Paint(Paint.ANTI_ALIAS_FLAG),
-            rub = new Paint(Paint.ANTI_ALIAS_FLAG), text = new Paint(Paint.ANTI_ALIAS_FLAG), guide = new Paint(Paint.ANTI_ALIAS_FLAG);
+            rub = new Paint(Paint.ANTI_ALIAS_FLAG), text = new Paint(Paint.ANTI_ALIAS_FLAG), bmp = new Paint(Paint.FILTER_BITMAP_FLAG);
     private float penPx = 0;
+    private int penArgb = 0xFF000000;
+    private boolean penMarker = false;
 
     MV2Window(Context ctx, Listener listener) {
         super(ctx);
@@ -105,10 +148,6 @@ final class MV2Window extends View {
         rub.setStyle(Paint.Style.STROKE);
         rub.setStrokeCap(Paint.Cap.ROUND);
         rub.setStrokeJoin(Paint.Join.ROUND);
-        guide.setColor(0xFFBBBBBB);
-        guide.setStyle(Paint.Style.STROKE);
-        guide.setStrokeWidth(1f * dp);
-        guide.setPathEffect(new DashPathEffect(new float[]{4 * dp, 6 * dp}, 0));
         text.setColor(0xFF000000);
         text.setTextAlign(Paint.Align.CENTER);
         text.setTextSize(17 * dp);
@@ -118,9 +157,9 @@ final class MV2Window extends View {
                         | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
                 PixelFormat.TRANSLUCENT);
         lp.gravity = Gravity.TOP | Gravity.START;
-        // The frame: drawn on the page, touches go straight through to the note.
+        // The frame: a window of its own over the page; touches on it drag it and never reach the note.
         frameLp = new WindowManager.LayoutParams(1, 1, type,
-                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE | WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE | WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
                         | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
                 PixelFormat.TRANSLUCENT);
         frameLp.gravity = Gravity.TOP | Gravity.START;
@@ -143,11 +182,20 @@ final class MV2Window extends View {
         lp.width = boxW;
         lp.height = boxH;
         lp.x = (screenW - boxW) / 2;
-        lp.y = screenH - boxH - Math.round(24 * dp);
+        lp.y = bottomY();
+        dragged = false;
+        frameLow = false;
+        liveStopped = false;
+        injected = 0;
+        injectFailed = 0;
         lineLeft = Math.round(screenW * 0.06f);
         fx = lineLeft;
         fy = Math.round(screenH * 0.12f);
-        strokes.clear();
+        frameDrag = false;
+        frameLp.flags &= ~WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE;
+        marks.clear();
+        strokeNo = 0;
+        message = null;
         if (!attached) {
             wm.addView(frame, frameLp);
             wm.addView(this, lp);
@@ -170,20 +218,93 @@ final class MV2Window extends View {
             wm.removeView(frame);
         } catch (Exception ignored) {
         }
+        main.removeCallbacks(dragStep);
+        if (frameDrag && framePen) listener.onFramePen(false);
+        frameDrag = false;
         attached = false;
-        strokes.clear();
+        drawing = false;
+        marks.clear();
+        cur.clear();
+        curP.clear();
+        pageJob++;
+        if (page != null) page.recycle();
+        page = null;
+        if (cache != null) cache.recycle();
+        cache = null;
+        setPenNear(false);
         EinkFast.set(getContext(), false);
     }
 
-    void setPen(float mm, int argb) {
+    void setPen(float mm, int argb, boolean marker) {
         DisplayMetrics m = getResources().getDisplayMetrics();
         penPx = mm > 0 ? mm / 25.4f * m.xdpi : 0;
-        ink.setColor(argb);
-        invalidate();
+        penArgb = argb;
+        penMarker = marker;
     }
 
-    void setLive(boolean on) {
-        live = on;
+    // ------------------------------------------------------------------ the page picture
+
+    /**
+     * A new picture of the whole page (PNG), read off the main thread. Strokes numbered up to upTo
+     * are in it, so they aren't drawn over it any more.
+     */
+    void setPage(String png, int upTo) {
+        final int job = ++pageJob;
+        new Thread(() -> {
+            BitmapFactory.Options o = new BitmapFactory.Options();
+            o.inPreferredConfig = Bitmap.Config.RGB_565;
+            Bitmap b = null;
+            try {
+                b = BitmapFactory.decodeFile(png, o);
+            } catch (Throwable ignored) {
+            }
+            final Bitmap got = b;
+            main.post(() -> {
+                if (!attached || job != pageJob) {
+                    if (got != null) got.recycle();
+                    return;
+                }
+                if (got == null) {
+                    if (page == null) setMessage("Couldn't load this page");
+                    return;
+                }
+                if (page != null) page.recycle();
+                page = got;
+                message = null;
+                for (int i = marks.size() - 1; i >= 0; i--) if (marks.get(i).no <= upTo) marks.remove(i);
+                redraw();
+            });
+        }, "mv2-page").start();
+    }
+
+    /** Another page shows now: forget the old one's picture and the strokes numbered up to upTo. */
+    void newPage(int upTo) {
+        pageJob++;
+        if (page != null) page.recycle();
+        page = null;
+        message = null;
+        for (int i = marks.size() - 1; i >= 0; i--) if (marks.get(i).no <= upTo) marks.remove(i);
+        redraw();
+    }
+
+    void setMessage(String m) {
+        message = m;
+        redraw();
+    }
+
+    /** Strokes erased on the page: {width, x, y, x, y, …} in screen pixels, painted out at once. */
+    void erased(List<float[]> list) {
+        for (float[] f : list) {
+            if (f.length < 3) continue;
+            marks.add(new Mark(java.util.Arrays.copyOfRange(f, 1, f.length), f[0], 0xFFFFFFFF, false, strokeNo));
+        }
+        redraw();
+    }
+
+    /** Redraw the box's contents as well (invalidate() alone keeps them). */
+    private void redraw() {
+        cacheDirty = true;
+        invalidate();
     }
 
     String injectStats() {
@@ -192,6 +313,99 @@ final class MV2Window extends View {
 
     Rect rect() {
         return new Rect(lp.x, lp.y, lp.x + boxW, lp.y + boxH);
+    }
+
+    // ------------------------------------------------------------------ places
+
+    private int bottomY() { return screenH - boxH - Math.round(24 * dp); }
+
+    // Dragging the frame. Moves are drawn at most every 40 ms (the e-ink screen can't keep up with more).
+    private boolean frameDrag = false, framePen = false, stepQueued = false;
+    private float dragRawX, dragRawY, dragFx, dragFy;
+    private final Runnable dragStep = () -> {
+        stepQueued = false;
+        if (attached) moveFrame();
+    };
+
+    private boolean onFrameTouch(MotionEvent ev) {
+        int a = ev.getActionMasked();
+        if (a == MotionEvent.ACTION_DOWN) {
+            int tool = ev.getToolType(0);
+            boolean pen = tool == MotionEvent.TOOL_TYPE_STYLUS || tool == MotionEvent.TOOL_TYPE_ERASER;
+            // A hand resting on the frame while the pen is at the box doesn't move it.
+            frameDrag = pen || !penNear;
+            if (!frameDrag) return true;
+            framePen = pen;
+            if (pen) listener.onFramePen(true);
+            dragRawX = ev.getRawX();
+            dragRawY = ev.getRawY();
+            dragFx = fx;
+            dragFy = fy;
+            EinkFast.set(getContext(), true);
+        } else if (a == MotionEvent.ACTION_MOVE && frameDrag) {
+            fx = dragFx + ev.getRawX() - dragRawX;
+            fy = dragFy + ev.getRawY() - dragRawY;
+            if (!stepQueued) {
+                stepQueued = true;
+                main.postDelayed(dragStep, 40);
+            }
+        } else if ((a == MotionEvent.ACTION_UP || a == MotionEvent.ACTION_CANCEL) && frameDrag) {
+            main.removeCallbacks(dragStep);
+            stepQueued = false;
+            frameDrag = false;
+            EinkFast.set(getContext(), false);
+            boolean moved = Math.hypot(fx - dragFx, fy - dragFy) > 2 * dp;
+            placeFrame();
+            if (framePen) listener.onFramePen(false);
+            if (moved) {
+                lineLeft = Math.round(fx);
+                listener.onPlaced();
+            }
+        }
+        return true;
+    }
+
+    /** Live pen: the pen passed on must reach the note under the frame, so the frame steps aside meanwhile. */
+    private void frameThrough(boolean on) {
+        int f = on ? frameLp.flags | WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE : frameLp.flags & ~WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE;
+        if (!attached || f == frameLp.flags) return;
+        frameLp.flags = f;
+        try {
+            wm.updateViewLayout(frame, frameLp);
+        } catch (Exception ignored) {
+        }
+        listener.onFrame(on ? null : frameRect());
+    }
+
+    private Rect frameRect() {
+        return new Rect(frameLp.x, frameLp.y, frameLp.x + frameLp.width, frameLp.y + frameLp.height);
+    }
+
+    /**
+     * The box is at the top of the screen while the frame reaches below three quarters of the
+     * screen, else at the bottom (it switches as the frame is dragged across). If the box is so tall
+     * that its place at the bottom starts higher than that, the line is its top edge, so it never
+     * covers the frame. A box moved by hand stays put until the frame crosses the line or is under it.
+     */
+    private void placeBox() {
+        float line = Math.min(screenH * 0.75f, bottomY()), bottom = fy + frameH();
+        // Going back up it must clear the line by a little, so the box doesn't flicker between the two.
+        boolean low = frameLow ? bottom > line - 12 * dp : bottom > line;
+        boolean crossed = low != frameLow;
+        frameLow = low;
+        Rect f = new Rect(Math.round(fx), Math.round(fy), Math.round(fx + frameW()), Math.round(bottom));
+        if (dragged && !crossed && !Rect.intersects(f, rect())) return;
+        dragged = false;
+        int x = (screenW - boxW) / 2, y = low ? Math.round(24 * dp) : bottomY();
+        if (x == lp.x && y == lp.y) return;
+        lp.x = x;
+        lp.y = y;
+        if (!attached) return;
+        try {
+            wm.updateViewLayout(this, lp);
+        } catch (Exception ignored) {
+        }
+        listener.onRect(rect());
     }
 
     // ------------------------------------------------------------------ geometry
@@ -205,7 +419,14 @@ final class MV2Window extends View {
     private float vx(float sx) { return (sx - fx) * zoom; }
     private float vy(float sy) { return (sy - fy) * zoom + barH; }
 
+    /** Put the frame at fx, fy (kept on the page), its no-ink area with it, and show what's in it. */
     private void placeFrame() {
+        moveFrame();
+        boolean through = (frameLp.flags & WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE) != 0;
+        if (attached) listener.onFrame(through ? null : frameRect());
+    }
+
+    private void moveFrame() {
         fx = Math.max(0, Math.min(screenW - frameW(), fx));
         fy = Math.max(0, Math.min(screenH - frameH(), fy));
         int pad = Math.round(3 * dp);
@@ -220,7 +441,8 @@ final class MV2Window extends View {
             }
         }
         frame.invalidate();
-        invalidate();
+        placeBox();
+        redraw();
     }
 
     // Bar buttons, left to right.
@@ -240,28 +462,90 @@ final class MV2Window extends View {
 
     // ------------------------------------------------------------------ drawing
 
+    /** Ink of a width on the page (screen px), magnified. */
+    private void inkFor(float px, int argb, boolean marker) {
+        ink.setColor(marker ? (argb & 0x00FFFFFF) | 0x88000000 : argb);
+        ink.setStrokeCap(marker ? Paint.Cap.BUTT : Paint.Cap.ROUND);
+        ink.setStrokeWidth(px > 0 ? Math.max(1f, px * zoom) : 2 * dp);
+    }
+
+    /** Draw the magnified page and everything written since into the cache (its top is the bar's lower edge). */
+    private void drawCache() {
+        int w = boxW, h = boxH - barH;
+        if (w <= 0 || h <= 0) return;
+        if (cache == null || cache.getWidth() != w || cache.getHeight() != h) {
+            if (cache != null) cache.recycle();
+            cache = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
+        }
+        Canvas c = new Canvas(cache);
+        c.drawRect(0, 0, w, h, white);
+        if (page != null) {
+            c.save();
+            c.scale(zoom, zoom);
+            c.translate(-fx, -fy);
+            float s = screenW / (float) page.getWidth(); // picture pixels -> screen pixels
+            c.scale(s, s);
+            c.drawBitmap(page, 0, 0, bmp);
+            c.restore();
+        } else {
+            c.drawText(message != null ? message : "Loading the page\u2026", w / 2f, h / 2f, text);
+        }
+        c.translate(0, -barH);
+        for (Mark m : marks) {
+            inkFor(m.width, m.argb, m.marker);
+            drawPoly(c, m.pts, ink, true);
+        }
+        if (drawing && !strokeErases && !penMarker) {
+            inkFor(penPx, penArgb, false);
+            drawPoly(c, points(), ink, false);
+        }
+        cacheDirty = false;
+    }
+
+    private float[] points() {
+        float[] p = new float[cur.size()];
+        for (int i = 0; i < p.length; i++) p[i] = cur.get(i);
+        return p;
+    }
+
+    /** Draw the stroke's new points (from index `from` in cur) into the cache and redraw just there. */
+    private void inkPiece(int from) {
+        if (cacheDirty || cache == null) {
+            drawCache();
+            invalidate();
+            return;
+        }
+        int start = Math.max(0, from - 2); // join to the last point drawn
+        if (cur.size() - start < 2) return;
+        float[] p = new float[cur.size() - start];
+        float minX = Float.MAX_VALUE, minY = Float.MAX_VALUE, maxX = -Float.MAX_VALUE, maxY = -Float.MAX_VALUE;
+        for (int i = 0; i < p.length; i++) p[i] = cur.get(start + i);
+        for (int i = 0; i + 1 < p.length; i += 2) {
+            minX = Math.min(minX, p[i]); maxX = Math.max(maxX, p[i]);
+            minY = Math.min(minY, p[i + 1]); maxY = Math.max(maxY, p[i + 1]);
+        }
+        inkFor(penPx, penArgb, false);
+        Canvas c = new Canvas(cache);
+        c.translate(0, -barH);
+        drawPoly(c, p, ink, false);
+        int pad = (int) Math.ceil(ink.getStrokeWidth()) + 2;
+        invalidate(new Rect((int) minX - pad, (int) minY - pad, (int) maxX + pad, (int) maxY + pad));
+    }
+
     @Override
     protected void onDraw(Canvas c) {
         c.drawRect(0, 0, boxW, boxH, white);
-        c.save();
-        c.clipRect(0, barH, boxW, boxH);
-        // Writing guide: a baseline at two thirds of the height.
-        float base = barH + (boxH - barH) * 0.7f;
-        c.drawLine(0, base, boxW, base, guide);
-        // The pen as it will look on the page, magnified like the frame.
-        ink.setStrokeWidth(penPx > 0 ? Math.max(1f, penPx * zoom) : 2 * dp);
-        for (float[] s : strokes) drawPoly(c, s, ink, true);
-        if (!cur.isEmpty()) {
-            float[] p = new float[cur.size()];
-            for (int i = 0; i < p.length; i++) p[i] = cur.get(i);
-            if (eraser) {
-                rub.setStrokeWidth(8 * dp);
-                drawPoly(c, p, rub, false);
-            } else {
-                drawPoly(c, p, ink, false);
-            }
+        if (cacheDirty || cache == null) drawCache();
+        if (cache != null) c.drawBitmap(cache, 0, barH, null);
+        if (drawing && !cur.isEmpty() && (strokeErases || penMarker)) {
+            // The eraser's path, or the see-through marker: drawn whole each time.
+            c.save();
+            c.clipRect(0, barH, boxW, boxH);
+            if (strokeErases) rub.setStrokeWidth(8 * dp);
+            else inkFor(penPx, penArgb, true);
+            drawPoly(c, points(), strokeErases ? rub : ink, false);
+            c.restore();
         }
-        c.restore();
         c.drawLine(0, barH, boxW, barH, line);
         c.drawRoundRect(new RectF(0.75f * dp, 0.75f * dp, boxW - 0.75f * dp, boxH - 0.75f * dp), 8 * dp, 8 * dp, line);
         String[] labels = {"\u2725", "\u2191", "\u2190", "\u2192", "\u21B5", eraser ? "Eraser" : "Pen", "\u2212", zoomLabel(), "+", "\u2715"};
@@ -292,43 +576,46 @@ final class MV2Window extends View {
     private int downButton = -1;
     private float downRawX, downRawY;
     private int downLpX, downLpY;
+    private boolean strokeErases = false; // the stroke being made is an eraser's
+    private boolean strokeLive = false;   // … is being passed on to the page
+    private boolean liveStopped = false;  // passing the pen on cut the real pen off: not tried again until reopened
 
     @SuppressLint("ClickableViewAccessibility")
     @Override
     public boolean onTouchEvent(MotionEvent ev) {
         int a = ev.getActionMasked();
         int tool = ev.getToolType(0);
-        boolean pen = tool == MotionEvent.TOOL_TYPE_STYLUS || tool == MotionEvent.TOOL_TYPE_ERASER;
+        // Only the pen does anything here (a resting hand can't write or press a button).
+        if (tool != MotionEvent.TOOL_TYPE_STYLUS && tool != MotionEvent.TOOL_TYPE_ERASER) return true;
         float x = ev.getX(), y = ev.getY();
         if (a == MotionEvent.ACTION_DOWN) {
+            setPenNear(true);
             downButton = buttonAt(x, y);
             downRawX = ev.getRawX();
             downRawY = ev.getRawY();
             downLpX = lp.x;
             downLpY = lp.y;
-            if (downButton < 0 && y > barH && pen) {
+            if (downButton < 0 && y > barH) {
                 drawing = true;
+                strokeErases = eraser || tool == MotionEvent.TOOL_TYPE_ERASER;
+                strokeLive = live && !liveStopped && !strokeErases;
                 cur.clear();
                 curP.clear();
-                boolean erase = eraser || tool == MotionEvent.TOOL_TYPE_ERASER;
-                cur.add(x);
-                cur.add(y);
-                curP.add(ev.getPressure());
                 EinkFast.set(getContext(), true);
-                if (live && !erase) {
-                    downTime = SystemClock.uptimeMillis();
-                    send(MotionEvent.ACTION_DOWN, sx(x), sy(y), ev.getPressure());
-                }
-                invalidate();
+                downTime = SystemClock.uptimeMillis();
+                addPoint(x, y, ev.getPressure(), true);
+                if (strokeErases || penMarker) invalidate();
+                else inkPiece(0);
             }
             return true;
         }
         if (a == MotionEvent.ACTION_MOVE) {
             if (drawing) {
-                boolean erase = eraser || tool == MotionEvent.TOOL_TYPE_ERASER;
-                for (int h = 0; h < ev.getHistorySize(); h++) addPoint(ev.getHistoricalX(h), ev.getHistoricalY(h), ev.getHistoricalPressure(h), erase);
-                addPoint(x, y, ev.getPressure(), erase);
-                invalidate();
+                int from = cur.size();
+                for (int h = 0; h < ev.getHistorySize(); h++) addPoint(ev.getHistoricalX(h), ev.getHistoricalY(h), ev.getHistoricalPressure(h), false);
+                addPoint(x, y, ev.getPressure(), false);
+                if (strokeErases || penMarker) invalidate();
+                else inkPiece(from);
             } else if (downButton == B_MOVE) {
                 lp.x = Math.max(0, Math.min(screenW - boxW, downLpX + Math.round(ev.getRawX() - downRawX)));
                 lp.y = Math.max(0, Math.min(screenH - boxH, downLpY + Math.round(ev.getRawY() - downRawY)));
@@ -342,64 +629,93 @@ final class MV2Window extends View {
         if (a == MotionEvent.ACTION_UP || a == MotionEvent.ACTION_CANCEL) {
             boolean up = a == MotionEvent.ACTION_UP;
             if (drawing) {
-                drawing = false;
-                boolean erase = eraser || tool == MotionEvent.TOOL_TYPE_ERASER;
-                if (live && !erase) {
-                    int n = curP.size();
-                    send(up ? MotionEvent.ACTION_UP : MotionEvent.ACTION_CANCEL, sx(cur.get(2 * n - 2)), sy(cur.get(2 * n - 1)), 0f);
+                boolean wasLive = strokeLive;
+                int n = curP.size();
+                if (strokeLive && n > 0) send(up ? MotionEvent.ACTION_UP : MotionEvent.ACTION_CANCEL, sx(cur.get(2 * n - 2)), sy(cur.get(2 * n - 1)), 0f);
+                if (!up && strokeLive) {
+                    // The tablet dropped the real pen when its movement was passed on. Keep what was
+                    // written (added like "after each stroke") and don't pass the pen on again.
+                    liveStopped = true;
+                    strokeLive = false;
+                    listener.onLog("the tablet cut the pen off when it was passed on; strokes are added when the pen lifts instead");
                 }
+                drawing = false;
                 EinkFast.set(getContext(), false);
-                if (up) finishStroke(erase);
+                if (up || wasLive) finishStroke();
+                else redraw();
                 cur.clear();
                 curP.clear();
-                invalidate();
             } else if (downButton == B_MOVE) {
+                dragged = true;
                 listener.onRect(rect());
             } else if (up && downButton >= 0 && buttonAt(x, y) == downButton) {
                 tapButton(downButton);
             }
             downButton = -1;
+            // If no hover follows, the pen has left.
+            main.removeCallbacks(penLeft);
+            main.postDelayed(penLeft, 1500);
             return true;
         }
         return true;
     }
 
-    private void addPoint(float x, float y, float p, boolean erase) {
-        cur.add(x);
-        cur.add(Math.max(barH, y));
-        curP.add(p);
-        if (live && !erase) send(MotionEvent.ACTION_MOVE, sx(x), sy(Math.max(barH, y)), p);
+    // The pen near the box: the page picture isn't renewed meanwhile (it would slow the writing).
+    private boolean penNear = false;
+    private final Runnable penLeft = () -> setPenNear(false);
+
+    private void setPenNear(boolean on) {
+        main.removeCallbacks(penLeft);
+        if (on == penNear) return;
+        penNear = on;
+        if (live) frameThrough(on && !liveStopped);
+        if (listener != null) listener.onPenNear(on);
     }
 
-    private void finishStroke(boolean erase) {
+    @Override
+    public boolean onHoverEvent(MotionEvent ev) {
+        if (ev.getActionMasked() == MotionEvent.ACTION_HOVER_EXIT) {
+            main.removeCallbacks(penLeft);
+            main.postDelayed(penLeft, 600); // the pen may just be touching down
+        } else {
+            setPenNear(true);
+        }
+        return true;
+    }
+
+    private void addPoint(float x, float y, float p, boolean first) {
+        y = Math.max(barH, y);
+        cur.add(x);
+        cur.add(y);
+        curP.add(p);
+        if (strokeLive) send(first ? MotionEvent.ACTION_DOWN : MotionEvent.ACTION_MOVE, sx(x), sy(y), p);
+    }
+
+    private void finishStroke() {
         int n = curP.size();
         if (n == 0) return;
-        if (erase) {
-            float[] xy = new float[n * 2];
-            for (int i = 0; i < n; i++) {
-                xy[2 * i] = sx(cur.get(2 * i));
-                xy[2 * i + 1] = sy(cur.get(2 * i + 1));
-            }
-            // Out of the box at once (strokes the eraser passes near); the page is handled in JS.
-            float reach = 4 * dp / zoom + 6;
-            for (int i = strokes.size() - 1; i >= 0; i--) if (near(strokes.get(i), xy, reach)) strokes.remove(i);
-            listener.onErase(xy);
-            return;
-        }
         float[] scr = new float[n * 2];
-        float[] xyp = new float[n * 3];
         float maxVx = 0;
         for (int i = 0; i < n; i++) {
             scr[2 * i] = sx(cur.get(2 * i));
             scr[2 * i + 1] = sy(cur.get(2 * i + 1));
+            maxVx = Math.max(maxVx, cur.get(2 * i));
+        }
+        if (strokeErases) {
+            invalidate(); // the eraser's path goes; what it erased goes once NOTE has deleted it (erased())
+            listener.onErase(scr);
+            return;
+        }
+        float[] xyp = new float[n * 3];
+        for (int i = 0; i < n; i++) {
             xyp[3 * i] = scr[2 * i];
             xyp[3 * i + 1] = scr[2 * i + 1];
             xyp[3 * i + 2] = curP.get(i);
-            maxVx = Math.max(maxVx, cur.get(2 * i));
         }
-        strokes.add(scr);
-        listener.onStroke(xyp, live);
-        // Auto-advance: writing reached the right fifth of the box, so the frame moves on.
+        marks.add(new Mark(scr, penPx, penArgb, penMarker, ++strokeNo));
+        listener.onStroke(xyp, strokeLive);
+        if (penMarker) redraw(); // other pens are in the cache already
+        // Auto-advance (off unless turned on): writing reached the right fifth of the box.
         if (autoAdvance && maxVx > boxW * 0.8f) {
             if (fx + frameW() * 1.5f <= screenW) fx += frameW() * 0.5f;
             else newLine();
@@ -407,25 +723,17 @@ final class MV2Window extends View {
         }
     }
 
-    private static boolean near(float[] s, float[] path, float r) {
-        for (int i = 0; i + 1 < s.length; i += 2)
-            for (int j = 0; j + 1 < path.length; j += 2)
-                if (Math.abs(s[i] - path[j]) <= r && Math.abs(s[i + 1] - path[j + 1]) <= r) return true;
-        return false;
-    }
-
     private void newLine() {
         fx = lineLeft;
-        fy += frameH();
-        if (fy + frameH() > screenH) fy = Math.round(screenH * 0.12f);
+        fy += frameH(); // placeFrame keeps it on the page
     }
 
     private void tapButton(int b) {
         switch (b) {
-            case B_UP: fy -= frameH(); placeFrame(); break;
-            case B_LEFT: fx -= frameW() * 0.5f; placeFrame(); break;
-            case B_RIGHT: fx += frameW() * 0.5f; placeFrame(); break;
-            case B_NEWLINE: newLine(); placeFrame(); break;
+            case B_UP: fy -= frameH(); placeFrame(); listener.onPlaced(); break;
+            case B_LEFT: fx -= frameW() * 0.5f; placeFrame(); listener.onPlaced(); break;
+            case B_RIGHT: fx += frameW() * 0.5f; placeFrame(); listener.onPlaced(); break;
+            case B_NEWLINE: newLine(); placeFrame(); listener.onPlaced(); break;
             case B_TOOL: eraser = !eraser; invalidate(); break;
             case B_MINUS: zoom = Math.max(1.5f, zoom - 0.5f); placeFrame(); listener.onPrefs(zoom); break;
             case B_PLUS: zoom = Math.min(6f, zoom + 0.5f); placeFrame(); listener.onPrefs(zoom); break;
@@ -437,6 +745,7 @@ final class MV2Window extends View {
     // ------------------------------------------------------------------ live: pen input passed on
 
     private void send(int action, float x, float y, float pressure) {
+        if (rect().contains(Math.round(x), Math.round(y))) return; // it would come back to this box
         final long down = downTime;
         inject.execute(() -> {
             try {
@@ -461,7 +770,7 @@ final class MV2Window extends View {
         });
     }
 
-    /** The frame on the page: a dashed outline, see-through, touches pass through. */
+    /** The frame over the page: a dashed outline, see-through, dragged from anywhere inside it. */
     private final class FrameView extends View {
         private final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
 
@@ -471,6 +780,12 @@ final class MV2Window extends View {
             p.setStyle(Paint.Style.STROKE);
             p.setStrokeWidth(2 * dp);
             p.setPathEffect(new DashPathEffect(new float[]{8 * dp, 5 * dp}, 0));
+        }
+
+        @SuppressLint("ClickableViewAccessibility")
+        @Override
+        public boolean onTouchEvent(MotionEvent ev) {
+            return onFrameTouch(ev);
         }
 
         @Override

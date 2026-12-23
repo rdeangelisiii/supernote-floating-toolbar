@@ -567,6 +567,8 @@ public class ToolbarModule extends ReactContextBaseJavaModule {
 
     private MagWriteWindow magWin;
     private MV2Window mv2Win;
+    private Rect mv2FrameRect = null; // MV2's frame: no ink there, so dragging it never marks the page
+    private boolean mv2FrameBlock = false; // the pen is dragging MV2's frame
     private volatile Rect mv2Rect = null; // MV2's writing box: no ink there while it's open
     private volatile boolean magOn = false, magTwo = false, magThree = true;
     private volatile Rect magRect = null;
@@ -1140,9 +1142,48 @@ public class ToolbarModule extends ReactContextBaseJavaModule {
     }
 
     @ReactMethod
-    public void mv2SetPen(double mm, double color) {
+    public void mv2SetPen(double mm, double color, boolean marker) {
         main.post(() -> {
-            if (mv2Win != null) mv2Win.setPen((float) mm, PenIcon.argbOf((int) color));
+            if (mv2Win != null) mv2Win.setPen((float) mm, PenIcon.argbOf((int) color), marker);
+        });
+    }
+
+    /** A picture of the whole page for the box; strokes numbered up to upTo are in it. */
+    @ReactMethod
+    public void mv2SetPage(String path, double upTo) {
+        main.post(() -> {
+            if (mv2Win != null && mv2Win.isOpen()) mv2Win.setPage(path, (int) upTo);
+        });
+    }
+
+    /** Another page shows now: drop the old picture and strokes up to upTo. */
+    @ReactMethod
+    public void mv2NewPage(double upTo) {
+        main.post(() -> {
+            if (mv2Win != null && mv2Win.isOpen()) mv2Win.newPage((int) upTo);
+        });
+    }
+
+    @ReactMethod
+    public void mv2Message(String m) {
+        main.post(() -> {
+            if (mv2Win != null && mv2Win.isOpen()) mv2Win.setMessage(m);
+        });
+    }
+
+    /** Strokes just erased: [[width, x, y, x, y, …], …] in screen pixels, painted out of the box. */
+    @ReactMethod
+    public void mv2Erased(ReadableArray strokes) {
+        java.util.List<float[]> list = new java.util.ArrayList<>();
+        for (int i = 0; i < strokes.size(); i++) {
+            ReadableArray a = strokes.getArray(i);
+            if (a == null) continue;
+            float[] f = new float[a.size()];
+            for (int j = 0; j < f.length; j++) f[j] = (float) a.getDouble(j);
+            list.add(f);
+        }
+        main.post(() -> {
+            if (mv2Win != null && mv2Win.isOpen()) mv2Win.erased(list);
         });
     }
 
@@ -1155,6 +1196,8 @@ public class ToolbarModule extends ReactContextBaseJavaModule {
         boolean was = mv2Win != null && mv2Win.isOpen();
         if (mv2Win != null) mv2Win.close();
         mv2Rect = null;
+        mv2FrameRect = null;
+        mv2FrameBlock = false;
         lastAreas = null;
         if (toolbarAttached || magRect != null || mv2Rect != null || previewShown || settingsInkBlock) updateDisabledAreas();
         else areas.execute(HostPen::clearDisabledAreas);
@@ -1208,6 +1251,41 @@ public class ToolbarModule extends ReactContextBaseJavaModule {
             mv2Rect = new Rect(box);
             lastAreas = null;
             updateDisabledAreas();
+        }
+
+        @Override
+        public void onFrame(Rect frame) {
+            mv2FrameRect = frame;
+            updateDisabledAreas();
+        }
+
+        @Override
+        public void onFramePen(boolean on) {
+            if (on) {
+                mv2FrameBlock = true;
+                updateDisabledAreas();
+                return;
+            }
+            // Let the pen lift before the page takes ink again.
+            main.postDelayed(() -> {
+                mv2FrameBlock = false;
+                updateDisabledAreas();
+            }, 300);
+        }
+
+        @Override
+        public void onPlaced() {
+            WritableMap m = Arguments.createMap();
+            m.putString("kind", "placed");
+            emit("mv2Event", m);
+        }
+
+        @Override
+        public void onPenNear(boolean near) {
+            WritableMap m = Arguments.createMap();
+            m.putString("kind", "pen");
+            m.putBoolean("near", near);
+            emit("mv2Event", m);
         }
 
         @Override
@@ -1457,6 +1535,7 @@ public class ToolbarModule extends ReactContextBaseJavaModule {
                     main.post(() -> {
                         noteInFront = note;
                         if (!note && magWin != null && magWin.isOpen()) closeMag("left NOTE");
+                        if (!note && mv2Win != null && mv2Win.isOpen()) closeMv2("left NOTE");
                         frontPkg = fp;
                         frontActivity = fa;
                         syncVisibility();
@@ -1945,7 +2024,8 @@ public class ToolbarModule extends ReactContextBaseJavaModule {
         final List<Rect> rects = new ArrayList<>();
         if (magRect != null) rects.add(new Rect(magRect)); // MagWrite's box: always, while open
         if (mv2Rect != null) rects.add(new Rect(mv2Rect)); // MV2's writing box
-        if ((toolbarAttached && penOnTabBlock) || penDragInkBlock || previewShown || settingsInkBlock || pickerShown || magMoveBlock) {
+        if (mv2Rect != null && mv2FrameRect != null) rects.add(new Rect(mv2FrameRect));
+        if ((toolbarAttached && penOnTabBlock) || penDragInkBlock || previewShown || settingsInkBlock || pickerShown || magMoveBlock || mv2FrameBlock) {
             int[] sz = screenSize();
             rects.add(new Rect(0, 0, sz[0], sz[1])); // pen dragging the toolbar, or a page preview showing
         }

@@ -102,7 +102,13 @@ interface NativeToolbar {
   mv2Open(height: number, zoom: number, live: boolean, autoAdvance: boolean): Promise<true | string>;
   mv2Close(): void;
   mv2IsOpen(): Promise<boolean>;
-  mv2SetPen(mm: number, color: number): void;
+  mv2SetPen(mm: number, color: number, marker: boolean): void;
+  /** A picture of the whole page; strokes numbered up to upTo (since the box opened) are in it. */
+  mv2SetPage(path: string, upTo: number): void;
+  mv2NewPage(upTo: number): void;
+  mv2Message(m: string): void;
+  /** Erased strokes, each [width, x, y, x, y, …] in screen pixels, painted out of the box. */
+  mv2Erased(strokes: number[][]): void;
   mv2Stats(): Promise<string>;
   magBoxLog(): Promise<string>;
   magMessage(m: string): void;

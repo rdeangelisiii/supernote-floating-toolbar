@@ -38,7 +38,7 @@ import { magDiag, watchMagDiag } from './src/magwrite';
 import { waitDiag } from './src/notewait';
 import { layerDiag } from './src/layers';
 import { mv2Diag } from './src/mv2';
-import { insertScreenOn, insertScreenShown, onInsertScreen } from './src/insertscreen';
+import { cancelInsert, insertScreenOn, onInsertScreen } from './src/insertscreen';
 import { CAPTURE_EVENTS, CAPTURE_TOOL_NAMES, captureLines, captureRule, watchCaptureLines, type CaptureLine } from './src/capture';
 
 const CAPTURE_GROUPS = [...new Set(CAPTURE_EVENTS.map(c => c.group))];
@@ -997,20 +997,27 @@ export default function App(): React.JSX.Element {
   const [inserting, setInserting] = useState(insertScreenOn);
   useEffect(() => onInsertScreen(setInserting), []);
   if (asking) return <PermissionScreen onDone={() => setAsking(false)} />;
-  return inserting ? <InsertScreen /> : <SettingsScreen />;
+  // Over Settings, not instead of it: Settings starting anew would count as Settings being open.
+  return (
+    <View style={{ flex: 1 }}>
+      <SettingsScreen />
+      {inserting ? <InsertScreen /> : null}
+    </View>
+  );
 }
 
-/** Shown behind the file chooser while Insert runs from the toolbar (never Settings). */
+/** Covers Settings whenever Insert brings the plugin screen up. Cancel always leads back to the note. */
 function InsertScreen(): React.JSX.Element {
-  useEffect(() => {
-    insertScreenShown();
-  }, []);
   return (
-    <View style={styles.root}>
+    <View style={[styles.root, StyleSheet.absoluteFill]}>
       <View style={styles.titleBar}>
         <Text style={styles.title}>Insert</Text>
+        <View style={{ flex: 1 }} />
+        <Pressable style={styles.close} onPress={cancelInsert}>
+          <Text style={styles.closeText}>Cancel</Text>
+        </Pressable>
       </View>
-      <Text style={styles.permText}>Choose a file to insert.</Text>
+      <Text style={styles.permText}>Opening the file chooser…</Text>
     </View>
   );
 }
@@ -1067,7 +1074,7 @@ async function buildReport(note: string, testLines: TestLine[]): Promise<string>
   const { githubToken, ...rest } = s;
   void githubToken;
   const out: string[] = [];
-  out.push('Floating Toolbar report, build 0.5.38, ' + new Date().toString());
+  out.push('Floating Toolbar report, build 0.5.41, ' + new Date().toString());
   if (note.trim()) out.push('', 'User note: ' + note.trim());
   const d = getDiagnostics(), r = getRefreshDiagnostics(), a = getActionDiagnostics();
   out.push('', '===== Diagnostics =====');
@@ -1089,7 +1096,7 @@ async function buildReport(note: string, testLines: TestLine[]): Promise<string>
     out.push('Pen in the box: ' + (await Toolbar.magBoxLog()));
     out.push('Wait for NOTE (last): ' + waitDiag.last);
     out.push('Layers (last insert): ' + layerDiag.last);
-    out.push('', '===== MV2 =====', `Opened: ${mv2Diag.open}`, `Live pen: ${mv2Diag.live}`, `Writing: ${mv2Diag.write}`, `Erasing: ${mv2Diag.erase}`);
+    out.push('', '===== MV2 =====', `Opened: ${mv2Diag.open}`, `Page picture: ${mv2Diag.picture}`, `Live pen: ${mv2Diag.live}`, `Writing: ${mv2Diag.write}`, `Erasing: ${mv2Diag.erase}`);
   } catch {}
   out.push('', '===== Capture log =====');
   for (const l of captureLines().slice(0, 30)) out.push(new Date(l.t).toTimeString().slice(0, 8) + '  ' + l.text);
@@ -1605,25 +1612,26 @@ function MV2Tab({ s }: { s: Settings }) {
   return (
     <View>
       <Text style={styles.tabHint}>
-        MV2 is a second take on MagWrite, to compare with it. A dashed frame on the page shows where your
-        writing goes, and you write in a big box at the bottom of the screen; each stroke lands in the
-        frame, shrunk by the zoom. The box shows only what you write in it (no picture of the page), so
-        there's nothing to load: the page itself shows the result in the frame. The bar along the top of
-        the box: move the box, frame up a line, left, right, new line, Pen or Eraser, zoom, and close.
+        MV2 is a second take on MagWrite, to compare with it. A dashed frame hovers over the page: drag it
+        with a finger or the pen, and a big box shows what's in it, magnified. The frame never marks the
+        page. Write
+        in the box with the pen; each stroke lands in the frame, shrunk by the zoom. The box moves to the
+        top of the screen while the frame is in the bottom quarter, and back down when it isn't. Its bar works with the pen only: move the
+        box, frame up a row, left, right, new row, Pen or Eraser, zoom, and close.
         Open it with a custom button set to MV2 (Settings tab).
       </Text>
       <Toggle label="MV2" hint="Turns on the MV2 custom button." value={!!s.mv2On} onChange={v => updateSettings({ mv2On: v })} />
       <Toggle
         label="Live pen"
-        hint="On: the pen is passed on to the page as you write, so NOTE draws the stroke itself, with its own pen (experimental: NOTE may ignore it). Off: each stroke is added when the pen lifts, like MagWrite."
-        value={s.mv2Live !== false}
-        onChange={v => updateSettings({ mv2Live: v })}
+        hint="Off: each stroke is added when the pen lifts. On (experimental): the pen is passed on to the page as you write, so NOTE draws the stroke itself; if that doesn't work, MV2 goes back to adding strokes by itself."
+        value={!!s.mv2LivePen}
+        onChange={v => updateSettings({ mv2LivePen: v })}
       />
       <Toggle
         label="Move on by itself"
-        hint="When your writing reaches the right side of the box, the frame moves on along the line (and to the next line at the page's edge)."
-        value={s.mv2Auto !== false}
-        onChange={v => updateSettings({ mv2Auto: v })}
+        hint="When your writing reaches the right side of the box, the frame moves on along the line (and to the next row at the page's edge)."
+        value={!!s.mv2Advance}
+        onChange={v => updateSettings({ mv2Advance: v })}
       />
       <Choice
         label="Writing box height"
@@ -1644,12 +1652,13 @@ function MV2Tab({ s }: { s: Settings }) {
       />
       <Section title="Last results" />
       <Text style={styles.diag}>Opened: {mv2Diag.open}</Text>
+      <Text style={styles.diag}>Page picture: {mv2Diag.picture}</Text>
       <Text style={styles.diag}>Live pen: {mv2Diag.live}</Text>
       <Text style={styles.diag}>Writing: {mv2Diag.write}</Text>
       <Text style={styles.diag}>Erasing: {mv2Diag.erase}</Text>
       <Text style={styles.tabHint}>
-        Erasing in the box removes strokes you wrote with MV2 since opening it. For older writing, use
-        NOTE's own eraser on the page.
+        Erasing in the box removes every stroke the eraser touches, older writing too (handwriting only,
+        on the current layer).
       </Text>
     </View>
   );
@@ -1753,7 +1762,7 @@ function SettingsScreen(): React.JSX.Element {
   }, []);
   // Tell the toolbar this screen is open, so its gear button closes it.
   useEffect(() => {
-    setSettingsOpen(true);
+    if (!insertScreenOn()) setSettingsOpen(true); // not when Insert brought the screen up
     return () => setSettingsOpen(false);
   }, []);
 
@@ -1973,7 +1982,7 @@ function SettingsScreen(): React.JSX.Element {
         </Text>
         <Text style={styles.diag}>Fast screen mode while dragging: {hover?.fast ?? 'not read yet'}</Text>
         <Text style={styles.footer}>
-          Test build 0.5.38. Uses unofficial Supernote system calls; a firmware update may break them.
+          Test build 0.5.41. Uses unofficial Supernote system calls; a firmware update may break them.
         </Text>
       </ScrollView>
       )}

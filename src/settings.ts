@@ -57,8 +57,8 @@ export interface Settings {
   mv2On: boolean; // MV2, the two-box MagWrite (Settings > MV2)
   mv2Zoom: number; // how much bigger the writing box is than the frame
   mv2Size: 0 | 1 | 2; // writing box height: small, medium, large
-  mv2Live: boolean; // pass the pen on live (else add each stroke when the pen lifts)
-  mv2Auto: boolean; // the frame moves on when writing reaches the box's right side
+  mv2LivePen: boolean; // pass the pen on live (else add each stroke when the pen lifts)
+  mv2Advance: boolean; // the frame moves on when writing reaches the box's right side
   autoAlt: boolean; // Automatic uses the alternate shapes (wide diamond, Tetris, L/J)
   shapeMode: 'released' | 'live'; // Automatic: change when released, or while dragging
   magnet: boolean; // a toolbar released near an edge or corner clicks against it
@@ -174,8 +174,8 @@ export const DEFAULTS: Settings = {
   mv2On: false,
   mv2Zoom: 3,
   mv2Size: 1,
-  mv2Live: true,
-  mv2Auto: true,
+  mv2LivePen: false, // new names in 0.5.40, so both start off for everyone
+  mv2Advance: false,
   autoAlt: false,
   shapeMode: 'released',
   magnet: false,

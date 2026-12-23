@@ -463,7 +463,7 @@ function distToSegment(p: Pt, a: Pt, b: Pt): number {
 }
 
 /** Whether a stroke's line comes within r of the eraser's path (both checked as lines, not dots). */
-function touches(pts: Pt[], path: Pt[], r: number): boolean {
+export function touches(pts: Pt[], path: Pt[], r: number): boolean {
   if (pts.length === 0) return false;
   const near = (p: Pt, line: Pt[]) => {
     if (line.length === 1) return Math.hypot(p.x - line[0].x, p.y - line[0].y) <= r;

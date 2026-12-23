@@ -14,7 +14,7 @@ import { checkShapes, prepareForInsert } from './reinsert';
 import { saveAndSettle, waitForNote } from './notewait';
 import { insertFilled, fillDiag } from './fill';
 import { useMainLayer } from './layers';
-import { hideInsertScreen, showInsertScreen } from './insertscreen';
+import { claimChooser, closeInsertScreen, insertCanceled } from './insertscreen';
 
 const IMAGES = ['.png', '.jpg', '.jpeg', '.webp', '.bmp', '.gif', '.heic', '.heif'];
 const ALL = [...IMAGES, '.pdf', '.note', '.txt'];
@@ -72,45 +72,27 @@ function errText(res: any): string {
 }
 
 /**
- * Run Insert. Returns null when done or canceled, or why it didn't work. settingsOpen: whether the
- * Settings screen was open (if not, the plugin's screen the chooser brings up is closed afterwards).
+ * Run Insert. Returns null when done or canceled, or why it didn't work. Settings, if it was open,
+ * is closed (the chooser would open behind it).
  */
 /** Adds a page after the given one (same background) and turns to it; null when done, or why not. */
 export type AddPage = (cur: { path: string; page: number }) => Promise<string | null>;
 
-function closeInsertScreen() {
-  PluginManager.closePluginView()
-    .catch(() => {
-      // not open
-    })
-    .finally(hideInsertScreen);
-}
-
-export async function runInsert(screen: { width: number; height: number }, settingsOpen = false, addPage?: AddPage): Promise<string | null> {
+export async function runInsert(screen: { width: number; height: number }, addPage?: AddPage): Promise<string | null> {
   let files: string[] | null | undefined;
   let how = 'file chooser';
-  // If another plugin's screen (Sticker, for one) was opened since, NOTE has this plugin stopped and
-  // drops the chooser's answer. Bringing up our own screen first starts it again.
-  // That screen is a plain Insert screen (not Settings); the chooser opens once it shows.
-  if (!settingsOpen) {
-    try {
-      const shown = showInsertScreen();
-      await PluginManager.showPluginView();
-      await shown;
-    } catch {
-      // carry on
-    }
-  }
+  await claimChooser();
   try {
     // If the answer never comes back (dropped by NOTE), say so instead of doing nothing.
     const DROPPED = '\u0000dropped';
     const picked: any = await Promise.race([
       RattaFileSelector.selectFile({ selectType: 1, suffixList: SUFFIXES, maxNum: 1, title: 'Insert' }),
-      new Promise(r => setTimeout(() => r(DROPPED), 5 * 60 * 1000)),
+      insertCanceled().then(() => null),
+      Toolbar.delay(5 * 60 * 1000).then(() => DROPPED),
     ]);
     if (picked === DROPPED) {
       insertDiag.last = 'the chooser never answered (dropped by NOTE)';
-      if (!settingsOpen) closeInsertScreen();
+      await closeInsertScreen();
       return "the file chooser's answer never arrived. Try Insert again";
     }
     files = picked;
@@ -122,12 +104,12 @@ export async function runInsert(screen: { width: number; height: number }, setti
       files = one ? [String(one)] : null;
     } catch (e2) {
       insertDiag.last = `both choosers failed (${String(e)}; ${String(e2)})`;
-      if (!settingsOpen) closeInsertScreen();
+      await closeInsertScreen();
       return `the file chooser didn't open (${String(e)})`;
     }
   }
   // The chooser brings up the plugin's own screen behind it: back to the note.
-  if (!settingsOpen) closeInsertScreen();
+  await closeInsertScreen();
   const path = files?.[0];
   if (!path) {
     insertDiag.last = `canceled (${how})`;
