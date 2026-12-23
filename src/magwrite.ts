@@ -6,7 +6,7 @@
  * The page picture is made when the box opens, when the frame is let go after dragging
  * (or moved with the box's arrows), after erasing, and once you stop touching the page itself
  * (writing or erasing there), never after each stroke in the box, and only while the pen is away.
- * Strokes are added when the pen lifts.
+ * Strokes are added when the pen lifts, together when several are waiting.
  * The native side is android/.../MagWriteWindow.java.
  */
 import { Dimensions, PixelRatio } from 'react-native';
@@ -26,7 +26,7 @@ type MagEvent =
   | { kind: 'pen'; near: boolean }
   | { kind: 'closed'; why: string };
 
-export const magDiag = { open: 'not opened yet', write: 'nothing written yet', erase: 'nothing erased yet', gesture: 'none seen yet', picture: 'not loaded yet' };
+export const magDiag = { open: 'not opened yet', write: 'nothing written yet', erase: 'nothing erased yet', gesture: 'none seen yet', picture: 'not loaded yet', speed: 'nothing written yet' };
 
 let open = false;
 let page: { path: string; page: number; w: number; h: number; k: number } | null = null;
@@ -123,6 +123,7 @@ async function onGesture(e: { gesture: 'open' | 'close'; x: number; y: number })
 }
 
 async function openAt(x: number, y: number): Promise<string | null> {
+  await queue; // strokes from before it was last closed
   const got = await currentPage();
   if (typeof got === 'string') return got;
   page = got;
@@ -206,6 +207,12 @@ export function magPageTouch(action: number): void {
   } else pageTouchAt = Date.now();
 }
 
+/** The pen came back to the box: the picture waits until it leaves again. */
+function paused(): boolean {
+  if (penNear) refreshWaiting = true;
+  return penNear;
+}
+
 /** Save the note and show its page in the box. Waits while the pen is at the box. */
 async function refreshPicture(): Promise<void> {
   if (!open || !page) return;
@@ -226,9 +233,11 @@ async function refreshPicture(): Promise<void> {
   try {
     await queue; // strokes and erasing first, so they are in the picture
     await followPage();
+    if (paused()) return;
     const p = page;
     const upTo = done;
     await withTimeout(PluginNoteAPI.saveCurrentNote() as Promise<any>, 5000, null);
+    if (paused()) return;
     let res: { path?: string; error?: string } = {};
     // NOTE sometimes never answers: give up after a few seconds and try once more.
     for (let i = 0; i < 2 && open && page === p; i++) {
@@ -272,59 +281,149 @@ function toNote(p: Pt): Pt {
   return PointUtils.androidPoint2Emr(p, { width: page!.w, height: page!.h });
 }
 
-/** After each stroke: add it to the page (the pen in use, at its own size). */
-async function addStroke(xyp: number[]) {
-  await followPage();
-  if (!page) return;
-  const pen = getSettings().lastPen ?? defaultPen();
-  const pagePts: Pt[] = [];
-  const pressures: number[] = [];
+/** A stroke from the box, made ready for NOTE while the ones before it are still being added. */
+type Ready = { el: any; w: number; h: number; points: number } | null;
+type Waiting = { no: number; at: number; xyp: number[]; pen: { type: number; width: number; color: number }; ready: Promise<Ready> };
+
+const BATCH_MAX = 40;
+/** Strokes waiting to be added together (null: the next one starts a new group). */
+let batch: Waiting[] | null = null;
+
+const speeds: string[] = []; // the last few, for the report
+
+/**
+ * Points nearer than half a page pixel to the last one kept are left out: the box's pen is much
+ * finer than the page once shrunk. The first and last stay, and the strongest pressure is kept.
+ */
+function thin(xyp: number[], k: number): { pts: Pt[]; pressures: number[] } {
+  const pts: Pt[] = [], pressures: number[] = [];
   for (let i = 0; i + 2 < xyp.length; i += 3) {
-    pagePts.push({ x: xyp[i] * page.k, y: xyp[i + 1] * page.k });
-    pressures.push(Math.round(Math.max(0.05, Math.min(1, xyp[i + 2])) * 4095));
+    const p = { x: xyp[i] * k, y: xyp[i + 1] * k };
+    const pr = Math.round(Math.max(0.05, Math.min(1, xyp[i + 2])) * 4095);
+    const last = pts[pts.length - 1];
+    if (last && i + 5 < xyp.length && Math.hypot(p.x - last.x, p.y - last.y) < 0.5) {
+      pressures[pressures.length - 1] = Math.max(pressures[pressures.length - 1], pr);
+      continue;
+    }
+    pts.push(p);
+    pressures.push(pr);
   }
-  if (pagePts.length === 1) {
-    pagePts.push({ x: pagePts[0].x + 1, y: pagePts[0].y });
+  if (pts.length === 1) {
+    pts.push({ x: pts[0].x + 1, y: pts[0].y });
     pressures.push(pressures[0]);
   }
-  if (pagePts.length < 2) return;
+  return { pts, pressures };
+}
+
+/** Make the stroke for the page's size (the page's number is set when it's added). */
+async function makeStroke(xyp: number[], pen: Waiting['pen']): Promise<Ready> {
+  if (!page) return null;
+  const p = page;
+  const { pts: pagePts, pressures } = thin(xyp, p.k);
+  if (pagePts.length < 2) return null;
   const pts = pagePts.map(toNote);
   try {
     const made: any = await PluginCommAPI.createElement(0);
     const el = made?.success ? made.result : null;
     if (!el?.stroke) {
       magDiag.write = `couldn't create a stroke (${errText(made)})`;
-      return;
+      return null;
     }
     el.type = 0;
-    el.pageNum = page.page;
     el.thickness = pen.width;
     el.stroke.penType = pen.type;
     el.stroke.penColor = noteColor(pen.type, pen.color);
-    el.maxX = PointUtils.getRealMaxX({ width: page.w, height: page.h });
-    el.maxY = PointUtils.getRealMaxY({ width: page.w, height: page.h });
+    el.maxX = PointUtils.getRealMaxX({ width: p.w, height: p.h });
+    el.maxY = PointUtils.getRealMaxY({ width: p.w, height: p.h });
+    const setPressures = async () => {
+      try {
+        const okR = await el.stroke.pressures.setRange(0, pressures.length, pressures);
+        if (!okR) for (let i = 0; i < pressures.length; i++) await el.stroke.pressures.add(i, pressures[i]);
+      } catch {
+        // pressures optional
+      }
+    };
     const okP = await el.stroke.points.setRange(0, pts.length, pts);
     if (!okP) for (let i = 0; i < pts.length; i++) await el.stroke.points.add(i, pts[i]);
-    try {
-      const okR = await el.stroke.pressures.setRange(0, pressures.length, pressures);
-      if (!okR) for (let i = 0; i < pressures.length; i++) await el.stroke.pressures.add(i, pressures[i]);
-    } catch {
-      // pressures optional
+    await setPressures();
+    return { el, w: p.w, h: p.h, points: pts.length };
+  } catch (e) {
+    magDiag.write = `failed (${String(e)})`;
+    return null;
+  }
+}
+
+function free(el: any) {
+  try {
+    void Promise.resolve(el.recycle()).catch(() => {});
+  } catch {
+    // nothing to free
+  }
+}
+
+/** A stroke was written (the pen in use, at its own size): it goes with the ones already waiting. */
+function strokeWritten(xyp: number[]) {
+  const last = getSettings().lastPen ?? defaultPen();
+  const pen = { type: last.type, width: last.width, color: last.color };
+  const w: Waiting = { no: ++seen, at: Date.now(), xyp, pen, ready: makeStroke(xyp, pen) };
+  if (batch && batch.length < BATCH_MAX) {
+    batch.push(w);
+    return;
+  }
+  const mine: Waiting[] = [w];
+  batch = mine;
+  void enqueue(() => addStrokes(mine));
+}
+
+/** Add the waiting strokes to the page in one go: NOTE takes about as long for several as for one. */
+async function addStrokes(list: Waiting[]) {
+  const t0 = Date.now();
+  if (batch === list) batch = null; // strokes from now on go in the next group
+  const els: any[] = [];
+  try {
+    await followPage();
+    if (!page) return;
+    for (const w of list) {
+      let r = await w.ready;
+      if (r && (r.w !== page.w || r.h !== page.h)) {
+        // Turned to a page of another size since.
+        free(r.el);
+        r = await makeStroke(w.xyp, w.pen);
+      }
+      if (!r) continue;
+      r.el.pageNum = page.page;
+      els.push(r.el);
     }
-    const res: any = await PluginCommAPI.insertPageElements([el], page.page, null);
-    if (!res?.success || res.result === false) magDiag.write = `NOTE refused the stroke (${errText(res)})`;
-    else {
-      magDiag.write = `added a stroke of ${pts.length} points`;
+    if (!els.length) return;
+    const t1 = Date.now();
+    const res: any = await PluginCommAPI.insertPageElements(els, page.page, null);
+    let put = els.length;
+    if (!res?.success || res.result === false) {
+      // One bad stroke mustn't lose the others.
+      put = 0;
+      let why = errText(res);
+      if (els.length > 1) {
+        for (const el of els) {
+          const one: any = await PluginCommAPI.insertPageElements([el], page.page, null);
+          if (one?.success && one.result !== false) put++;
+          else why = errText(one);
+        }
+      }
+      magDiag.write = `NOTE refused ${els.length - put} of ${els.length} (${why})`;
+    } else magDiag.write = `added ${put} stroke${put === 1 ? '' : 's'}`;
+    if (put) {
       dirty = true;
       strokes = null; // read again at the next erase
     }
-    try {
-      await el.recycle();
-    } catch {
-      // nothing to free
-    }
+    const now = Date.now();
+    speeds.push(`${put}: ${now - list[0].at} (waited ${t0 - list[0].at}, ready ${t1 - t0}, NOTE ${now - t1})`);
+    if (speeds.length > 12) speeds.shift();
+    magDiag.speed = speeds.join(' | ');
   } catch (e) {
     magDiag.write = `failed (${String(e)})`;
+  } finally {
+    els.forEach(free);
+    done = Math.max(done, list[list.length - 1].no);
   }
 }
 
@@ -428,11 +527,7 @@ async function redrawNote(p: Page | null) {
 
 function onEvent(e: MagEvent) {
   if (e.kind === 'stroke') {
-    const no = ++seen;
-    void enqueue(async () => {
-      await addStroke(e.points);
-      done = Math.max(done, no);
-    });
+    strokeWritten(e.points);
   } else if (e.kind === 'placed') refreshSoon(200);
   else if (e.kind === 'pen') {
     penNear = e.near;
@@ -441,7 +536,10 @@ function onEvent(e: MagEvent) {
       refreshSoon(300);
     }
   }
-  else if (e.kind === 'erase') void enqueue(() => erase(e.points));
+  else if (e.kind === 'erase') {
+    batch = null; // strokes written after it are added after it
+    void enqueue(() => erase(e.points));
+  }
   else if (e.kind === 'prefs') {
     // Changed on the box itself: it has it already.
     const s = getSettings();
@@ -449,11 +547,22 @@ function onEvent(e: MagEvent) {
     updateSettings({ magScale: e.zoom });
   }
   else if (e.kind === 'closed') {
-    const p = page;
     open = false;
-    page = null;
-    strokes = null;
-    if (e.why !== 'left NOTE') void enqueue(() => redrawNote(p));
+    batch = null;
+    if (e.why === 'left NOTE') {
+      page = null;
+      strokes = null;
+    } else {
+      // Strokes still waiting go on the page first.
+      void enqueue(async () => {
+        const p = page;
+        if (!open) {
+          page = null;
+          strokes = null;
+        }
+        await redrawNote(p);
+      });
+    }
   }
 }
 

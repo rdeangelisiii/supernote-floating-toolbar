@@ -1061,6 +1061,12 @@ public class ToolbarModule extends ReactContextBaseJavaModule {
         main.post(() -> p.resolve(magWin != null && magWin.isOpen()));
     }
 
+    /** For the report: how long the box takes to draw what the pen writes. */
+    @ReactMethod
+    public void magTiming(Promise p) {
+        main.post(() -> p.resolve(magWin != null ? magWin.timing() : "not opened yet"));
+    }
+
     @ReactMethod
     public void magSetPen(double mm, double color, boolean marker) {
         main.post(() -> {

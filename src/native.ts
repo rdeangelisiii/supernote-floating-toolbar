@@ -90,6 +90,8 @@ interface NativeToolbar {
   magOpen(height: number, zoom: number, x: number, y: number): Promise<true | string>;
   magClose(): void;
   magIsOpen(): Promise<boolean>;
+  /** For the report: how long the box takes to draw what the pen writes. */
+  magTiming(): Promise<string>;
   magSetPen(mm: number, color: number, marker: boolean): void;
   /** Which finger gestures it answers to (events: magGesture). */
   magGestureConfig(on: boolean, two: boolean, three: boolean): void;

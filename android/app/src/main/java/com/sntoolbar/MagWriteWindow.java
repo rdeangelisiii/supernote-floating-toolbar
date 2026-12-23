@@ -14,6 +14,7 @@ import android.graphics.RectF;
 import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.util.DisplayMetrics;
 import android.view.Gravity;
 import android.view.MotionEvent;
@@ -97,13 +98,18 @@ final class MagWriteWindow extends View {
     private Bitmap page; // the whole page's picture (null: not loaded yet)
     private String message;
     private int pageJob = 0; // the newest picture asked for (older ones still loading are dropped)
-    /** The box's contents (page, marks and the stroke being written), drawn once and added to. */
+    /**
+     * The box's contents (page and marks), drawn once. The stroke being written is drawn over it and
+     * only goes in when the pen lifts, so this big picture stays the same while writing.
+     */
     private Bitmap cache;
     private boolean cacheDirty = true;
     private final Handler main = new Handler(Looper.getMainLooper());
     private final List<Float> cur = new ArrayList<>();
     private final List<Float> curP = new ArrayList<>();
+    private final Path live = new Path(); // the stroke being written, in view pixels
     private boolean drawing = false;
+    private Runnable pageReady; // a page picture that arrived during a stroke: shown when the pen lifts
 
     private final Paint white = new Paint(), line = new Paint(Paint.ANTI_ALIAS_FLAG), ink = new Paint(Paint.ANTI_ALIAS_FLAG),
             rub = new Paint(Paint.ANTI_ALIAS_FLAG), text = new Paint(Paint.ANTI_ALIAS_FLAG), bmp = new Paint(Paint.FILTER_BITMAP_FLAG);
@@ -226,6 +232,8 @@ final class MagWriteWindow extends View {
         frameDrag = false;
         attached = false;
         drawing = false;
+        pageReady = null;
+        live.rewind();
         marks.clear();
         cur.clear();
         curP.clear();
@@ -262,7 +270,7 @@ final class MagWriteWindow extends View {
             } catch (Throwable ignored) {
             }
             final Bitmap got = b;
-            main.post(() -> {
+            final Runnable show = () -> {
                 if (!attached || job != pageJob) {
                     if (got != null) got.recycle();
                     return;
@@ -276,6 +284,13 @@ final class MagWriteWindow extends View {
                 message = null;
                 for (int i = marks.size() - 1; i >= 0; i--) if (marks.get(i).no <= upTo) marks.remove(i);
                 redraw();
+            };
+            main.post(() -> {
+                if (drawing) {
+                    pageReady = show; // not in the middle of a stroke
+                } else {
+                    show.run();
+                }
             });
         }, "mag-page").start();
     }
@@ -369,7 +384,7 @@ final class MagWriteWindow extends View {
             main.removeCallbacks(dragStep);
             stepQueued = false;
             frameDrag = false;
-            EinkFast.set(getContext(), false);
+            EinkFast.set(getContext(), penNear);
             fx = dragFx;
             fy = dragFy;
             placeFrame();
@@ -384,7 +399,7 @@ final class MagWriteWindow extends View {
             main.removeCallbacks(dragStep);
             stepQueued = false;
             frameDrag = false;
-            EinkFast.set(getContext(), false);
+            EinkFast.set(getContext(), penNear);
             boolean moved = Math.hypot(fx - dragFx, fy - dragFy) > 2 * dp;
             placeFrame();
             if (framePen) main.postDelayed(frameLeft, 1500); // if no hover follows, the pen has left
@@ -513,41 +528,37 @@ final class MagWriteWindow extends View {
             inkFor(m.width, m.argb, m.marker);
             drawPoly(c, m.pts, ink, true);
         }
-        if (drawing && !strokeErases && !penMarker) {
-            inkFor(penPx, penArgb, false);
-            drawPoly(c, points(), ink, false);
-        }
         cacheDirty = false;
     }
 
-    private float[] points() {
-        float[] p = new float[cur.size()];
-        for (int i = 0; i < p.length; i++) p[i] = cur.get(i);
-        return p;
-    }
-
-    /** Draw the stroke's new points (from index `from` in cur) into the cache and redraw just there. */
-    private void inkPiece(int from) {
-        if (cacheDirty || cache == null) {
-            drawCache();
-            invalidate();
-            return;
-        }
-        int start = Math.max(0, from - 2); // join to the last point drawn
-        if (cur.size() - start < 2) return;
-        float[] p = new float[cur.size() - start];
-        float minX = Float.MAX_VALUE, minY = Float.MAX_VALUE, maxX = -Float.MAX_VALUE, maxY = -Float.MAX_VALUE;
-        for (int i = 0; i < p.length; i++) p[i] = cur.get(start + i);
-        for (int i = 0; i + 1 < p.length; i += 2) {
-            minX = Math.min(minX, p[i]); maxX = Math.max(maxX, p[i]);
-            minY = Math.min(minY, p[i + 1]); maxY = Math.max(maxY, p[i + 1]);
-        }
-        inkFor(penPx, penArgb, false);
+    /** Add a finished stroke to the cache, without drawing the rest of it again. */
+    private void bake(Mark m) {
+        if (cacheDirty || cache == null) return; // drawn whole next time, with this stroke
         Canvas c = new Canvas(cache);
         c.translate(0, -barH);
-        drawPoly(c, p, ink, false);
-        int pad = (int) Math.ceil(ink.getStrokeWidth()) + 2;
+        inkFor(m.width, m.argb, m.marker);
+        drawPoly(c, m.pts, ink, true);
+    }
+
+    /** Redraw just where the stroke's new points are (from index `from` in cur). */
+    private void invalidateFrom(int from) {
+        float minX = Float.MAX_VALUE, minY = Float.MAX_VALUE, maxX = -Float.MAX_VALUE, maxY = -Float.MAX_VALUE;
+        for (int i = Math.max(0, from - 2); i + 1 < cur.size(); i += 2) { // joined to the last point drawn
+            minX = Math.min(minX, cur.get(i)); maxX = Math.max(maxX, cur.get(i));
+            minY = Math.min(minY, cur.get(i + 1)); maxY = Math.max(maxY, cur.get(i + 1));
+        }
+        if (minX > maxX) return;
+        int pad = (int) Math.ceil(Math.max(8 * dp, penPx * zoom)) + 3;
         invalidate(new Rect((int) minX - pad, (int) minY - pad, (int) maxX + pad, (int) maxY + pad));
+    }
+
+    // For the report: from the pen's point to the box drawing it (the screen itself comes after that).
+    private long pointAt = 0, lagSum = 0, lagMax = 0, lagCount = 0;
+    private boolean onGpu = false;
+
+    String timing() {
+        if (lagCount == 0) return "nothing written yet";
+        return lagSum / lagCount + " ms on average, " + lagMax + " ms at most, " + lagCount + " updates, drawn by the " + (onGpu ? "GPU" : "CPU");
     }
 
     @Override
@@ -555,14 +566,21 @@ final class MagWriteWindow extends View {
         c.drawRect(0, 0, boxW, boxH, white);
         if (cacheDirty || cache == null) drawCache();
         if (cache != null) c.drawBitmap(cache, 0, barH, null);
-        if (drawing && !cur.isEmpty() && (strokeErases || penMarker)) {
-            // The eraser's path, or the see-through marker: drawn whole each time.
+        if (drawing && !cur.isEmpty()) {
+            // The stroke being written, or the eraser's path.
             c.save();
             c.clipRect(0, barH, boxW, boxH);
             if (strokeErases) rub.setStrokeWidth(8 * dp);
-            else inkFor(penPx, penArgb, true);
-            drawPoly(c, points(), strokeErases ? rub : ink, false);
+            else inkFor(penPx, penArgb, penMarker);
+            c.drawPath(live, strokeErases ? rub : ink);
             c.restore();
+        }
+        if (drawing && pointAt > 0) {
+            lagSum += SystemClock.uptimeMillis() - pointAt;
+            lagMax = Math.max(lagMax, SystemClock.uptimeMillis() - pointAt);
+            lagCount++;
+            pointAt = 0;
+            onGpu = c.isHardwareAccelerated();
         }
         c.drawLine(0, barH, boxW, barH, line);
         c.drawRoundRect(new RectF(0.75f * dp, 0.75f * dp, boxW - 0.75f * dp, boxH - 0.75f * dp), 8 * dp, 8 * dp, line);
@@ -667,10 +685,12 @@ final class MagWriteWindow extends View {
                 strokeErases = eraser || tool == MotionEvent.TOOL_TYPE_ERASER;
                 cur.clear();
                 curP.clear();
-                EinkFast.set(getContext(), true);
+                live.rewind();
+                EinkFast.set(getContext(), true); // on already if the pen hovered first
+                requestUnbufferedDispatch(ev); // points as they come, not once per screen update
                 addPoint(x, y, ev.getPressure());
-                if (strokeErases || penMarker) invalidate();
-                else inkPiece(0);
+                pointAt = ev.getEventTime();
+                invalidateFrom(0);
             }
             return true;
         }
@@ -679,8 +699,8 @@ final class MagWriteWindow extends View {
                 int from = cur.size();
                 for (int h = 0; h < ev.getHistorySize(); h++) addPoint(ev.getHistoricalX(h), ev.getHistoricalY(h), ev.getHistoricalPressure(h));
                 addPoint(x, y, ev.getPressure());
-                if (strokeErases || penMarker) invalidate();
-                else inkPiece(from);
+                if (pointAt == 0) pointAt = ev.getEventTime(); // the oldest point not drawn yet
+                invalidateFrom(from);
             } else if (downButton == B_MOVE) {
                 moveBox(ev);
             }
@@ -690,11 +710,15 @@ final class MagWriteWindow extends View {
             boolean up = a == MotionEvent.ACTION_UP;
             if (drawing) {
                 drawing = false;
-                EinkFast.set(getContext(), false);
                 if (up) finishStroke();
-                else redraw();
+                else invalidate();
                 cur.clear();
                 curP.clear();
+                live.rewind();
+                pointAt = 0;
+                Runnable ready = pageReady;
+                pageReady = null;
+                if (ready != null) ready.run();
             } else if (downButton == B_MOVE) {
                 dragged = true;
                 listener.onRect(rect());
@@ -719,6 +743,8 @@ final class MagWriteWindow extends View {
         main.removeCallbacks(penLeft);
         if (on == penNear) return;
         penNear = on;
+        // Fast screen updates all the while the pen is at the box: switching for each stroke held up its start.
+        EinkFast.set(getContext(), on || frameDrag);
         if (listener != null) listener.onPenNear(on);
     }
 
@@ -737,6 +763,12 @@ final class MagWriteWindow extends View {
 
     private void addPoint(float x, float y, float p) {
         y = Math.max(barH, y);
+        if (cur.isEmpty()) {
+            live.moveTo(x, y);
+            live.lineTo(x + 0.5f, y); // a dot shows too
+        } else {
+            live.lineTo(x, y);
+        }
         cur.add(x);
         cur.add(y);
         curP.add(p);
@@ -763,7 +795,8 @@ final class MagWriteWindow extends View {
         }
         marks.add(new Mark(scr, penPx, penArgb, penMarker, ++strokeNo));
         listener.onStroke(xyp);
-        if (penMarker) redraw(); // other pens are in the cache already
+        bake(marks.get(marks.size() - 1));
+        invalidate();
     }
 
     private void newLine() {

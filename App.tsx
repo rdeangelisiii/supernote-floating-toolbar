@@ -1072,7 +1072,7 @@ async function buildReport(note: string, testLines: TestLine[]): Promise<string>
   const { githubToken, ...rest } = s;
   void githubToken;
   const out: string[] = [];
-  out.push('Floating Toolbar report, build 0.5.42, ' + new Date().toString());
+  out.push('Floating Toolbar report, build 0.5.43, ' + new Date().toString());
   if (note.trim()) out.push('', 'User note: ' + note.trim());
   const d = getDiagnostics(), r = getRefreshDiagnostics(), a = getActionDiagnostics();
   out.push('', '===== Diagnostics =====');
@@ -1089,7 +1089,7 @@ async function buildReport(note: string, testLines: TestLine[]): Promise<string>
   try {
     out.push('Wait for NOTE (last): ' + waitDiag.last);
     out.push('Layers (last insert): ' + layerDiag.last);
-    out.push('', '===== MagWrite =====', `Opened: ${magDiag.open}`, `Page picture: ${magDiag.picture}`, `Finger gesture: ${magDiag.gesture}`, `Writing: ${magDiag.write}`, `Erasing: ${magDiag.erase}`);
+    out.push('', '===== MagWrite =====', `Opened: ${magDiag.open}`, `Page picture: ${magDiag.picture}`, `Finger gesture: ${magDiag.gesture}`, `Writing: ${magDiag.write}`, `Pen to box: ${await Toolbar.magTiming()}`, `Box to note, last groups (strokes: ms in all): ${magDiag.speed}`, `Erasing: ${magDiag.erase}`);
   } catch {}
   out.push('', '===== Capture log =====');
   for (const l of captureLines().slice(0, 30)) out.push(new Date(l.t).toTimeString().slice(0, 8) + '  ' + l.text);
@@ -1875,7 +1875,7 @@ function SettingsScreen(): React.JSX.Element {
         </Text>
         <Text style={styles.diag}>Fast screen mode while dragging: {hover?.fast ?? 'not read yet'}</Text>
         <Text style={styles.footer}>
-          Test build 0.5.42. Uses unofficial Supernote system calls; a firmware update may break them.
+          Test build 0.5.43. Uses unofficial Supernote system calls; a firmware update may break them.
         </Text>
       </ScrollView>
       )}
