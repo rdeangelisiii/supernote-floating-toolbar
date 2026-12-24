@@ -125,19 +125,21 @@ Settings, in groups:
   GitHub token (typed or pasted, or read from a .txt file you pick; saved on the tablet only), Send uploads a report (all diagnostics, settings
   without the token, the test lines) plus the recent system log, and the last recording if chosen,
   to the private test-logs repository.
-- **MagWrite** (fifth tab; src/magwrite.ts and MagWriteWindow.java): small writing made easy. A dashed, see-through frame on the page and
+- **MagWrite** (fifth tab; src/magwrite.ts and MagWriteWindow.java): small writing made easy. A see-through frame with a black border on the page and
   a writing box that shows the page under the frame, magnified (1.5×-6×, 2× to start; less zoom, larger frame). The frame only
   hovers over the page: drag it with a finger or the pen (ink is blocked on the page while the pen
-  hovers over it or drags it) and the box follows what's in it. The box sits at
+  hovers over it or drags it; a line begun beside it keeps going behind it) and the box follows what's in it. The box sits at
   the bottom of the screen, or at the top while the frame reaches below three quarters of the screen. Each stroke is added to
   the page, shrunk, when the pen lifts.
   The page picture is
   made on opening, when the frame is let go, after erasing, and about 1.5 s after
   the last touch on the page itself, only while the pen is away. The bar
   (pen only, or a finger too with an option): move the box, frame up a row, left, right, new row (back to where the frame was dropped,
-  one row down), Pen/Eraser, zoom, close.
+  one row down), Pen/Eraser, pen size, zoom (− and +, or a list of all of them under the zoom itself),
+  height (S, M, L in turn), close; lines divide these into sections. Pen size (remembered): a thick line, the pen is magnified
+  with the page (its own size on the page); a thin line, its real size in the box (1/zoom of it on the page, at least 0.1 mm).
   Finger gestures (options, three or two fingers; they use Capture's input monitor): a spread opens it with the frame
-  there and then zooms in 0.5× at a time; a pinch zooms out, and closes it at 1.5×.
+  there; a pinch closes it, at any zoom. Zooming is by the zoom window's − and + buttons.
   The box's eraser removes any stroke it touches on the current layer.
 - **Capture** (fourth tab, a test bed for a future separate plugin; sub-tabs Button, Pen tip,
   Eraser, Fingers, Side bar and Log, with the switch and status lines above them): screen-wide gestures, seen

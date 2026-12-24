@@ -1,6 +1,7 @@
 // What the toolbar buttons do. Runs in the plugin's background JS runtime.
-import { magPageChanged, magPageTouch, toggleMagWrite } from './magwrite';
+import { magPageChanged, magPageCheck, magPageTouch, toggleMagWrite } from './magwrite';
 import { dropInsert } from './insertscreen';
+import { freeElements } from './elements';
 import { pagePicture, pictureFolders, pluginFolder, templatePicture } from './pictures';
 import { insertDiag, removableInsert, removeLastInsert, runInsert } from './insert';
 import { checkShapes, prepareForInsert, undoPrepare } from './reinsert';
@@ -77,8 +78,9 @@ let settingsOpen = false;
 export function setSettingsOpen(open: boolean) {
   // Closing Settings brings NOTE back, and NOTE then re-sends its own tool: don't follow that.
   if (settingsOpen && !open) refreshUntil = Date.now() + REFRESH_WINDOW_MS;
+  if (settingsOpen && !open) magPageCheck(); // touches on Settings weren't followed
   settingsOpen = open;
-  Toolbar.setSettingsInkBlock(open);
+  Toolbar.setSettingsInkBlock(open); // hides MagWrite's windows too
   applyVisibility();
 }
 
@@ -812,6 +814,7 @@ async function backUpPage(cur: { path: string; page: number }): Promise<string |
   if (!(await ensureRead())) return 'no permission to read the page';
   const res: any = await PluginFileAPI.getElements(cur.page, cur.path);
   if (!res?.success || !Array.isArray(res.result)) return `reading the page failed (${sdkError(res)})`;
+  freeElements(memoryBackups.get(pageKey(cur)));
   memoryBackups.set(pageKey(cur), res.result);
   return null;
 }
@@ -876,11 +879,15 @@ async function restorePage(): Promise<string | null> {
     return `nothing could be put back (${lastErr})`;
   }
   memoryBackups.delete(pageKey(cur));
+  freeElements(elements);
   try {
     await saveAndSettle();
     actionDiag.restoreShapes += ` | ${await checkShapes(cur.path, cur.page, prep.shapes)}`;
     const after: any = await PluginFileAPI.getElements(cur.page, cur.path);
-    if (after?.success && Array.isArray(after.result)) actionDiag.restoreShapes += ` | now: ${geoSummary(after.result)}`;
+    if (after?.success && Array.isArray(after.result)) {
+      actionDiag.restoreShapes += ` | now: ${geoSummary(after.result)}`;
+      freeElements(after.result);
+    }
   } catch (e) {
     actionDiag.restoreShapes += ` | check failed (${String(e)})`;
   }
@@ -1655,6 +1662,8 @@ function fingerTapEnded(fingers: number) {
 }
 
 /** One touch listener: the three/four-finger double taps and the last-touch time. */
+let touchOnSettings = false; // the touch began while Settings was open
+
 function listenToTouches() {
   if (!motionSub) {
     motionSub = PluginManager.registerMotionListener(1, {
@@ -1673,7 +1682,8 @@ function listenToTouches() {
         }
         const action = (ev?.action ?? -1) & 0xff;
         if (action === 0) lastTouchAt = Date.now();
-        magPageTouch(action);
+        if (action === 0) touchOnSettings = settingsOpen;
+        if (!touchOnSettings) magPageTouch(action, ev?.toolType === 1, ev?.downTime ?? 0);
         if (tapFingers.size === 0 || ev?.toolType !== 1) return;
         if (action === 0) gestureFingers = 0; // first finger down: new touch
         gestureFingers = Math.max(gestureFingers, ev?.pointerCount ?? 0);
@@ -1691,6 +1701,11 @@ function listenToTouches() {
 // ------------------------------------------------------------------ start
 
 export async function startToolbar(): Promise<void> {
+  try {
+    PluginCommAPI.clearElementCache(); // items left from an earlier run (see elements.ts)
+  } catch {
+    // nothing kept
+  }
   const info = await Toolbar.deviceInfo();
   setDevice(info.model, info.board);
   // Pages are portrait: use the short side as the width.

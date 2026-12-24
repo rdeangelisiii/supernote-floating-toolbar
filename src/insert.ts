@@ -7,6 +7,7 @@
  *   (each page's part measured with NOTE's font, so no box runs off its page).
  * NOTE only reads pictures from some folders, so they're written to the first folder that works.
  */
+import { freeElements } from './elements';
 import { PluginCommAPI, PluginFileAPI, PluginManager, PluginNoteAPI, RattaFileSelector } from 'sn-plugin-lib';
 import { onPickerEvent, Toolbar } from './native';
 import { pagePicture, pictureFolders } from './pictures';
@@ -351,6 +352,7 @@ async function copyNotePage(srcPath: string, srcPage: number): Promise<string | 
     }
   }
   step('save/check', t);
+  freeElements(res.result);
   t = Date.now();
   try {
     await PluginCommAPI.reloadFile();

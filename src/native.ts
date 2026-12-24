@@ -86,10 +86,12 @@ interface NativeToolbar {
   pickerSetPicture(page: number, path: string): void;
   pickerClose(): void;
   // MagWrite (src/magwrite.ts): the frame on the page and the box that magnifies it.
-  /** x, y: where the frame's center goes (-1: its usual place). */
-  magOpen(height: number, zoom: number, x: number, y: number): Promise<true | string>;
+  /** x, y: where the frame's center goes (-1: its usual place). realPen: see magRealPen in the settings. */
+  magOpen(height: number, zoom: number, x: number, y: number, realPen: boolean): Promise<true | string>;
   magClose(): void;
   magIsOpen(): Promise<boolean>;
+  /** Whether the touch that began at this time (its downTime) was on one of our own windows. */
+  ownTouch(downTime: number): Promise<boolean>;
   /** For the report: how long the box takes to draw what the pen writes. */
   magTiming(): Promise<string>;
   magSetPen(mm: number, color: number, marker: boolean): void;

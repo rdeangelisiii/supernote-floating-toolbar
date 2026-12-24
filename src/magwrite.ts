@@ -1,5 +1,5 @@
 /**
- * MagWrite: small writing made easy. A dashed frame on the page marks where the writing goes; you write
+ * MagWrite: small writing made easy. A frame on the page marks where the writing goes; you write
  * in a big box that shows the page under the frame, magnified, and each stroke lands in the frame,
  * shrunk by the zoom.
  *
@@ -16,25 +16,50 @@ import { getSettings, subscribeSettings, updateSettings } from './settings';
 import { COLOR_DARK_GRAY, COLOR_LIGHT_GRAY, defaultPen, PEN_MARKER, sizeLabel } from './pens';
 import { waitForNote, withTimeout } from './notewait';
 import { pagePicture } from './pictures';
+import { freeElements } from './elements';
 
 type Pt = { x: number; y: number };
 type MagEvent =
-  | { kind: 'stroke'; points: number[] }
+  | { kind: 'stroke'; points: number[]; thin?: number } // thin: its thickness on the page (1: the pen's own)
   | { kind: 'erase'; points: number[] }
-  | { kind: 'prefs'; zoom: number }
+  | { kind: 'prefs'; zoom: number; realPen: boolean; size: 0 | 1 | 2 }
   | { kind: 'placed' }
+  | { kind: 'eraser' }
+  | { kind: 'rub'; points: number[]; at: number }
   | { kind: 'pen'; near: boolean }
   | { kind: 'closed'; why: string };
 
-export const magDiag = { open: 'not opened yet', write: 'nothing written yet', erase: 'nothing erased yet', gesture: 'none seen yet', picture: 'not loaded yet', speed: 'nothing written yet' };
+export const magDiag = { open: 'not opened yet', write: 'nothing written yet', erase: 'nothing erased yet', gesture: 'none seen yet', picture: 'not loaded yet', speed: 'nothing written yet', eraseSpeed: 'nothing erased yet', rubSpeed: 'nothing erased yet', read: 'not read yet', touches: 'none yet' };
 
 let open = false;
 let page: { path: string; page: number; w: number; h: number; k: number } | null = null;
-type Stroke = { num: number; pts: Pt[]; width: number };
-/** The page's strokes in page pixels, for erasing: read when first needed, forgotten when the page changes. */
-let strokes: Stroke[] | null = null;
-/** NOTE numbers items by their place on the page (they move up when one is deleted), or for good. */
-let positional = true;
+type Box = { l: number; t: number; r: number; b: number };
+/** A stroke in page pixels: its points (thinned), its first point exactly, its width, and what it covers. */
+type Shape = { pts: Pt[]; first: Pt; width: number; box: Box };
+/**
+ * Everything on the page, in NOTE's order, for erasing (stroke: null for other items). Read when first
+ * needed, then kept up to date with what the box adds and erases, so the page (slow, and slower the
+ * fuller it is) isn't read again. Forgotten when the page is changed in any other way.
+ */
+let items: { num: number; stroke: Shape | null }[] | null = null;
+/** The box added or erased something since the page was read: the numbers are looked up again first. */
+let changed = false;
+/** The box added strokes before the page was read. */
+let wroteUnread = false;
+/** Strokes written in the box that aren't on the page yet. */
+const onTheWay = new Set<Shape>();
+/** Strokes rubbed out in the box that NOTE hasn't erased yet. */
+let rubbed = new Set<Shape>();
+/** The page being read, and what the box added to it meanwhile. */
+let reading: Promise<string | null> | null = null;
+let addedMeanwhile: Shape[] = [];
+let edition = 0; // goes up when what was read no longer counts
+function forget() {
+  items = null;
+  reading = null;
+  edition++;
+}
+let rubs = 0; // counts them, so a page picture made meanwhile isn't shown
 /** Strokes the box has sent since it opened (it counts them the same way), and how many are on the page. */
 let seen = 0;
 let done = 0;
@@ -99,27 +124,18 @@ async function openMagWrite(x = -1, y = -1): Promise<string | null> {
   }
 }
 
-const ZOOM_MIN = 1.5, ZOOM_MAX = 6, ZOOM_STEP = 0.5; // as the box's own − and +
-
-/** A spread opens MagWrite, then zooms in; a pinch zooms out, and closes it at the least zoom. */
+/** Finger gestures: a spread opens MagWrite, a pinch closes it. Zooming is only by the box's own − and +. */
 async function onGesture(e: { gesture: 'open' | 'close'; x: number; y: number }): Promise<void> {
   const spread = e.gesture === 'open';
-  if (!open) {
-    if (!spread) return;
+  if (spread === open) return; // already so
+  if (spread) {
     const why = await openMagWrite(e.x, e.y);
     magDiag.gesture = why ? `spread: ${why}` : 'spread: opened';
     return;
   }
   if (penNear) return; // a resting hand while writing
-  const zoom = getSettings().magScale ?? 2;
-  if (!spread && zoom <= ZOOM_MIN) {
-    magDiag.gesture = 'pinch at the least zoom: closed';
-    closeMagWrite();
-    return;
-  }
-  const next = Math.max(ZOOM_MIN, Math.min(ZOOM_MAX, zoom + (spread ? ZOOM_STEP : -ZOOM_STEP)));
-  magDiag.gesture = `${spread ? 'spread' : 'pinch'}: ${next}×`;
-  if (next !== zoom) updateSettings({ magScale: next }); // the box is told by sendShape
+  magDiag.gesture = 'pinch: closed';
+  closeMagWrite();
 }
 
 async function openAt(x: number, y: number): Promise<string | null> {
@@ -127,14 +143,18 @@ async function openAt(x: number, y: number): Promise<string | null> {
   const got = await currentPage();
   if (typeof got === 'string') return got;
   page = got;
-  strokes = null;
+  forget();
   seen = done = 0;
+  pictureOld = true;
+  since = 0;
+  rubbed.clear();
+  onTheWay.clear();
   dirty = false;
   penNear = false;
   refreshWaiting = false;
   pageTouchAt = 0;
   const s = getSettings();
-  const shown = await Toolbar.magOpen(s.magSize ?? 1, s.magScale ?? 2, x, y);
+  const shown = await Toolbar.magOpen(s.magSize ?? 1, s.magScale ?? 2, x, y, !!s.magRealPen);
   if (shown !== true) return String(shown);
   open = true;
   shape = shapeKey(s.magSize ?? 1, s.magScale ?? 2);
@@ -166,8 +186,9 @@ async function followPage(): Promise<void> {
   const now = await currentPage();
   if (typeof now === 'string' || !page || now === page) return;
   page = now;
-  strokes = null;
+  forget();
   Toolbar.magNewPage(done);
+  pictureOld = true;
   refreshSoon(300);
 }
 
@@ -177,6 +198,8 @@ let refreshing = false;
 let refreshAgain = false;
 let refreshWaiting = false; // wanted while the pen was at the box: made when it leaves
 let pictureFlip = false; // two files in turn, so an old one is never read as the new one
+let pictureOld = true; // the page was changed since the picture was made, by more than the box draws itself
+let since = 0; // strokes written in the box since then (the box draws them over the picture)
 let refreshJob = 0; // the newest refresh asked for replaces one still waiting
 
 /** Not with setTimeout: JS timers don't run while a note is showing. */
@@ -192,19 +215,65 @@ let pageTouchAt = 0; // the last touch on the page itself that hasn't ended yet 
 /** The page was changed outside the box: read its strokes again, and renew the picture in a moment. */
 export function magPageChanged(): void {
   if (!open) return;
-  void enqueue(async () => {
-    strokes = null; // their numbers may have moved: erasing with the old ones could hit another stroke
-  });
+  void enqueue(async () => forget()); // their numbers may have moved: erasing with the old ones could hit another stroke
+  pictureOld = true;
   refreshSoon(1500);
 }
 
-/** A touch on the page, pen or finger (action: 0 down, 1 up, 2 move, 3 canceled). */
-export function magPageTouch(action: number): void {
+let unsure = false;
+const touches_ = { page: 0, own: 0, fingerNothing: 0 }; // for the report
+
+/**
+ * A touch, pen or finger (action: 0 down, 1 up, 2 move, 3 canceled; began: its downTime). Supernote
+ * reports touches on the box, the frame and the toolbar here too: those change nothing on the page.
+ */
+export function magPageTouch(action: number, finger: boolean, began: number): void {
   if (!open) return;
-  if (action === 1 || action === 3) {
-    pageTouchAt = 0;
-    magPageChanged();
-  } else pageTouchAt = Date.now();
+  if (penNear) {
+    // The pen is at the box (or left it a moment ago): this is its writing, or a resting hand. If it
+    // may have been neither, look at the page once the pen has left.
+    if (action === 1) void Toolbar.ownTouch(began).then(own => (own ? touches_.own++ : (unsure = true)));
+    return;
+  }
+  if (action !== 1 && action !== 3) {
+    pageTouchAt = Date.now();
+    return;
+  }
+  pageTouchAt = 0;
+  void Toolbar.ownTouch(began).then(async own => {
+    if (!open) return;
+    if (own) touches_.own++;
+    else if (!finger || (await contentChanged())) {
+      touches_.page++;
+      magPageChanged();
+    } else touches_.fingerNothing++;
+    magDiag.touches = `on the page ${touches_.page}, on our own windows ${touches_.own}, fingers that changed nothing ${touches_.fingerNothing}`;
+  });
+}
+
+/** The page may have been changed while nothing was followed: look, and renew the picture only if it was. */
+export function magPageCheck(): void {
+  if (open) void contentChanged().then(yes => yes && magPageChanged());
+}
+
+/** Whether the page was turned, or something was added or erased on it (most finger touches only rest or tap there). */
+function contentChanged(): Promise<boolean> {
+  return new Promise(resolve => {
+    void enqueue(async () => {
+      try {
+        const was = page;
+        await followPage(); // a turned page is loaded by this
+        if (page !== was || !page) return resolve(false);
+        if (!items) return resolve(!reading);
+        const res: any = await PluginFileAPI.getElementNumList(page.path, page.page);
+        const same = Array.isArray(res?.result) && res.result.length === items.length;
+        changed = true; // it may have moved something: the numbers are checked before erasing
+        resolve(!same);
+      } catch {
+        resolve(true);
+      }
+    });
+  });
 }
 
 /** The pen came back to the box: the picture waits until it leaves again. */
@@ -236,8 +305,14 @@ async function refreshPicture(): Promise<void> {
     if (paused()) return;
     const p = page;
     const upTo = done;
+    const rubsThen = rubs;
+    pictureOld = false;
+    since = 0;
     await withTimeout(PluginNoteAPI.saveCurrentNote() as Promise<any>, 5000, null);
-    if (paused()) return;
+    if (paused()) {
+      pictureOld = true;
+      return;
+    }
     let res: { path?: string; error?: string } = {};
     // NOTE sometimes never answers: give up after a few seconds and try once more.
     for (let i = 0; i < 2 && open && page === p; i++) {
@@ -246,10 +321,18 @@ async function refreshPicture(): Promise<void> {
       if (res.path) break;
     }
     if (!open || page !== p) return;
+    if (rubs !== rubsThen) {
+      pictureOld = true;
+      refreshAgain = true; // it may still show what was just erased
+      return;
+    }
     if (res.path) {
       Toolbar.magSetPage(res.path, upTo);
       magDiag.picture = `loaded in ${Date.now() - t0} ms`;
+      // Read the strokes ahead, so the eraser works at once.
+      readAhead();
     } else {
+      pictureOld = true;
       Toolbar.magMessage("Couldn't load this page");
       magDiag.picture = `failed (${res.error})`;
     }
@@ -282,7 +365,7 @@ function toNote(p: Pt): Pt {
 }
 
 /** A stroke from the box, made ready for NOTE while the ones before it are still being added. */
-type Ready = { el: any; w: number; h: number; points: number } | null;
+type Ready = { el: any; w: number; h: number; shape: Shape } | null;
 type Waiting = { no: number; at: number; xyp: number[]; pen: { type: number; width: number; color: number }; ready: Promise<Ready> };
 
 const BATCH_MAX = 40;
@@ -322,9 +405,10 @@ async function makeStroke(xyp: number[], pen: Waiting['pen']): Promise<Ready> {
   const { pts: pagePts, pressures } = thin(xyp, p.k);
   if (pagePts.length < 2) return null;
   const pts = pagePts.map(toNote);
+  let el: any = null;
   try {
     const made: any = await PluginCommAPI.createElement(0);
-    const el = made?.success ? made.result : null;
+    el = made?.success ? made.result : null;
     if (!el?.stroke) {
       magDiag.write = `couldn't create a stroke (${errText(made)})`;
       return null;
@@ -346,26 +430,24 @@ async function makeStroke(xyp: number[], pen: Waiting['pen']): Promise<Ready> {
     const okP = await el.stroke.points.setRange(0, pts.length, pts);
     if (!okP) for (let i = 0; i < pts.length; i++) await el.stroke.points.add(i, pts[i]);
     await setPressures();
-    return { el, w: p.w, h: p.h, points: pts.length };
+    return { el, w: p.w, h: p.h, shape: shapeOf(pagePts, pen.width, p.w) };
   } catch (e) {
+    freeElements([el]);
     magDiag.write = `failed (${String(e)})`;
     return null;
   }
 }
 
-function free(el: any) {
-  try {
-    void Promise.resolve(el.recycle()).catch(() => {});
-  } catch {
-    // nothing to free
-  }
-}
-
-/** A stroke was written (the pen in use, at its own size): it goes with the ones already waiting. */
-function strokeWritten(xyp: number[]) {
+/** A stroke was written (the pen in use; thin: its thickness, 1 for the pen's own): it goes with the ones already waiting. */
+function strokeWritten(xyp: number[], thin: number) {
   const last = getSettings().lastPen ?? defaultPen();
-  const pen = { type: last.type, width: last.width, color: last.color };
-  const w: Waiting = { no: ++seen, at: Date.now(), xyp, pen, ready: makeStroke(xyp, pen) };
+  const pen = { type: last.type, width: Math.round(last.width * thin), color: last.color };
+  eraseBatch = null; // an eraser stroke made after this one is done after it
+  const ready = makeStroke(xyp, pen).then(r => {
+    if (r) onTheWay.add(r.shape);
+    return r;
+  });
+  const w: Waiting = { no: ++seen, at: Date.now(), xyp, pen, ready };
   if (batch && batch.length < BATCH_MAX) {
     batch.push(w);
     return;
@@ -379,7 +461,7 @@ function strokeWritten(xyp: number[]) {
 async function addStrokes(list: Waiting[]) {
   const t0 = Date.now();
   if (batch === list) batch = null; // strokes from now on go in the next group
-  const els: any[] = [];
+  const els: any[] = [], shapes: Shape[] = [];
   try {
     await followPage();
     if (!page) return;
@@ -387,12 +469,13 @@ async function addStrokes(list: Waiting[]) {
       let r = await w.ready;
       if (r && (r.w !== page.w || r.h !== page.h)) {
         // Turned to a page of another size since.
-        free(r.el);
+        freeElements([r.el]);
         r = await makeStroke(w.xyp, w.pen);
       }
       if (!r) continue;
       r.el.pageNum = page.page;
       els.push(r.el);
+      shapes.push(r.shape);
     }
     if (!els.length) return;
     const t1 = Date.now();
@@ -413,7 +496,13 @@ async function addStrokes(list: Waiting[]) {
     } else magDiag.write = `added ${put} stroke${put === 1 ? '' : 's'}`;
     if (put) {
       dirty = true;
-      strokes = null; // read again at the next erase
+      since += put;
+      if (put !== els.length) forget(); // which ones were added isn't sure: read again at the next erase
+      else if (items) {
+        for (const stroke of shapes) items.push({ num: -1, stroke }); // its number is looked up when it's erased
+        changed = true;
+      } else if (reading) addedMeanwhile.push(...shapes);
+      else wroteUnread = true;
     }
     const now = Date.now();
     speeds.push(`${put}: ${now - list[0].at} (waited ${t0 - list[0].at}, ready ${t1 - t0}, NOTE ${now - t1})`);
@@ -422,7 +511,8 @@ async function addStrokes(list: Waiting[]) {
   } catch (e) {
     magDiag.write = `failed (${String(e)})`;
   } finally {
-    els.forEach(free);
+    freeElements(els);
+    for (const w of list) void w.ready.then(r => r && onTheWay.delete(r.shape));
     done = Math.max(done, list[list.length - 1].no);
   }
 }
@@ -451,65 +541,290 @@ function fromNote(p: Pt): Pt {
   return PointUtils.emrPoint2Android(p, { width: page!.w, height: page!.h });
 }
 
-/** Every stroke on the page (older writing too). */
-async function pageStrokes(): Promise<Stroke[]> {
-  if (strokes || !page) return strokes ?? [];
-  await withTimeout(PluginNoteAPI.saveCurrentNote() as Promise<any>, 5000, null);
-  const [res, nl]: any[] = await Promise.all([PluginFileAPI.getElements(page.page, page.path), PluginFileAPI.getElementNumList(page.path, page.page)]);
-  const out: Stroke[] = [];
-  for (const e of res?.success && Array.isArray(res.result) ? res.result : []) {
-    if (e?.type !== 0 || !e.stroke?.points || typeof e.numInPage !== 'number') continue;
-    try {
-      const pts: Pt[] = await e.stroke.points.getRange(0, await e.stroke.points.size());
-      // Thickness is about 1200 to a millimeter; a page 1404 wide has 300 pixels to an inch.
-      out.push({ num: e.numInPage, pts: pts.map(fromNote), width: ((e.thickness ?? 400) / 1200) * 11.8 * (page.w / 1404) });
-    } catch {
-      // unreadable stroke: skip
-    }
+function boxOf(pts: Pt[]): Box {
+  const b = { l: Infinity, t: Infinity, r: -Infinity, b: -Infinity };
+  for (const p of pts) {
+    if (p.x < b.l) b.l = p.x;
+    if (p.x > b.r) b.r = p.x;
+    if (p.y < b.t) b.t = p.y;
+    if (p.y > b.b) b.b = p.y;
   }
-  const nums: number[] = nl?.success && Array.isArray(nl.result) ? nl.result : [];
-  positional = nums.every((n, i) => n === i);
-  strokes = out;
+  return b;
+}
+
+/** Leave out points nearer than gap to the last one kept (the first and last stay). */
+function fewer(pts: Pt[], gap: number): Pt[] {
+  const out: Pt[] = [];
+  for (let i = 0; i < pts.length; i++) {
+    const last = out[out.length - 1];
+    if (last && i < pts.length - 1 && Math.hypot(pts[i].x - last.x, pts[i].y - last.y) < gap) continue;
+    out.push(pts[i]);
+  }
   return out;
 }
 
-async function erase(xy: number[]) {
-  await followPage();
-  if (!page) return;
-  const p = page;
+/** Thickness is about 1200 to a millimeter; a page 1404 wide has 300 pixels to an inch. */
+function shapeOf(pts: Pt[], thickness: number, pageW: number): Shape {
+  return { pts: fewer(pts, 2), first: pts[0], width: (thickness / 1200) * 11.8 * (pageW / 1404), box: boxOf(pts) };
+}
+
+const READ_AT_ONCE = 24;
+
+/**
+ * Read everything on the page (older writing too), and give it back at once. Call it from the queue: it
+ * takes the list of items there, so it matches what was added and erased before. The points take much
+ * longer (seconds on a full page) and are read after that, in `reading`, while the queue goes on.
+ */
+async function startReading(): Promise<string | null> {
+  forget();
+  const p = page, mine = edition;
+  if (!p) return 'no page';
+  const t0 = Date.now();
+  await withTimeout(PluginNoteAPI.saveCurrentNote() as Promise<any>, 5000, null);
+  const res: any = await PluginFileAPI.getElements(p.page, p.path);
+  if (!res?.success || !Array.isArray(res.result)) {
+    magDiag.read = `failed (${errText(res)})`;
+    return errText(res);
+  }
+  if (mine !== edition) {
+    freeElements(res.result);
+    return 'the page changed meanwhile';
+  }
+  addedMeanwhile = [];
+  reading = readPoints(res.result, p, mine, t0, Date.now());
+  return null;
+}
+
+async function readPoints(list: any[], p: Page, mine: number, t0: number, t1: number): Promise<string | null> {
+  const dims = { width: p.w, height: p.h };
+  const read = async (e: any): Promise<Shape | null> => {
+    if (e?.type !== 0 || !e.stroke?.points || typeof e.numInPage !== 'number') return null;
+    try {
+      const pts: Pt[] = await e.stroke.points.getRange(0, await e.stroke.points.size());
+      return pts?.length ? shapeOf(pts.map(q => PointUtils.emrPoint2Android(q, dims)), e.thickness ?? 400, p.w) : null;
+    } catch {
+      return null; // unreadable stroke
+    }
+  };
+  const out: { num: number; stroke: Shape | null }[] = [];
+  await null; // so `reading` is set before this can end
+  try {
+    for (let i = 0; i < list.length; i += READ_AT_ONCE) {
+      if (mine !== edition) return 'the page changed meanwhile';
+      const part = list.slice(i, i + READ_AT_ONCE);
+      const shapes = await Promise.all(part.map(read));
+      part.forEach((e, n) => out.push({ num: typeof e?.numInPage === 'number' ? e.numInPage : -1, stroke: shapes[n] }));
+    }
+  } finally {
+    freeElements(list);
+  }
+  if (mine !== edition) return 'the page changed meanwhile';
+  for (const stroke of addedMeanwhile) out.push({ num: -1, stroke });
+  changed = addedMeanwhile.length > 0;
+  items = out;
+  reading = null;
+  rubbed = new Set([...rubbed].filter(m => onTheWay.has(m) || addedMeanwhile.includes(m))); // the others were read as new ones
+  addedMeanwhile = [];
+  wroteUnread = false;
+  magDiag.read = `${out.length} items in ${Date.now() - t0} ms (list ${t1 - t0}, points ${Date.now() - t1})`;
+  return null;
+}
+
+/** Read the page before it's needed, so the eraser works at once. */
+function readAhead() {
+  void enqueue(async () => {
+    if (open && !items && !reading) await startReading();
+  });
+}
+
+/** From the queue: the page's strokes, read now if they aren't yet. Null, or why it couldn't. */
+async function readPage(again = false): Promise<string | null> {
+  if (again) forget();
+  let why: string | null = null;
+  for (let i = 0; i < 3; i++) {
+    if (items) return null;
+    if (!reading) {
+      why = await startReading();
+      if (why) continue;
+    }
+    why = await reading;
+  }
+  return items ? null : why;
+}
+
+/** NOTE only knows the box's latest strokes and erasures once the note is saved (found out as we go). */
+let saveFirst = false;
+
+/** Whether each of these is still what NOTE has under its number: its first point is compared. */
+async function sameInNote(hit: { num: number; stroke: Shape | null }[], p: Page): Promise<boolean> {
+  const same = await Promise.all(
+    hit.map(async m => {
+      if (m.num < 1 || !m.stroke) return false;
+      const res: any = await PluginFileAPI.getElement(p.path, p.page, m.num);
+      const e = res?.success ? res.result : null;
+      if (!e) return false;
+      try {
+        if (e.type !== 0 || !e.stroke?.points) return false;
+        const q = (await e.stroke.points.getRange(0, 1))?.[0];
+        if (!q) return false;
+        const at = fromNote(q);
+        return Math.hypot(at.x - m.stroke.first.x, at.y - m.stroke.first.y) < 1.5;
+      } catch {
+        return false;
+      } finally {
+        freeElements([e]);
+      }
+    }),
+  );
+  return same.every(Boolean);
+}
+
+/**
+ * Look the numbers up again after the box added or erased something, and make sure they are these
+ * strokes', so nothing else is ever deleted. False: not sure, so the page has to be read again.
+ */
+async function numbersFor(hit: { num: number; stroke: Shape | null }[], p: Page): Promise<boolean> {
+  if (!changed) return true;
+  for (const save of saveFirst ? [true] : [false, true]) {
+    if (save) await withTimeout(PluginNoteAPI.saveCurrentNote() as Promise<any>, 5000, null);
+    const res: any = await PluginFileAPI.getElementNumList(p.path, p.page);
+    const nums = res?.success ? res.result : null;
+    if (!items || !Array.isArray(nums) || nums.length !== items.length) continue;
+    items.forEach((m, i) => (m.num = nums[i]));
+    if (await sameInNote(hit, p)) {
+      if (save) saveFirst = true;
+      return true;
+    }
+  }
+  return false;
+}
+
+/** Eraser strokes waiting to be done together (null: the next one starts a new group). */
+let eraseBatch: number[][] | null = null;
+
+function eraserUsed(xy: number[]) {
+  batch = null; // strokes written after it are added after it
+  if (eraseBatch) {
+    eraseBatch.push(xy);
+    return;
+  }
+  const mine = [xy];
+  eraseBatch = mine;
+  void enqueue(() => erase(mine));
+}
+
+type Rub = { pts: Pt[]; reach: number; box: Box };
+
+/** The eraser's path (screen pixels) on the page, and all it can reach. */
+function rubPath(xy: number[], p: Page): Rub {
+  const reach = Math.max(6, (p.w / 1404) * 11.8);
   const path: Pt[] = [];
   for (let i = 0; i + 1 < xy.length; i += 2) path.push({ x: xy[i] * p.k, y: xy[i + 1] * p.k });
-  if (!path.length) return;
-  const reach = Math.max(6, (p.w / 1404) * 11.8);
+  const b = boxOf(path);
+  return { pts: fewer(path, 3), reach, box: { l: b.l - reach, t: b.t - reach, r: b.r + reach, b: b.b + reach } };
+}
+
+/** Only strokes near the eraser are looked at point by point. */
+function underRub(s: Shape, q: Rub): boolean {
+  return s.box.l <= q.box.r && s.box.r >= q.box.l && s.box.t <= q.box.b && s.box.b >= q.box.t && touches(s.pts, q.pts, q.reach);
+}
+
+function paintOut(list: Shape[], p: Page) {
+  if (list.length) Toolbar.magErased(list.map(m => [(m.width * 1.5 + 6) / p.k, ...m.pts.flatMap(q => [q.x / p.k, q.y / p.k])]));
+}
+
+let rubMax = 0, rubSum = 0, rubCount = 0;
+
+/**
+ * The eraser is rubbing: strokes under it go from the box now, without waiting for NOTE (or for the
+ * pen to lift). They are erased from the page when it lifts (erase()).
+ */
+function rubbing(xy: number[], at: number) {
+  if (!page) return;
+  rubs++;
+  const q = rubPath(xy, page);
+  const hit: Shape[] = [];
+  for (const m of items ?? []) if (m.stroke && !rubbed.has(m.stroke) && underRub(m.stroke, q)) hit.push(m.stroke);
+  for (const m of [...onTheWay, ...addedMeanwhile]) if (!rubbed.has(m) && !hit.includes(m) && underRub(m, q)) hit.push(m);
+  if (!hit.length) return;
+  for (const m of hit) rubbed.add(m);
+  paintOut(hit, page);
+  const ms = Date.now() - at;
+  rubMax = Math.max(rubMax, ms);
+  rubSum += ms;
+  rubCount++;
+  magDiag.rubSpeed = `${Math.round(rubSum / rubCount)} ms on average, ${rubMax} ms at most, ${rubCount} times`;
+}
+
+const eraseSpeeds: string[] = [];
+
+async function erase(list: number[][]) {
+  const t0 = Date.now();
+  if (eraseBatch === list) eraseBatch = null;
   try {
-    let hit = (await pageStrokes()).filter(m => touches(m.pts, path, reach));
-    if (!hit.length) {
+    await followPage();
+    if (!page) return;
+    const p = page;
+    const paths = list.map(xy => rubPath(xy, p));
+    const find = () => (items ?? []).filter(m => !!m.stroke && (rubbed.has(m.stroke) || paths.some(q => underRub(m.stroke!, q))));
+    // Most are painted out of the box already, while rubbing.
+    const paint = (hit: { stroke: Shape | null }[]) => paintOut(hit.map(m => m.stroke!).filter(m => !rubbed.has(m)), p);
+    let reads = 0;
+    const read = async (again: boolean) => {
+      reads++;
+      const why = await readPage(again);
+      if (why) magDiag.erase = `couldn't read the page (${why})`;
+      return !why;
+    };
+    const unread = wroteUnread;
+    if (!items && !(await read(false))) return;
+    let hit = find();
+    if (!hit.length && reads && unread) {
       // NOTE may not have saved the latest strokes yet: read once more.
-      strokes = null;
       await Toolbar.delay(400);
-      hit = (await pageStrokes()).filter(m => touches(m.pts, path, reach));
+      if (!(await read(true))) return;
+      hit = find();
     }
     if (!hit.length) {
       magDiag.erase = 'nothing under the eraser';
       return;
     }
-    const nums = hit.map(m => m.num);
-    const res: any = await PluginCommAPI.deletePageElements(nums, p.page, null);
+    paint(hit);
+    const t1 = Date.now();
+    if (!(await numbersFor(hit, p))) {
+      if (!(await read(true))) {
+        refreshSoon(300); // show what's still there
+        return;
+      }
+      hit = find();
+      if (!hit.length) {
+        magDiag.erase = 'gone from the page already';
+        return;
+      }
+      paint(hit);
+    }
+    const t2 = Date.now();
+    const res: any = await PluginCommAPI.deletePageElements(hit.map(m => m.num), p.page, null);
     if (!res?.success || res.result === false) {
       magDiag.erase = `NOTE refused (${errText(res)})`;
-      strokes = null;
+      forget();
+      rubbed.clear();
+      refreshSoon(300); // show what's still there
       return;
     }
     dirty = true;
-    Toolbar.magErased(hit.map(m => [(m.width * 1.5 + 6) / p.k, ...m.pts.flatMap(q => [q.x / p.k, q.y / p.k])]));
-    const gone = new Set(nums);
-    const left = (strokes ?? []).filter(m => !gone.has(m.num));
-    if (positional) for (const m of left) m.num -= nums.filter(n => n < m.num).length;
-    strokes = left;
+    pictureOld = true;
+    const gone = new Set(hit);
+    for (const m of hit) rubbed.delete(m.stroke!);
+    items = (items ?? []).filter(m => !gone.has(m));
+    changed = true;
     magDiag.erase = `erased ${hit.length} stroke${hit.length === 1 ? '' : 's'}`;
+    eraseSpeeds.push(`${hit.length}: ${Date.now() - t0} (find ${t1 - t0}, check ${t2 - t1}, NOTE ${Date.now() - t2}, page reads ${reads}, on page ${items.length})`);
+    if (eraseSpeeds.length > 10) eraseSpeeds.shift();
+    magDiag.eraseSpeed = eraseSpeeds.join(' | ');
     refreshSoon(4000);
   } catch (e) {
-    strokes = null;
+    forget();
     magDiag.erase = `failed (${String(e)})`;
   }
 }
@@ -527,38 +842,46 @@ async function redrawNote(p: Page | null) {
 
 function onEvent(e: MagEvent) {
   if (e.kind === 'stroke') {
-    strokeWritten(e.points);
-  } else if (e.kind === 'placed') refreshSoon(200);
+    strokeWritten(e.points, e.thin ?? 1);
+  } else if (e.kind === 'placed') {
+    // The picture is of the whole page, so moving the frame alone doesn't need a new one.
+    if (pictureOld || since > 80) refreshSoon(200);
+  } else if (e.kind === 'eraser') readAhead();
+  else if (e.kind === 'rub') rubbing(e.points, e.at);
   else if (e.kind === 'pen') {
     penNear = e.near;
+    if (!e.near && unsure) {
+      unsure = false;
+      void contentChanged().then(yes => yes && magPageChanged());
+    }
     if (!e.near && refreshWaiting) {
       refreshWaiting = false;
       refreshSoon(300);
     }
   }
   else if (e.kind === 'erase') {
-    batch = null; // strokes written after it are added after it
-    void enqueue(() => erase(e.points));
+    rubs++;
+    eraserUsed(e.points);
   }
   else if (e.kind === 'prefs') {
     // Changed on the box itself: it has it already.
-    const s = getSettings();
-    shape = shapeKey(s.magSize ?? 1, e.zoom);
-    updateSettings({ magScale: e.zoom });
+    shape = shapeKey(e.size, e.zoom);
+    updateSettings({ magScale: e.zoom, magRealPen: e.realPen, magSize: e.size });
   }
   else if (e.kind === 'closed') {
     open = false;
     batch = null;
+    eraseBatch = null;
     if (e.why === 'left NOTE') {
       page = null;
-      strokes = null;
+      forget();
     } else {
       // Strokes still waiting go on the page first.
       void enqueue(async () => {
         const p = page;
         if (!open) {
           page = null;
-          strokes = null;
+          forget();
         }
         await redrawNote(p);
       });

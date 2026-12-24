@@ -9,6 +9,7 @@
  * (a delete through the file is undone when NOTE saves the open note); ones left on other pages are
  * swept the next time a box is made on that page.
  */
+import { freeElements } from './elements';
 import { TurboModuleRegistry } from 'react-native';
 import { PluginCommAPI, PluginFileAPI, PluginNoteAPI } from 'sn-plugin-lib';
 import { Toolbar } from './native';
@@ -122,10 +123,12 @@ export async function cleanUpTextBox(cur?: { path: string; page: number } | null
   const p = pending;
   if (!p) return;
   pending = null;
+  let read: unknown = null;
   try {
     const same = !!cur && cur.path === p.path && cur.page === p.page;
     if (same) await PluginNoteAPI.saveCurrentNote();
     const res: any = await PluginFileAPI.getElements(p.page, p.path);
+    read = res?.result;
     if (!res?.success || !Array.isArray(res.result)) {
       textBoxDiag.last += `; couldn't check it later (${errText(res)})`;
       return;
@@ -158,6 +161,8 @@ export async function cleanUpTextBox(cur?: { path: string; page: number } | null
     if (same && cur) lastSwept = await sweepEmptyBoxes(cur);
   } catch (e) {
     textBoxDiag.last += `; checking it later failed (${String(e)})`;
+  } finally {
+    freeElements(read);
   }
 }
 
@@ -170,6 +175,7 @@ async function sweepEmptyBoxes(here: { path: string; page: number }): Promise<nu
     const nums = (res.result as any[])
       .filter(e => e?.textBox && emptyText(e.textBox.textContentFull) && typeof e.numInPage === 'number')
       .map(e => e.numInPage as number);
+    freeElements(res.result);
     if (nums.length === 0) return 0;
     const del: any = await PluginCommAPI.deletePageElements(nums, here.page);
     return del?.success && del.result !== false ? nums.length : 0;

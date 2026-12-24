@@ -697,6 +697,7 @@ final class OptionMenu extends LinearLayout {
 
     @Override
     public boolean dispatchTouchEvent(MotionEvent ev) {
+        OwnTouches.note(ev);
         if (ev.getActionMasked() == MotionEvent.ACTION_OUTSIDE) {
             listener.onOutsideTouch(ev.getX(), ev.getY());
             return true;

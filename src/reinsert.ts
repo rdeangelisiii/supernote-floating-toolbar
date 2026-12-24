@@ -5,6 +5,7 @@
  *   page is read again; if NOTE has stopped doubling (a fixed NOTE), the shapes are corrected and the
  *   halving is turned off for good (and back on if the doubling returns).
  */
+import { freeElements } from './elements';
 import { PluginCommAPI, PluginFileAPI } from 'sn-plugin-lib';
 import { Toolbar } from './native';
 import { getSettings, updateSettings } from './settings';
@@ -108,5 +109,6 @@ export async function checkShapes(path: string, page: number, kept: KeptShape[])
     }
     fixed = `; corrected ${ok} of ${fix.length}`;
   }
+  freeElements(res.result);
   return `shapes: ${right} right size, ${half} half size, ${double} double size${fixed}; halving ${getSettings().geoRadiusFix === 'halve' ? 'on' : 'off'}`;
 }

@@ -5,6 +5,7 @@
  * the row spacing; Clean-up removes shadows, ruled lines and specks first. The number of strokes is
  * capped: past it, the rows get coarser.
  */
+import { freeElements } from './elements';
 import { PluginCommAPI, PluginFileAPI, PointUtils } from 'sn-plugin-lib';
 import { Toolbar } from './native';
 import { getSettings } from './settings';
@@ -72,13 +73,7 @@ export async function insertFilled(file: string, cur: { path: string; page: numb
       failed += batch.length;
       last = r?.error ? `code ${r.error.code}: ${r.error.message}` : 'refused';
     }
-    for (const e of batch) {
-      try {
-        await e.recycle();
-      } catch {
-        // nothing to free
-      }
-    }
+    freeElements(batch);
     batch = [];
   };
   for (const st of res.strokes) {

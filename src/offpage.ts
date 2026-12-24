@@ -4,6 +4,7 @@
  * (one rectangle each) can be moved back onto the page, or, when bigger than the page, shrunk.
  * Changes go through the page itself (modifyPageElements), so NOTE's undo doesn't cover them.
  */
+import { freeElements } from './elements';
 import { PluginCommAPI, PluginFileAPI, PluginNoteAPI } from 'sn-plugin-lib';
 import { saveAndSettle, waitForNote } from './notewait';
 
@@ -66,6 +67,8 @@ export async function scanOffPage(cur: Page): Promise<OffPageScan> {
     const tooBig = rect.right - rect.left > w || rect.bottom - rect.top > h;
     items.push({ el, kind: r.kind, rect, tooBig, side: sideOf(rect, w, h) });
   }
+  const kept = new Set(items.map(i => i.el));
+  freeElements((res.result as any[]).filter(e => !kept.has(e)));
   return { items, w, h };
 }
 

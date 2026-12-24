@@ -1132,8 +1132,7 @@ final class ToolbarView extends View {
 
     // ------------------------------------------------------------------ touch region
     // The window is a rectangle, but only the outline (with the tab and the top bubble) catches
-    // the pen and fingers: elsewhere they pass through to the page. Uses the hidden
-    // ViewTreeObserver insets listener through reflection; if that fails, the whole window catches.
+    // the pen and fingers: elsewhere they pass through to the page (TouchRegion).
 
     private final android.graphics.Region touchRegion = new android.graphics.Region();
     private boolean insetsHooked = false;
@@ -1156,35 +1155,9 @@ final class ToolbarView extends View {
     protected void onAttachedToWindow() {
         super.onAttachedToWindow();
         if (insetsHooked) return;
-        try {
-            Class<?> l = Class.forName("android.view.ViewTreeObserver$OnComputeInternalInsetsListener");
-            Class<?> info = Class.forName("android.view.ViewTreeObserver$InternalInsetsInfo");
-            final java.lang.reflect.Method setInsets = info.getMethod("setTouchableInsets", int.class);
-            final java.lang.reflect.Field regionField = info.getField("touchableRegion");
-            final int REGION = info.getField("TOUCHABLE_INSETS_REGION").getInt(null);
-            Object proxy = java.lang.reflect.Proxy.newProxyInstance(l.getClassLoader(), new Class<?>[]{l},
-                    (obj, m, args) -> {
-                        if ("onComputeInternalInsets".equals(m.getName()) && args != null && args.length == 1) {
-                            setInsets.invoke(args[0], REGION);
-                            android.graphics.Region tr = (android.graphics.Region) regionField.get(args[0]);
-                            synchronized (touchRegion) {
-                                tr.set(touchRegion);
-                            }
-                            return null;
-                        }
-                        if ("equals".equals(m.getName())) return obj == args[0];
-                        if ("hashCode".equals(m.getName())) return System.identityHashCode(obj);
-                        if ("toString".equals(m.getName())) return "FTTouchRegion";
-                        return null;
-                    });
-            ViewTreeObserver.class.getMethod("addOnComputeInternalInsetsListener", l)
-                    .invoke(getViewTreeObserver(), proxy);
-            insetsHooked = true;
-            touchRegionStatus = "outline only";
-        } catch (Throwable t) {
-            touchRegionStatus = "whole window (" + t.getClass().getSimpleName() + ")";
-            android.util.Log.w("FloatingToolbar", "touch region: " + t);
-        }
+        String why = TouchRegion.limit(this, touchRegion);
+        insetsHooked = why == null;
+        touchRegionStatus = why == null ? "outline only" : "whole window (" + why + ")";
     }
 
     @Override
@@ -1569,6 +1542,7 @@ final class ToolbarView extends View {
     @SuppressLint("ClickableViewAccessibility")
     @Override
     public boolean onTouchEvent(MotionEvent ev) {
+        OwnTouches.note(ev);
         int tool = ev.getToolType(0);
         boolean finger = tool == MotionEvent.TOOL_TYPE_FINGER;
         pen.onTouch(ev);

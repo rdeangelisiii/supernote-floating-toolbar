@@ -550,12 +550,23 @@ public class ToolbarModule extends ReactContextBaseJavaModule {
         }
     }
 
+    private void showMagAgain() {
+        if (magWin != null) magWin.setHidden(false);
+    }
+
+    private final Runnable magBack = this::showMagAgain;
+
     /** Settings open: block ink on the whole screen (NOTE's own block can be replaced by ours). */
     @ReactMethod
     public void setSettingsInkBlock(boolean on) {
         main.post(() -> {
             if (settingsInkBlock == on) return;
             settingsInkBlock = on;
+            // MagWrite's windows would show over Settings. They come back once it has closed.
+            main.removeCallbacks(magBack);
+            if (on) {
+                if (magWin != null) magWin.setHidden(true);
+            } else main.postDelayed(magBack, 400);
             lastAreas = null;
             if (toolbarAttached || magRect != null || previewShown || settingsInkBlock) updateDisabledAreas();
             else areas.execute(HostPen::clearDisabledAreas);
@@ -566,7 +577,6 @@ public class ToolbarModule extends ReactContextBaseJavaModule {
     // The box itself is MagWriteWindow; the page picture and page changes are in src/magwrite.ts.
 
     private MagWriteWindow magWin;
-    private Rect magFrameRect = null; // MagWrite's frame: no ink there, so dragging it never marks the page
     private boolean magFrameBlock = false; // the pen is over MagWrite's frame or the box's move button (hovering or touching)
     private volatile Rect magRect = null; // MagWrite's writing box: no ink there while it's open
 
@@ -1039,11 +1049,12 @@ public class ToolbarModule extends ReactContextBaseJavaModule {
     }
 
     @ReactMethod
-    public void magOpen(double height, double zoom, double x, double y, Promise p) {
+    public void magOpen(double height, double zoom, double x, double y, boolean realPen, Promise p) {
         main.post(() -> {
             try {
                 if (magWin == null) magWin = new MagWriteWindow(ctx(), magListener);
-                magWin.open((int) height, (float) zoom, (float) x, (float) y);
+                magWin.setHidden(settingsInkBlock);
+                magWin.open((int) height, (float) zoom, (float) x, (float) y, realPen);
                 p.resolve(true);
             } catch (Exception e) {
                 p.resolve("could not show the boxes: " + e);
@@ -1059,6 +1070,12 @@ public class ToolbarModule extends ReactContextBaseJavaModule {
     @ReactMethod
     public void magIsOpen(Promise p) {
         main.post(() -> p.resolve(magWin != null && magWin.isOpen()));
+    }
+
+    /** Whether the touch that began at this time (its downTime) was on one of our own windows. */
+    @ReactMethod
+    public void ownTouch(double downTime, Promise p) {
+        p.resolve(OwnTouches.has((long) downTime));
     }
 
     /** For the report: how long the box takes to draw what the pen writes. */
@@ -1147,7 +1164,6 @@ public class ToolbarModule extends ReactContextBaseJavaModule {
         boolean was = magWin != null && magWin.isOpen();
         if (magWin != null) magWin.close();
         magRect = null;
-        magFrameRect = null;
         magFrameBlock = false;
         lastAreas = null;
         if (toolbarAttached || magRect != null || previewShown || settingsInkBlock) updateDisabledAreas();
@@ -1168,10 +1184,27 @@ public class ToolbarModule extends ReactContextBaseJavaModule {
         }
 
         @Override
-        public void onStroke(float[] xyp) {
+        public void onStroke(float[] xyp, float thin) {
             WritableMap m = Arguments.createMap();
+            m.putDouble("thin", thin);
             m.putString("kind", "stroke");
             m.putArray("points", arr(xyp));
+            emit("magEvent", m);
+        }
+
+        @Override
+        public void onEraser() {
+            WritableMap m = Arguments.createMap();
+            m.putString("kind", "eraser");
+            emit("magEvent", m);
+        }
+
+        @Override
+        public void onRub(float[] xy) {
+            WritableMap m = Arguments.createMap();
+            m.putString("kind", "rub");
+            m.putArray("points", arr(xy));
+            m.putDouble("at", System.currentTimeMillis());
             emit("magEvent", m);
         }
 
@@ -1189,8 +1222,10 @@ public class ToolbarModule extends ReactContextBaseJavaModule {
         }
 
         @Override
-        public void onPrefs(float zoom) {
+        public void onPrefs(float zoom, boolean realPen, int height) {
             WritableMap m = Arguments.createMap();
+            m.putInt("size", height);
+            m.putBoolean("realPen", realPen);
             m.putString("kind", "prefs");
             m.putDouble("zoom", zoom);
             emit("magEvent", m);
@@ -1200,12 +1235,6 @@ public class ToolbarModule extends ReactContextBaseJavaModule {
         public void onRect(Rect box) {
             magRect = new Rect(box);
             lastAreas = null;
-            updateDisabledAreas();
-        }
-
-        @Override
-        public void onFrame(Rect frame) {
-            magFrameRect = frame;
             updateDisabledAreas();
         }
 
@@ -1245,6 +1274,7 @@ public class ToolbarModule extends ReactContextBaseJavaModule {
                 @Override
                 public void onGesture(String gesture, String words) {
                     if (gesture.endsWith("Spread") || gesture.endsWith("Pinch")) {
+                        if (settingsInkBlock) return; // fingers on Settings, not on the note
                         boolean two = gesture.startsWith("f2");
                         if (magGestures && noteInFront && (two ? magTwo : magThree)) {
                             WritableMap g = Arguments.createMap();
@@ -1831,7 +1861,6 @@ public class ToolbarModule extends ReactContextBaseJavaModule {
         if (!toolbarAttached && magRect == null && !previewShown && !settingsInkBlock && !pickerShown) return;
         final List<Rect> rects = new ArrayList<>();
         if (magRect != null) rects.add(new Rect(magRect)); // MagWrite's writing box
-        if (magRect != null && magFrameRect != null) rects.add(new Rect(magFrameRect));
         if ((toolbarAttached && penOnTabBlock) || penDragInkBlock || previewShown || settingsInkBlock || pickerShown || magFrameBlock) {
             int[] sz = screenSize();
             rects.add(new Rect(0, 0, sz[0], sz[1])); // pen dragging the toolbar, or a page preview showing

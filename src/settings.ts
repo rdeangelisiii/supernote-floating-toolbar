@@ -51,7 +51,8 @@ export interface Settings {
   magOn: boolean; // MagWrite (Settings > MagWrite)
   magScale: number; // how much bigger the writing box is than the frame (2: the frame is about half the page wide)
   magSize: 0 | 1 | 2; // writing box height: small, medium, large
-  magThree: boolean; // three-finger spread and pinch open, zoom and close it
+  magRealPen: boolean; // lines are the pen's real size in the zoom window, so thinner on the page (off: magnified there)
+  magThree: boolean; // three-finger spread opens it, pinch closes it
   magTwo: boolean; // ... and with two fingers
   magFingers: boolean; // the zoom window's buttons work with a finger too, not only the pen
   autoAlt: boolean; // Automatic uses the alternate shapes (wide diamond, Tetris, L/J)
@@ -162,6 +163,7 @@ export const DEFAULTS: Settings = {
   magOn: false,
   magScale: 2,
   magSize: 1,
+  magRealPen: false,
   magThree: true,
   magTwo: false,
   magFingers: false,

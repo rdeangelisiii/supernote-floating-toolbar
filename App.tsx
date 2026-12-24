@@ -66,22 +66,38 @@ function Toggle({
   value,
   onChange,
   disabled,
+  stacked,
 }: {
   label: string;
   hint?: string;
   value: boolean;
   onChange: (v: boolean) => void;
   disabled?: boolean; // grayed out and can't be changed
+  stacked?: boolean; // for a narrow column: the hint goes below, over the whole width
 }) {
+  const button = (
+    <View style={[styles.switch, value && styles.switchOn]}>
+      <Text style={[styles.switchText, value && styles.switchTextOn]}>{value ? 'On' : 'Off'}</Text>
+    </View>
+  );
+  if (stacked) {
+    return (
+      <Pressable style={[styles.rowBlock, disabled && { opacity: 0.4 }]} disabled={disabled} onPress={() => onChange(!value)}>
+        <View style={{ flexDirection: 'row', alignItems: 'center' }}>
+          <Text style={[styles.label, { flex: 1, paddingRight: 8 }]}>{label}</Text>
+          {button}
+        </View>
+        {hint ? <Text style={styles.hint}>{hint}</Text> : null}
+      </Pressable>
+    );
+  }
   return (
     <Pressable style={[styles.row, disabled && { opacity: 0.4 }]} disabled={disabled} onPress={() => onChange(!value)}>
       <View style={styles.rowText}>
         <Text style={styles.label}>{label}</Text>
         {hint ? <Text style={styles.hint}>{hint}</Text> : null}
       </View>
-      <View style={[styles.switch, value && styles.switchOn]}>
-        <Text style={[styles.switchText, value && styles.switchTextOn]}>{value ? 'On' : 'Off'}</Text>
-      </View>
+      {button}
     </Pressable>
   );
 }
@@ -787,7 +803,10 @@ const CUSTOM_ACTIONS: { value: CustomAction | 'off'; label: string }[] = [
   { value: 'textBox', label: 'Text box' },
 ];
 
-/** One custom button's settings: on/off, what it does, and its eraser or favorite slot. */
+/**
+ * One custom button's settings: on/off, what it does, and its eraser or favorite slot. Shown in a column
+ * a third of the screen wide, so text takes the whole width and buttons go below it (ChoiceGrid, stacked).
+ */
 function CustomEditor({ s, index }: { s: Settings; index: number }) {
   const c = s.customButtons[index];
   const set = (patch: Partial<CustomButton>) => {
@@ -805,7 +824,7 @@ function CustomEditor({ s, index }: { s: Settings; index: number }) {
       {c.enabled ? (
         <>
           {c.action === 'eraser' ? (
-            <Choice
+            <ChoiceGrid
               label="Eraser"
               options={[
                 { value: 'region' as const, label: 'Region' },
@@ -817,7 +836,7 @@ function CustomEditor({ s, index }: { s: Settings; index: number }) {
             />
           ) : null}
           {c.action === 'favorite' ? (
-            <Choice
+            <ChoiceGrid
               label="Favorite slot"
               hint="Uses whichever pen is saved in that slot of the pen panel's favorites."
               options={[0, 1, 2, 3, 4].map(i => ({ value: String(i), label: String(i + 1) }))}
@@ -853,7 +872,7 @@ function CustomEditor({ s, index }: { s: Settings; index: number }) {
                 you can erase, in black, dark gray and light gray. Remove last insert in the eraser panel
                 takes handwriting inserts off again while the page is unchanged.
               </Text>
-              <Choice
+              <ChoiceGrid
                 label="Handwriting detail"
                 hint="How close the rows of strokes are. Fine looks sharpest but makes more strokes, so it's slower and the note gets bigger."
                 options={[
@@ -865,6 +884,7 @@ function CustomEditor({ s, index }: { s: Settings; index: number }) {
                 onChange={v => updateSettings({ fillDetail: v })}
               />
               <Toggle
+                stacked
                 label="Clean up first"
                 hint="Before drawing: evens out shadows and uneven lighting, and removes ruled or grid lines and specks, so only the real content becomes strokes."
                 value={s.fillCleanup !== false}
@@ -1072,7 +1092,7 @@ async function buildReport(note: string, testLines: TestLine[]): Promise<string>
   const { githubToken, ...rest } = s;
   void githubToken;
   const out: string[] = [];
-  out.push('Floating Toolbar report, build 0.5.43, ' + new Date().toString());
+  out.push('Floating Toolbar report, build 0.5.45, ' + new Date().toString());
   if (note.trim()) out.push('', 'User note: ' + note.trim());
   const d = getDiagnostics(), r = getRefreshDiagnostics(), a = getActionDiagnostics();
   out.push('', '===== Diagnostics =====');
@@ -1089,7 +1109,7 @@ async function buildReport(note: string, testLines: TestLine[]): Promise<string>
   try {
     out.push('Wait for NOTE (last): ' + waitDiag.last);
     out.push('Layers (last insert): ' + layerDiag.last);
-    out.push('', '===== MagWrite =====', `Opened: ${magDiag.open}`, `Page picture: ${magDiag.picture}`, `Finger gesture: ${magDiag.gesture}`, `Writing: ${magDiag.write}`, `Pen to box: ${await Toolbar.magTiming()}`, `Box to note, last groups (strokes: ms in all): ${magDiag.speed}`, `Erasing: ${magDiag.erase}`);
+    out.push('', '===== MagWrite =====', `Opened: ${magDiag.open}`, `Page picture: ${magDiag.picture}`, `Finger gesture: ${magDiag.gesture}`, `Strokes read: ${magDiag.read}`, `Touches: ${magDiag.touches}`, `Writing: ${magDiag.write}`, `Pen to box: ${await Toolbar.magTiming()}`, `Box to note, last groups (strokes: ms in all): ${magDiag.speed}`, `Erasing: ${magDiag.erase}`, `Eraser to box: ${magDiag.rubSpeed}`, `Erase times, last groups (strokes: ms in all): ${magDiag.eraseSpeed}`);
   } catch {}
   out.push('', '===== Capture log =====');
   for (const l of captureLines().slice(0, 30)) out.push(new Date(l.t).toTimeString().slice(0, 8) + '  ' + l.text);
@@ -1589,18 +1609,19 @@ function MagWriteTab({ s }: { s: Settings }) {
   return (
     <View>
       <Text style={styles.tabHint}>
-        MagWrite helps you write small. A dashed frame hovers over the page: drag it
-        with a finger or the pen, and a big box shows what's in it, magnified. The frame never marks the
-        page. Write
+        MagWrite helps you write small. A black frame hovers over the page: drag it
+        by its tab or anywhere inside, with a finger or the pen, and a big box shows what's in it, magnified. The frame never marks the
+        page, and a line you start beside it keeps going behind it. Write
         in the box with the pen; each stroke lands in the frame, shrunk by the zoom. The box moves to the
         top of the screen while the frame is in the bottom quarter, and back down when it isn't. The buttons on its bar: move the
-        box, frame up a row, left, right, new row, Pen or Eraser, zoom, and close.
+        box, frame up a row, left, right, new row, Pen or Eraser, pen size, zoom, height (S, M or L), and close. Pen size: a thick line means the pen is magnified like the
+        page; a thin line means it's the pen's real size in the box, so it comes out thinner on the page.
         Open it with a custom button set to MagWrite (Settings tab), or with your fingers (below).
       </Text>
       <Toggle label="MagWrite" hint="Turns on the MagWrite custom button and the finger gestures below." value={!!s.magOn} onChange={v => updateSettings({ magOn: v })} />
       <Toggle
         label="Three fingers"
-        hint="Spread three fingers apart to open MagWrite with the frame there; spread again to zoom in. Pinch to zoom out; at the least zoom (1.5×), a pinch closes it."
+        hint="Spread three fingers apart to open MagWrite with the frame there. Pinch three fingers together to close it."
         value={s.magThree !== false}
         onChange={v => updateSettings({ magThree: v })}
       />
@@ -1618,7 +1639,7 @@ function MagWriteTab({ s }: { s: Settings }) {
       />
       <Choice
         label="Zoom window height"
-        hint="The frame's height changes with it."
+        hint="The frame's height changes with it. Also changed with the S, M or L button on the zoom window."
         options={[
           { value: '0', label: 'Small' },
           { value: '1', label: 'Medium' },
@@ -1629,7 +1650,7 @@ function MagWriteTab({ s }: { s: Settings }) {
       />
       <Choice
         label="Zoom"
-        hint="How much bigger the writing box is than the frame: less zoom, larger frame. Also changed with − and + on the box."
+        hint="How much bigger the writing box is than the frame: less zoom, larger frame. Also changed on the box: − and +, or tap the zoom between them for a list."
         options={['1.5', '2', '3', '4', '5'].map(z => ({ value: z, label: `${z}×` }))}
         value={String(s.magScale ?? 2)}
         onChange={v => updateSettings({ magScale: Number(v) })}
@@ -1875,7 +1896,7 @@ function SettingsScreen(): React.JSX.Element {
         </Text>
         <Text style={styles.diag}>Fast screen mode while dragging: {hover?.fast ?? 'not read yet'}</Text>
         <Text style={styles.footer}>
-          Test build 0.5.43. Uses unofficial Supernote system calls; a firmware update may break them.
+          Test build 0.5.45. Uses unofficial Supernote system calls; a firmware update may break them.
         </Text>
       </ScrollView>
       )}
