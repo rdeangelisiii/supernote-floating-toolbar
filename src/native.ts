@@ -101,6 +101,8 @@ interface NativeToolbar {
   magConfigure(height: number, zoom: number): void;
   /** Whether a finger can use the buttons on MagWrite's box. */
   magSetFingers(on: boolean): void;
+  /** Which eraser (0 spot, 1 stroke, 2 region) its Eraser, the stylus button and the eraser end are. */
+  magSetErasers(main: number, button: number, end: number): void;
   /** A picture of the whole page; strokes numbered up to upTo (since the box opened) are in it. */
   magSetPage(path: string, upTo: number): void;
   magNewPage(upTo: number): void;
@@ -162,7 +164,7 @@ export function onVisible(cb: (e: { visible: boolean; pkg: string; activity: str
 }
 
 export interface HostToolEvent {
-  kind: 'pen' | 'eraser' | 'lasso' | 'gesture'; // gesture: NOTE's two-finger hold, type 1 start / 0 end
+  kind: 'pen' | 'eraser' | 'lasso' | 'gesture' | 'noteEraser' | 'penEnd' | 'penEraser'; // the last three: see HostLog.java; gesture: NOTE's two-finger hold, type 1 start / 0 end
   type?: number;
   size?: number;
   color?: number;

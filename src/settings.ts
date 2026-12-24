@@ -37,6 +37,8 @@ export interface Settings {
   lastPen: PenState | null;
   favorites: (PenState | null)[]; // MAX_FAVORITES fixed slots; null = empty slot
   eraserMode: 'spot' | 'stroke' | 'region'; // which of Supernote's erasers the eraser button selects
+  stylusButton: 'spot' | 'stroke' | 'region'; // the eraser NOTE uses with the stylus button held, as last seen
+  stylusEnd: 'spot' | 'stroke' | 'region'; // and with the pen's eraser end
   defaultEraser: 'last' | 'spot' | 'stroke' | 'region'; // the eraser at plugin start
   holdForSettings: boolean; // a 3 s finger hold on the toolbar opens Settings
   shapeChoice: ShapeChoice; // 'auto' (changes near edges and corners) or a fixed shape family
@@ -151,6 +153,8 @@ export const DEFAULTS: Settings = {
   lastPen: null,
   favorites: [null, null, null, null, null],
   eraserMode: 'spot',
+  stylusButton: 'region',
+  stylusEnd: 'stroke',
   defaultEraser: 'last',
   holdForSettings: true,
   shapeChoice: 'auto',

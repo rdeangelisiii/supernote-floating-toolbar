@@ -1,5 +1,5 @@
 // Plugin view: the toolbar's Settings (from the gear button or the plugin's settings entry).
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Dimensions, Image, PanResponder, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
 import { PluginManager, RattaFileSelector } from 'sn-plugin-lib';
 import {
@@ -1014,11 +1014,17 @@ export default function App(): React.JSX.Element {
   );
   const [inserting, setInserting] = useState(insertScreenOn);
   useEffect(() => onInsertScreen(setInserting), []);
-  if (asking) return <PermissionScreen onDone={() => setAsking(false)} />;
+  // Set once this screen was opened only to ask for permissions: it closes when that's done.
+  const onlyAsked = useRef(false);
+  const asked = useCallback(() => {
+    onlyAsked.current = true;
+    setAsking(false);
+  }, []);
+  if (asking) return <PermissionScreen onDone={asked} />;
   // Over Settings, not instead of it: Settings starting anew would count as Settings being open.
   return (
     <View style={{ flex: 1 }}>
-      <SettingsScreen />
+      <SettingsScreen closing={onlyAsked.current} />
       {inserting ? <InsertScreen /> : null}
     </View>
   );
@@ -1092,7 +1098,7 @@ async function buildReport(note: string, testLines: TestLine[]): Promise<string>
   const { githubToken, ...rest } = s;
   void githubToken;
   const out: string[] = [];
-  out.push('Floating Toolbar report, build 0.5.45, ' + new Date().toString());
+  out.push('Floating Toolbar report, build 0.5.47, ' + new Date().toString());
   if (note.trim()) out.push('', 'User note: ' + note.trim());
   const d = getDiagnostics(), r = getRefreshDiagnostics(), a = getActionDiagnostics();
   out.push('', '===== Diagnostics =====');
@@ -1109,7 +1115,7 @@ async function buildReport(note: string, testLines: TestLine[]): Promise<string>
   try {
     out.push('Wait for NOTE (last): ' + waitDiag.last);
     out.push('Layers (last insert): ' + layerDiag.last);
-    out.push('', '===== MagWrite =====', `Opened: ${magDiag.open}`, `Page picture: ${magDiag.picture}`, `Finger gesture: ${magDiag.gesture}`, `Strokes read: ${magDiag.read}`, `Touches: ${magDiag.touches}`, `Writing: ${magDiag.write}`, `Pen to box: ${await Toolbar.magTiming()}`, `Box to note, last groups (strokes: ms in all): ${magDiag.speed}`, `Erasing: ${magDiag.erase}`, `Eraser to box: ${magDiag.rubSpeed}`, `Erase times, last groups (strokes: ms in all): ${magDiag.eraseSpeed}`);
+    out.push('', '===== MagWrite =====', `Opened: ${magDiag.open}`, `Erasers: ${magDiag.erasers}`, `Page picture: ${magDiag.picture}`, `Finger gesture: ${magDiag.gesture}`, `Strokes read: ${magDiag.read}`, `Touches: ${magDiag.touches}`, `Writing: ${magDiag.write}`, `Pen to box: ${await Toolbar.magTiming()}`, `Box to note, last groups (strokes: ms in all): ${magDiag.speed}`, `Erasing: ${magDiag.erase}`, `Eraser to box: ${magDiag.rubSpeed}`, `Erase times, last groups (strokes: ms in all): ${magDiag.eraseSpeed}`);
   } catch {}
   out.push('', '===== Capture log =====');
   for (const l of captureLines().slice(0, 30)) out.push(new Date(l.t).toTimeString().slice(0, 8) + '  ' + l.text);
@@ -1454,6 +1460,7 @@ function TestTab() {
         {btn('Sticker copy test', false, async () => {
           setStatus('Sticker test: going to the note…');
           try {
+            setSettingsOpen(false);
             await PluginManager.closePluginView();
             await Toolbar.delay(800);
             const r = await stickerTest();
@@ -1648,28 +1655,24 @@ function MagWriteTab({ s }: { s: Settings }) {
         value={String(s.magSize ?? 1)}
         onChange={v => updateSettings({ magSize: Number(v) as 0 | 1 | 2 })}
       />
-      <Choice
-        label="Zoom"
-        hint="How much bigger the writing box is than the frame: less zoom, larger frame. Also changed on the box: − and +, or tap the zoom between them for a list."
-        options={['1.5', '2', '3', '4', '5'].map(z => ({ value: z, label: `${z}×` }))}
-        value={String(s.magScale ?? 2)}
-        onChange={v => updateSettings({ magScale: Number(v) })}
-      />
       <Section title="Last results" />
       <Text style={styles.diag}>Opened: {magDiag.open}</Text>
       <Text style={styles.diag}>Page picture: {magDiag.picture}</Text>
       <Text style={styles.diag}>Finger gesture: {magDiag.gesture}</Text>
       <Text style={styles.diag}>Writing: {magDiag.write}</Text>
+      <Text style={styles.diag}>Erasers: {magDiag.erasers}</Text>
       <Text style={styles.diag}>Erasing: {magDiag.erase}</Text>
       <Text style={styles.tabHint}>
-        Erasing in the box removes every stroke the eraser touches, older writing too (handwriting only,
-        on the current layer).
+        The Eraser in the box is the one picked for the page: Spot and Region cut strokes, Stroke removes
+        them whole. The stylus button and the pen's eraser end erase as they do on the page. Handwriting
+        only, older writing too, on the current layer.
       </Text>
     </View>
   );
 }
 
-function SettingsScreen(): React.JSX.Element {
+/** closing: it starts behind a screen that is just closing (the permission questions'), so Settings isn't open. */
+function SettingsScreen({ closing }: { closing: boolean }): React.JSX.Element {
   const s = useSettings();
   const [visible, setVisible] = useState(isShown());
   const [uninstallNote, setUninstallNote] = useState('');
@@ -1680,8 +1683,11 @@ function SettingsScreen(): React.JSX.Element {
   }, []);
   // Tell the toolbar this screen is open, so its gear button closes it.
   useEffect(() => {
-    if (!insertScreenOn()) setSettingsOpen(true); // not when Insert brought the screen up
+    // Counting as open blocks the pen on the page, so not when Insert brought the screen up either.
+    if (!closing && !insertScreenOn()) setSettingsOpen(true);
     return () => setSettingsOpen(false);
+    // Only how it started counts.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   // Uninstall (also a temporary button in the title bar, until 1.0.0).
@@ -1691,9 +1697,11 @@ function SettingsScreen(): React.JSX.Element {
               try {
                 const page = await Toolbar.openPluginPage(PLUGIN_ID);
                 if (page === 'detail') {
+                  setSettingsOpen(false);
                   PluginManager.closePluginView();
                 } else if (page === 'list' || page === 'settings') {
                   setUninstallNote('Opened Settings. Go to Apps → Plugins → FloatingToolbar → Uninstall.');
+                  setSettingsOpen(false);
                   PluginManager.closePluginView();
                 } else {
                   setUninstallNote('Could not open Settings (' + page + '). Use Settings → Apps → Plugins.');
@@ -1896,7 +1904,7 @@ function SettingsScreen(): React.JSX.Element {
         </Text>
         <Text style={styles.diag}>Fast screen mode while dragging: {hover?.fast ?? 'not read yet'}</Text>
         <Text style={styles.footer}>
-          Test build 0.5.45. Uses unofficial Supernote system calls; a firmware update may break them.
+          Test build 0.5.47. Uses unofficial Supernote system calls; a firmware update may break them.
         </Text>
       </ScrollView>
       )}

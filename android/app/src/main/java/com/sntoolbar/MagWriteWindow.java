@@ -47,9 +47,11 @@ final class MagWriteWindow extends View {
         /** The Eraser was chosen on the bar. */
         void onEraser();
         /** The eraser is rubbing: its latest path (x, y pairs in screen pixels), a few times a second. */
-        void onRub(float[] xy);
+        void onRub(float[] xy, int mode);
         /** An eraser stroke in the box: x, y pairs in screen pixels (the page under the frame). */
-        void onErase(float[] xy);
+        void onErase(float[] xy, int mode);
+        /** The stylus button was pressed twice: NOTE's lasso, which only works on the page. */
+        void onLasso();
         void onCloseTapped();
         void onPrefs(float zoom, boolean realPen, int height);
         /** The box's rectangle (no ink there). */
@@ -73,6 +75,9 @@ final class MagWriteWindow extends View {
     private int boxW, boxH, barH;
     private float zoom = 2f;
     private boolean eraser = false;
+    /** Supernote's erasers (as in src/magwrite.ts): a spot, whole strokes, or what's circled. */
+    static final int SPOT = 0, STROKE = 1, REGION = 2;
+    private int mainEraser = STROKE, buttonEraser = REGION, endEraser = STROKE;
     // The frame on the page (screen pixels).
     private float fx, fy;
     private int lineLeft; // where a new line starts: the left edge where the frame was last dropped
@@ -634,14 +639,22 @@ final class MagWriteWindow extends View {
         cacheDirty = false;
     }
 
+    /** Which eraser the bar's Eraser, the stylus button and the pen's eraser end are: the same as on the page. */
+    void setErasers(int main, int button, int end) {
+        mainEraser = main;
+        buttonEraser = button;
+        endEraser = end;
+    }
+
     /** How far the eraser reaches (as in src/magwrite.ts), in the box. */
-    private float rubRadius() { return screenW / 1404f * 11.8f * zoom; }
+    private float rubRadius() { return screenW / 1404f * 11.8f * zoom * (eraseMode == SPOT ? 0.8f : 1f); }
 
     // While rubbing, the path since the last report goes out every 40 ms, so strokes vanish right away.
     private int rubSent = 0;
     private long rubAt = 0;
 
     private void reportRub() {
+        if (eraseMode == REGION || (strokeByButton && HostLog.buttonDouble)) return; // erases when the pen lifts
         long now = SystemClock.uptimeMillis();
         if (now - rubAt < 40) return;
         int from = Math.max(0, rubSent - 2); // joined to the last report
@@ -652,7 +665,7 @@ final class MagWriteWindow extends View {
         }
         rubSent = cur.size();
         rubAt = now;
-        listener.onRub(xy);
+        listener.onRub(xy, eraseMode);
     }
 
     /** Add a finished stroke to the cache, without drawing the rest of it again. */
@@ -694,7 +707,10 @@ final class MagWriteWindow extends View {
             // The stroke being written, or the eraser's path.
             c.save();
             c.clipRect(0, barH, boxW, boxH);
-            if (strokeErases) {
+            if (strokeErases && eraseMode == REGION) {
+                rub.setStrokeWidth(2 * dp);
+                c.drawPath(live, rub); // the line being drawn around what goes
+            } else if (strokeErases) {
                 // Only a ring, the size of what it erases, so the strokes can be seen going.
                 int n = cur.size();
                 rub.setStrokeWidth(2 * dp);
@@ -781,6 +797,12 @@ final class MagWriteWindow extends View {
     private float downRawX, downRawY;
     private int downLpX, downLpY;
     private boolean strokeErases = false; // the stroke being made is an eraser's
+    private int eraseMode = STROKE; // which one
+    private boolean strokeByButton = false; // made with the stylus button held
+
+    private static boolean buttonHeld(MotionEvent ev) {
+        return (ev.getButtonState() & (MotionEvent.BUTTON_STYLUS_PRIMARY | MotionEvent.BUTTON_STYLUS_SECONDARY)) != 0;
+    }
 
     // Buttons with a finger (an option). Not while the pen is at the box, and only with a single
     // finger, so a hand resting on the bar while writing presses nothing.
@@ -854,7 +876,10 @@ final class MagWriteWindow extends View {
                 closeZoomList(); // a tap beside the list only closes it: no ink
             } else if (downButton < 0 && y > barH) {
                 drawing = true;
-                strokeErases = eraser || tool == MotionEvent.TOOL_TYPE_ERASER;
+                boolean end = tool == MotionEvent.TOOL_TYPE_ERASER;
+                strokeByButton = !end && buttonHeld(ev);
+                strokeErases = eraser || end || strokeByButton;
+                eraseMode = end ? endEraser : strokeByButton ? buttonEraser : mainEraser;
                 cur.clear();
                 curP.clear();
                 live.rewind();
@@ -871,6 +896,11 @@ final class MagWriteWindow extends View {
         }
         if (a == MotionEvent.ACTION_MOVE) {
             if (drawing) {
+                if (!strokeErases && buttonHeld(ev) && ev.getEventTime() - ev.getDownTime() < 150) {
+                    // Android can report the button a moment after the pen touches.
+                    strokeByButton = strokeErases = true;
+                    eraseMode = buttonEraser;
+                }
                 int from = cur.size();
                 for (int h = 0; h < ev.getHistorySize(); h++) addPoint(ev.getHistoricalX(h), ev.getHistoricalY(h), ev.getHistoricalPressure(h));
                 addPoint(x, y, ev.getPressure());
@@ -959,8 +989,9 @@ final class MagWriteWindow extends View {
             scr[2 * i + 1] = sy(cur.get(2 * i + 1));
         }
         if (strokeErases) {
-            invalidate(); // the eraser's path goes; what it erased goes once NOTE has deleted it (erased())
-            listener.onErase(scr);
+            invalidate(); // the eraser's path goes; what it erased is painted out (erased())
+            if (strokeByButton && HostLog.buttonDouble) listener.onLasso();
+            else listener.onErase(scr, eraseMode);
             return;
         }
         float[] xyp = new float[n * 3];

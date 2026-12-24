@@ -17,7 +17,11 @@ final class HostLog {
     private static final String TAG = "FloatingToolbar";
 
     interface Listener {
-        /** kind: "pen" (type, size, color set), "eraser" (type set) or "lasso". */
+        /**
+         * kind: "pen" (type, size, color set), "eraser" (type set) or "lasso"; "noteEraser" (one was picked
+         * in NOTE's toolbar; type: 0 spot, 1 stroke, 2 region); "penEnd" (type: the same); "penEraser" (type: the pen service's; size 1: made with
+         * the pen's eraser end, 2: with its button held).
+         */
         void onTool(String kind, Integer type, Integer size, Integer color, String line);
     }
 
@@ -28,7 +32,17 @@ final class HostLog {
     /** NOTE's two-finger hold (its temporary eraser) starting (true) and ending (false). */
     private static final Pattern GESTURE = Pattern.compile("eventCallBack\\s+(true|false)");
 
-    private static final String[] FOLLOW = {"logcat", "-T", "1", "-v", "brief", "-s", "HandWriteClient:D"};
+    /** A finished pen stroke, with the tool it was made with (3, 9 and 16: Region, Stroke and Spot Eraser). */
+    private static final Pattern TRAIL = Pattern.compile("push trail num.*penType is (\\d+)");
+    /** An eraser was picked in NOTE's toolbar. */
+    private static final Pattern NOTE_ERASER = Pattern.compile("Save success: key=eraser,.*?data (\\w+)");
+    /** What the pen's eraser end is (0 spot, 1 stroke): NOTE sends it when a note opens. Not tied to its toolbar's eraser. */
+    private static final Pattern PEN_END = Pattern.compile("sendElectronicEraserInfo\\s+([01])\\b");
+    private static final Pattern BUTTON = Pattern.compile("isLamyButtonDoubleClick (true|false)");
+    /** The stylus button's last press was a double one (NOTE's lasso). */
+    static volatile boolean buttonDouble = false;
+
+    private static final String[] FOLLOW = {"logcat", "-T", "1", "-v", "brief", "-s", "HandWriteClient:D", "drawAPP:I", "NotePresenter:I", "SharedPreferencesUtil:I"};
     private static final String[] RECENT = {"logcat", "-d", "-t", "400", "-v", "brief", "-s", "HandWriteClient:D"};
 
     private final Listener listener;
@@ -42,10 +56,19 @@ final class HostLog {
 
     /** Parse one log line; true if it was a tool line. */
     private boolean handle(String line) {
+        if (line != null && !line.contains("HandWriteClient")) {
+            erasers(line);
+            return false;
+        }
         if (line == null || !line.contains("HandWriteClient") || line.contains("DigestHandWriteClient") || line.contains("reply")) {
             return false;
         }
-        Matcher m = PEN.matcher(line);
+        Matcher m = PEN_END.matcher(line);
+        if (m.find()) {
+            listener.onTool("penEnd", toInt(m.group(1)), null, null, line);
+            return false;
+        }
+        m = PEN.matcher(line);
         if (m.find()) {
             listener.onTool("pen", toInt(m.group(1)), toInt(m.group(2)), toInt(m.group(3)), line);
             return true;
@@ -70,6 +93,24 @@ final class HostLog {
             return true;
         }
         return false;
+    }
+
+    private void erasers(String line) {
+        Matcher m;
+        if (line.contains("isLamyButtonDoubleClick")) {
+            m = BUTTON.matcher(line);
+            if (m.find()) buttonDouble = "true".equals(m.group(1));
+        } else if (line.contains("push trail num")) {
+            m = TRAIL.matcher(line);
+            int with = CaptureMonitor.strokeWith;
+            if (with != 0 && m.find()) listener.onTool("penEraser", toInt(m.group(1)), with, null, line);
+        } else if (line.contains("key=eraser,")) {
+            m = NOTE_ERASER.matcher(line);
+            if (m.find()) {
+                String e = m.group(1);
+                listener.onTool("noteEraser", "area".equals(e) ? 2 : "line".equals(e) ? 1 : 0, null, null, line);
+            }
+        }
     }
 
     private static Integer toInt(String s) {
@@ -124,12 +165,13 @@ final class HostLog {
 
     private void replayLatest() {
         Process p = null;
-        String last = null;
+        String last = null, end = null;
         try {
             p = new ProcessBuilder(RECENT).redirectErrorStream(true).start();
             try (BufferedReader r = new BufferedReader(new InputStreamReader(p.getInputStream()))) {
                 String line;
                 while ((line = r.readLine()) != null) {
+                    if (PEN_END.matcher(line).find()) end = line;
                     if (line.contains("sendPenInfo") || line.contains("sendEraserInfo")
                             || line.contains("sendRecognitionEraserInfo") || line.contains("sendRegionInfo")) {
                         last = line;
@@ -141,6 +183,7 @@ final class HostLog {
         } finally {
             if (p != null) p.destroy();
         }
+        if (end != null) handle(end);
         if (last != null) handle(last);
     }
 }

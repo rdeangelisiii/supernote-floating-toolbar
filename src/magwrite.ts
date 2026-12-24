@@ -21,15 +21,16 @@ import { freeElements } from './elements';
 type Pt = { x: number; y: number };
 type MagEvent =
   | { kind: 'stroke'; points: number[]; thin?: number } // thin: its thickness on the page (1: the pen's own)
-  | { kind: 'erase'; points: number[] }
+  | { kind: 'erase'; points: number[]; mode: number }
+  | { kind: 'lasso' }
   | { kind: 'prefs'; zoom: number; realPen: boolean; size: 0 | 1 | 2 }
   | { kind: 'placed' }
   | { kind: 'eraser' }
-  | { kind: 'rub'; points: number[]; at: number }
+  | { kind: 'rub'; points: number[]; at: number; mode: number }
   | { kind: 'pen'; near: boolean }
   | { kind: 'closed'; why: string };
 
-export const magDiag = { open: 'not opened yet', write: 'nothing written yet', erase: 'nothing erased yet', gesture: 'none seen yet', picture: 'not loaded yet', speed: 'nothing written yet', eraseSpeed: 'nothing erased yet', rubSpeed: 'nothing erased yet', read: 'not read yet', touches: 'none yet' };
+export const magDiag = { open: 'not opened yet', write: 'nothing written yet', erase: 'nothing erased yet', gesture: 'none seen yet', erasers: 'not opened yet', picture: 'not loaded yet', speed: 'nothing written yet', eraseSpeed: 'nothing erased yet', rubSpeed: 'nothing erased yet', read: 'not read yet', touches: 'none yet' };
 
 let open = false;
 let page: { path: string; page: number; w: number; h: number; k: number } | null = null;
@@ -83,6 +84,26 @@ function sendPen() {
   const pen = getSettings().lastPen ?? defaultPen();
   const mm = Number(sizeLabel(pen.type, pen.width)) || (pen.type === PEN_MARKER ? 3.0 : 0.3);
   Toolbar.magSetPen(mm, pen.color, pen.type === PEN_MARKER);
+}
+
+type EraserMode = 'spot' | 'stroke' | 'region';
+const MODES: EraserMode[] = ['spot', 'stroke', 'region']; // their numbers in MagWriteWindow
+let picked: EraserMode | null = null; // null: the eraser panel's
+let erasers = '';
+
+/** An eraser was picked for the page: the box's Eraser is the same one (null: the eraser panel's). */
+export function eraserPicked(mode: EraserMode | null) {
+  picked = mode;
+  if (open) sendErasers();
+}
+
+function sendErasers() {
+  const s = getSettings();
+  const now = [picked ?? s.eraserMode, s.stylusButton ?? 'region', s.stylusEnd ?? 'stroke'] as const;
+  if (now.join() === erasers) return;
+  erasers = now.join();
+  Toolbar.magSetErasers(MODES.indexOf(now[0]), MODES.indexOf(now[1]), MODES.indexOf(now[2]));
+  magDiag.erasers = `Eraser ${now[0]}, stylus button ${now[1]}, eraser end ${now[2]}`;
 }
 
 /** The height and zoom the box has now, so it's only told about real changes. */
@@ -159,6 +180,8 @@ async function openAt(x: number, y: number): Promise<string | null> {
   open = true;
   shape = shapeKey(s.magSize ?? 1, s.magScale ?? 2);
   sendPen();
+  erasers = '';
+  sendErasers();
   Toolbar.magSetFingers(!!s.magFingers);
   magDiag.open = `page ${got.page + 1}, ${got.w}×${got.h}; ${s.magScale ?? 2}×`;
   void waitForNote(got.page, 2500).then(() => refreshPicture());
@@ -682,17 +705,26 @@ async function sameInNote(hit: { num: number; stroke: Shape | null }[], p: Page)
 /**
  * Look the numbers up again after the box added or erased something, and make sure they are these
  * strokes', so nothing else is ever deleted. False: not sure, so the page has to be read again.
+ * refused: NOTE didn't erase them by the numbers they have, so save the note first.
+ *
+ * Until the note is saved a new stroke can have a number far beyond the page's own (26883 on a page of
+ * 349). NOTE finds the stroke by it, but refuses to erase it; saving gives it its place in the page.
  */
-async function numbersFor(hit: { num: number; stroke: Shape | null }[], p: Page): Promise<boolean> {
-  if (!changed) return true;
-  for (const save of saveFirst ? [true] : [false, true]) {
+async function numbersFor(hit: { num: number; stroke: Shape | null }[], p: Page, refused = false): Promise<boolean> {
+  if (!changed && !refused) return true;
+  let odd = false;
+  for (const save of saveFirst || refused ? [true] : [false, true]) {
     if (save) await withTimeout(PluginNoteAPI.saveCurrentNote() as Promise<any>, 5000, null);
     const res: any = await PluginFileAPI.getElementNumList(p.path, p.page);
     const nums = res?.success ? res.result : null;
     if (!items || !Array.isArray(nums) || nums.length !== items.length) continue;
     items.forEach((m, i) => (m.num = nums[i]));
+    if (!save && hit.some(m => m.num > nums.length)) {
+      odd = true;
+      continue;
+    }
     if (await sameInNote(hit, p)) {
-      if (save) saveFirst = true;
+      if (save && !odd && !refused) saveFirst = true;
       return true;
     }
   }
@@ -700,9 +732,10 @@ async function numbersFor(hit: { num: number; stroke: Shape | null }[], p: Page)
 }
 
 /** Eraser strokes waiting to be done together (null: the next one starts a new group). */
-let eraseBatch: number[][] | null = null;
+type Rubbed = { xy: number[]; mode: EraserMode };
+let eraseBatch: Rubbed[] | null = null;
 
-function eraserUsed(xy: number[]) {
+function eraserUsed(xy: Rubbed) {
   batch = null; // strokes written after it are added after it
   if (eraseBatch) {
     eraseBatch.push(xy);
@@ -713,20 +746,133 @@ function eraserUsed(xy: number[]) {
   void enqueue(() => erase(mine));
 }
 
-type Rub = { pts: Pt[]; reach: number; box: Box };
+type Rub = { mode: EraserMode; pts: Pt[]; reach: number; box: Box };
 
 /** The eraser's path (screen pixels) on the page, and all it can reach. */
-function rubPath(xy: number[], p: Page): Rub {
-  const reach = Math.max(6, (p.w / 1404) * 11.8);
+function rubPath({ xy, mode }: Rubbed, p: Page): Rub {
+  const reach = mode === 'region' ? 0 : Math.max(6, (p.w / 1404) * 11.8 * (mode === 'spot' ? 0.8 : 1)); // as in MagWriteWindow
   const path: Pt[] = [];
   for (let i = 0; i + 1 < xy.length; i += 2) path.push({ x: xy[i] * p.k, y: xy[i + 1] * p.k });
   const b = boxOf(path);
-  return { pts: fewer(path, 3), reach, box: { l: b.l - reach, t: b.t - reach, r: b.r + reach, b: b.b + reach } };
+  return { mode, pts: fewer(path, 3), reach, box: { l: b.l - reach, t: b.t - reach, r: b.r + reach, b: b.b + reach } };
 }
 
 /** Only strokes near the eraser are looked at point by point. */
 function underRub(s: Shape, q: Rub): boolean {
   return s.box.l <= q.box.r && s.box.r >= q.box.l && s.box.t <= q.box.b && s.box.b >= q.box.t && touches(s.pts, q.pts, q.reach);
+}
+
+/** Whether p is inside what was circled (closed from its end to its start; loops over itself count once). */
+function inside(p: Pt, ring: Pt[]): boolean {
+  let turns = 0;
+  for (let i = 0, a = ring[ring.length - 1]; i < ring.length; a = ring[i++]) {
+    const b = ring[i];
+    if (a.y <= p.y !== b.y <= p.y) {
+      const side = (b.x - a.x) * (p.y - a.y) - (p.x - a.x) * (b.y - a.y);
+      if (b.y > a.y ? side > 0 : side < 0) turns += b.y > a.y ? 1 : -1;
+    }
+  }
+  return turns !== 0;
+}
+
+/** Whether the Spot or Region Eraser takes this point of a line. */
+function takes(q: Rub, p: Pt): boolean {
+  if (p.x < q.box.l || p.x > q.box.r || p.y < q.box.t || p.y > q.box.b) return false;
+  if (q.mode === 'region') return inside(p, q.pts);
+  if (q.pts.length === 1) return Math.hypot(p.x - q.pts[0].x, p.y - q.pts[0].y) <= q.reach;
+  for (let i = 1; i < q.pts.length; i++) if (distToSegment(p, q.pts[i - 1], q.pts[i]) <= q.reach) return true;
+  return false;
+}
+
+/** A place on a line: its index among the line's points (1.5: halfway from the second to the third). */
+type Spot = { at: number; p: Pt };
+
+/** Cut a line where the eraser went: the parts that stay and the parts that go, looked at every `step` pixels. */
+function cutLine(pts: Pt[], cuts: Rub[], step: number): { stay: Spot[][]; go: Spot[][] } {
+  const stay: Spot[][] = [], go: Spot[][] = [];
+  let run: Spot[] = [], last: Spot | null = null, lastGoes = false;
+  const look = (s: Spot, own: boolean) => {
+    const goes = cuts.some(q => takes(q, s.p));
+    if (!last || goes !== lastGoes) {
+      if (last && run[run.length - 1] !== last) run.push(last); // the part before ends here
+      run = [s];
+      (goes ? go : stay).push(run);
+    } else if (own) run.push(s);
+    last = s;
+    lastGoes = goes;
+  };
+  pts.forEach((b, i) => {
+    if (i) {
+      const a = pts[i - 1], n = Math.ceil(Math.hypot(b.x - a.x, b.y - a.y) / step);
+      for (let k = 1; k < n; k++) look({ at: i - 1 + k / n, p: { x: a.x + ((b.x - a.x) * k) / n, y: a.y + ((b.y - a.y) * k) / n } }, false);
+    }
+    look({ at: i, p: b }, true);
+  });
+  return { stay, go };
+}
+
+const meets = (a: Box, b: Box) => a.l <= b.r && a.r >= b.l && a.t <= b.b && a.b >= b.t;
+
+/** What these Spot and Region erasures take from a stroke. */
+function takenFrom(s: Shape, cuts: Rub[]): Spot[][] {
+  const near = cuts.filter(q => meets(s.box, q.box));
+  return near.length ? cutLine(s.pts, near, 2).go : [];
+}
+
+/** Paint the parts that go out of the box, a little wider than the line. */
+function paintParts(s: Shape, parts: Spot[][], p: Page) {
+  const list = parts.map(r => ({ ...s, pts: r.length > 1 ? r.map(q => q.p) : [r[0].p, { x: r[0].p.x + 0.5, y: r[0].p.y }] }));
+  paintOut(list, p);
+}
+
+/**
+ * A stroke the Spot or Region Eraser went over, as new strokes for the parts that stay (none: all of it
+ * goes). Null: leave it as it is, because NOTE itself has cut it before (its points don't show where, so
+ * what was erased would come back), or because a part couldn't be made.
+ */
+async function partsOf(m: { num: number }, cuts: Rub[], p: Page): Promise<{ els: any[]; shapes: Shape[] } | null> {
+  const got: any = await PluginFileAPI.getElement(p.path, p.page, m.num);
+  const e = got?.success ? got.result : null;
+  const els: any[] = [], shapes: Shape[] = [];
+  let ok = false;
+  try {
+    const n = await e.stroke.points.size();
+    const raw: Pt[] = await e.stroke.points.getRange(0, n);
+    const { stay, go } = cutLine(raw.map(fromNote), cuts, 1);
+    if (!go.length) return null;
+    const cutBefore = ((await e.stroke.eraseLineTrailNums?.size()) ?? 0) > 0;
+    if (cutBefore && stay.length) return null;
+    const all = async (list: any): Promise<any[] | null> => (list && (await list.size()) === n ? list.getRange(0, n) : null);
+    const [pressures, directions] = stay.length ? await Promise.all([all(e.stroke.pressures), all(e.stroke.markPenDirection)]) : [null, null];
+    for (const run of stay) {
+      const pts = run.map(s => s.p);
+      const b = boxOf(pts);
+      if (Math.hypot(b.r - b.l, b.b - b.t) < 2) continue; // a crumb
+      const made: any = await PluginCommAPI.createElement(0);
+      const el = made?.success ? made.result : null;
+      if (!el?.stroke) return null;
+      els.push(el);
+      el.type = 0;
+      el.pageNum = p.page;
+      el.thickness = e.thickness;
+      el.maxX = e.maxX;
+      el.maxY = e.maxY;
+      el.stroke.penType = e.stroke.penType;
+      el.stroke.penColor = e.stroke.penColor;
+      const own = run.map(s => (Number.isInteger(s.at) ? raw[s.at] : toNote(s.p)));
+      if (!(await el.stroke.points.setRange(0, own.length, own))) return null;
+      if (pressures) await el.stroke.pressures.setRange(0, run.length, run.map(s => pressures[Math.round(s.at)]));
+      if (directions) await el.stroke.markPenDirection.setRange(0, run.length, run.map(s => directions[Math.round(s.at)]));
+      shapes.push(shapeOf(pts, e.thickness ?? 400, p.w));
+    }
+    ok = true;
+    return { els, shapes };
+  } catch {
+    return null;
+  } finally {
+    if (e) freeElements([e]);
+    if (!ok) freeElements(els);
+  }
 }
 
 function paintOut(list: Shape[], p: Page) {
@@ -739,16 +885,27 @@ let rubMax = 0, rubSum = 0, rubCount = 0;
  * The eraser is rubbing: strokes under it go from the box now, without waiting for NOTE (or for the
  * pen to lift). They are erased from the page when it lifts (erase()).
  */
-function rubbing(xy: number[], at: number) {
+function rubbing(xy: Rubbed, at: number) {
   if (!page) return;
   rubs++;
   const q = rubPath(xy, page);
+  if (q.mode !== 'stroke') {
+    const p = page;
+    const all = [...(items ?? []).map(m => m.stroke), ...onTheWay, ...addedMeanwhile];
+    for (const s of all) if (s && !rubbed.has(s)) paintParts(s, takenFrom(s, [q]), p);
+    rubTook(at);
+    return;
+  }
   const hit: Shape[] = [];
   for (const m of items ?? []) if (m.stroke && !rubbed.has(m.stroke) && underRub(m.stroke, q)) hit.push(m.stroke);
   for (const m of [...onTheWay, ...addedMeanwhile]) if (!rubbed.has(m) && !hit.includes(m) && underRub(m, q)) hit.push(m);
   if (!hit.length) return;
   for (const m of hit) rubbed.add(m);
   paintOut(hit, page);
+  rubTook(at);
+}
+
+function rubTook(at: number) {
   const ms = Date.now() - at;
   rubMax = Math.max(rubMax, ms);
   rubSum += ms;
@@ -756,19 +913,31 @@ function rubbing(xy: number[], at: number) {
   magDiag.rubSpeed = `${Math.round(rubSum / rubCount)} ms on average, ${rubMax} ms at most, ${rubCount} times`;
 }
 
-const eraseSpeeds: string[] = [];
+const eraseSpeeds: string[] = []; // the last few, for the report
 
-async function erase(list: number[][]) {
+function noteErase(s: string) {
+  eraseSpeeds.push(s);
+  if (eraseSpeeds.length > 10) eraseSpeeds.shift();
+  magDiag.eraseSpeed = eraseSpeeds.join(' | ');
+}
+
+async function erase(list: Rubbed[]) {
   const t0 = Date.now();
   if (eraseBatch === list) eraseBatch = null;
+  const els: any[] = []; // the parts that stay
   try {
     await followPage();
     if (!page) return;
     const p = page;
     const paths = list.map(xy => rubPath(xy, p));
-    const find = () => (items ?? []).filter(m => !!m.stroke && (rubbed.has(m.stroke) || paths.some(q => underRub(m.stroke!, q))));
+    const strokes = paths.filter(q => q.mode === 'stroke'), cuts = paths.filter(q => q.mode !== 'stroke');
+    const whole = (s: Shape) => rubbed.has(s) || strokes.some(q => underRub(s, q));
+    const find = () => (items ?? []).filter(m => !!m.stroke && (whole(m.stroke) || takenFrom(m.stroke, cuts).length > 0));
     // Most are painted out of the box already, while rubbing.
-    const paint = (hit: { stroke: Shape | null }[]) => paintOut(hit.map(m => m.stroke!).filter(m => !rubbed.has(m)), p);
+    const paint = (hit: { stroke: Shape | null }[]) => {
+      paintOut(hit.map(m => m.stroke!).filter(m => !rubbed.has(m) && whole(m)), p);
+      for (const m of hit) if (!whole(m.stroke!)) paintParts(m.stroke!, takenFrom(m.stroke!, cuts), p);
+    };
     let reads = 0;
     const read = async (again: boolean) => {
       reads++;
@@ -804,9 +973,31 @@ async function erase(list: number[][]) {
       paint(hit);
     }
     const t2 = Date.now();
-    const res: any = await PluginCommAPI.deletePageElements(hit.map(m => m.num), p.page, null);
-    if (!res?.success || res.result === false) {
+    // Strokes cut by the Spot or Region Eraser: the parts that stay go on the page as the stroke goes.
+    const parts = await Promise.all(hit.map(m => (whole(m.stroke!) ? { els: [], shapes: [] } : partsOf(m, cuts, p))));
+    const left = parts.filter(x => !x).length;
+    hit = hit.filter((_, i) => parts[i]);
+    const shapes = parts.flatMap(x => x?.shapes ?? []);
+    els.push(...parts.flatMap(x => x?.els ?? []));
+    if (left) refreshSoon(300); // show them whole again
+    if (!hit.length) {
+      magDiag.erase = `left ${left} stroke${left === 1 ? '' : 's'} as they were`;
+      return;
+    }
+    const remove = (): Promise<any> =>
+      (els.length
+        ? PluginCommAPI.batchUpdatePageElements(hit.map(m => m.num), els, p.page, null)
+        : PluginCommAPI.deletePageElements(hit.map(m => m.num), p.page, null)) as Promise<any>;
+    const failed = (r: any) => !r?.success || r.result === false;
+    let res = await remove();
+    let again = '';
+    if (failed(res)) {
+      again = `, refused at first (${errText(res)})`;
+      if (await numbersFor(hit, p, true)) res = await remove();
+    }
+    if (failed(res)) {
       magDiag.erase = `NOTE refused (${errText(res)})`;
+      noteErase(`${hit.length}: NOTE refused twice (${errText(res)}), numbers ${hit.map(m => m.num).slice(0, 6).join(' ')}, on page ${items?.length ?? '?'}`);
       forget();
       rubbed.clear();
       refreshSoon(300); // show what's still there
@@ -817,15 +1008,16 @@ async function erase(list: number[][]) {
     const gone = new Set(hit);
     for (const m of hit) rubbed.delete(m.stroke!);
     items = (items ?? []).filter(m => !gone.has(m));
+    for (const stroke of shapes) items.push({ num: -1, stroke });
     changed = true;
-    magDiag.erase = `erased ${hit.length} stroke${hit.length === 1 ? '' : 's'}`;
-    eraseSpeeds.push(`${hit.length}: ${Date.now() - t0} (find ${t1 - t0}, check ${t2 - t1}, NOTE ${Date.now() - t2}, page reads ${reads}, on page ${items.length})`);
-    if (eraseSpeeds.length > 10) eraseSpeeds.shift();
-    magDiag.eraseSpeed = eraseSpeeds.join(' | ');
-    refreshSoon(4000);
+    magDiag.erase = `erased ${hit.length} stroke${hit.length === 1 ? '' : 's'}${shapes.length ? `, ${shapes.length} part${shapes.length === 1 ? '' : 's'} stayed` : ''}${left ? `, left ${left} as they were` : ''}`;
+    noteErase(`${hit.length}: ${Date.now() - t0} (find ${t1 - t0}, check ${t2 - t1}, NOTE ${Date.now() - t2}, page reads ${reads}, on page ${items.length}${again})`);
+    if (!left) refreshSoon(4000);
   } catch (e) {
     forget();
     magDiag.erase = `failed (${String(e)})`;
+  } finally {
+    if (els.length) freeElements(els);
   }
 }
 
@@ -847,7 +1039,8 @@ function onEvent(e: MagEvent) {
     // The picture is of the whole page, so moving the frame alone doesn't need a new one.
     if (pictureOld || since > 80) refreshSoon(200);
   } else if (e.kind === 'eraser') readAhead();
-  else if (e.kind === 'rub') rubbing(e.points, e.at);
+  else if (e.kind === 'rub') rubbing({ xy: e.points, mode: MODES[e.mode] ?? 'stroke' }, e.at);
+  else if (e.kind === 'lasso') magDiag.erase = 'the stylus button was pressed twice (lasso): nothing erased';
   else if (e.kind === 'pen') {
     penNear = e.near;
     if (!e.near && unsure) {
@@ -861,7 +1054,7 @@ function onEvent(e: MagEvent) {
   }
   else if (e.kind === 'erase') {
     rubs++;
-    eraserUsed(e.points);
+    eraserUsed({ xy: e.points, mode: MODES[e.mode] ?? 'stroke' });
   }
   else if (e.kind === 'prefs') {
     // Changed on the box itself: it has it already.
@@ -906,6 +1099,7 @@ export function startMagWrite() {
     sendGestures();
     if (!open) return;
     sendPen();
+    sendErasers();
     Toolbar.magSetFingers(!!getSettings().magFingers);
     sendShape();
   });

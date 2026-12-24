@@ -140,7 +140,9 @@ Settings, in groups:
   with the page (its own size on the page); a thin line, its real size in the box (1/zoom of it on the page, at least 0.1 mm).
   Finger gestures (options, three or two fingers; they use Capture's input monitor): a spread opens it with the frame
   there; a pinch closes it, at any zoom. Zooming is by the zoom window's − and + buttons.
-  The box's eraser removes any stroke it touches on the current layer.
+  The box's Eraser is the one picked last for the page (toolbar, custom button or NOTE's own): Stroke removes
+  whole strokes, Spot and Region cut them (the stroke is replaced by the parts that stay). The stylus button and
+  the pen's eraser end erase as NOTE does with them on the page (read from the system log). Current layer only.
 - **Capture** (fourth tab, a test bed for a future separate plugin; sub-tabs Button, Pen tip,
   Eraser, Fingers, Side bar and Log, with the switch and status lines above them): screen-wide gestures, seen
   through an Android input monitor (unofficial), switch NOTE's tool whether the toolbar shows or

@@ -1113,6 +1113,14 @@ public class ToolbarModule extends ReactContextBaseJavaModule {
         });
     }
 
+    /** Which eraser (0 spot, 1 stroke, 2 region) the box's Eraser, the stylus button and the pen's eraser end are. */
+    @ReactMethod
+    public void magSetErasers(double mainOne, double button, double end) {
+        main.post(() -> {
+            if (magWin != null) magWin.setErasers((int) mainOne, (int) button, (int) end);
+        });
+    }
+
     /** Whether a finger can use the buttons on MagWrite's box (else only the pen). */
     @ReactMethod
     public void magSetFingers(boolean on) {
@@ -1200,8 +1208,9 @@ public class ToolbarModule extends ReactContextBaseJavaModule {
         }
 
         @Override
-        public void onRub(float[] xy) {
+        public void onRub(float[] xy, int mode) {
             WritableMap m = Arguments.createMap();
+            m.putInt("mode", mode);
             m.putString("kind", "rub");
             m.putArray("points", arr(xy));
             m.putDouble("at", System.currentTimeMillis());
@@ -1209,8 +1218,16 @@ public class ToolbarModule extends ReactContextBaseJavaModule {
         }
 
         @Override
-        public void onErase(float[] xy) {
+        public void onLasso() {
             WritableMap m = Arguments.createMap();
+            m.putString("kind", "lasso");
+            emit("magEvent", m);
+        }
+
+        @Override
+        public void onErase(float[] xy, int mode) {
+            WritableMap m = Arguments.createMap();
+            m.putInt("mode", mode);
             m.putString("kind", "erase");
             m.putArray("points", arr(xy));
             emit("magEvent", m);

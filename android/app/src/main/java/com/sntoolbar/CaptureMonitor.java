@@ -242,6 +242,8 @@ final class CaptureMonitor {
     private boolean pressWhileTouching;
     private float penDownX, penDownY, penMaxMove;
     private int penTool;
+    /** What the latest pen stroke is made with: 0 the tip, 1 the eraser end, 2 the tip with the button held (for HostLog). */
+    static volatile int strokeWith = 0;
 
     private final Runnable awayCheck = () -> {
         if (!inRange) return;
@@ -283,6 +285,7 @@ final class CaptureMonitor {
             penDownY = y;
             penMaxMove = 0;
             penTool = tool;
+            strokeWith = tool == MotionEvent.TOOL_TYPE_ERASER ? 1 : b != 0 ? 2 : 0;
             btnInStroke = false;
             work.postDelayed(penHold, PEN_HOLD_MS);
         } else if (a == MotionEvent.ACTION_MOVE && touching) {

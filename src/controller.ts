@@ -1,5 +1,5 @@
 // What the toolbar buttons do. Runs in the plugin's background JS runtime.
-import { magPageChanged, magPageCheck, magPageTouch, toggleMagWrite } from './magwrite';
+import { eraserPicked, magPageChanged, magPageCheck, magPageTouch, toggleMagWrite } from './magwrite';
 import { dropInsert } from './insertscreen';
 import { freeElements } from './elements';
 import { pagePicture, pictureFolders, pluginFolder, templatePicture } from './pictures';
@@ -37,6 +37,7 @@ import {
   toolOf,
   widthFromLog,
   argbOf,
+  PEN_INK,
   PEN_MARKER,
   PEN_NEEDLE,
   PEN_CALLIGRAPHY,
@@ -210,7 +211,26 @@ function onNoteGesture(start: boolean) {
 }
 
 /** NOTE sent a tool (from the system log): follow it, unless it is only NOTE refreshing. */
-function onNoteTool(e: { kind: Tool | 'gesture'; type?: number; size?: number; color?: number; line: string }) {
+/** NOTE's own erasers, for MagWrite: the one picked in its toolbar, and what the stylus erases with. */
+function onNoteEraser(e: { kind: string; type?: number; size?: number }) {
+  if (e.kind === 'noteEraser' || e.kind === 'penEnd') {
+    const mode = e.type === 2 ? 'region' : e.type === 1 ? 'stroke' : 'spot';
+    if (e.kind === 'noteEraser') eraserPicked(mode);
+    else if (getSettings().stylusEnd !== mode) updateSettings({ stylusEnd: mode });
+    return;
+  }
+  // A stroke just made on the page with the eraser end or the button held: go by what NOTE used.
+  const mode = e.type === 3 ? 'region' : e.type === 9 ? 'stroke' : e.type === PEN_INK ? 'spot' : null;
+  if (!mode || (mode === 'spot' && e.size === 2 && pen().type === PEN_INK)) return; // plain ink with the button held
+  const key = e.size === 1 ? 'stylusEnd' : 'stylusButton';
+  if (getSettings()[key] !== mode) updateSettings({ [key]: mode });
+}
+
+function onNoteTool(e: { kind: Tool | 'gesture' | 'noteEraser' | 'penEnd' | 'penEraser'; type?: number; size?: number; color?: number; line: string }) {
+  if (e.kind === 'noteEraser' || e.kind === 'penEnd' || e.kind === 'penEraser') {
+    onNoteEraser(e);
+    return;
+  }
   logWorks = true;
   if (e.kind === 'gesture') {
     onNoteGesture(e.type === 1);
@@ -283,6 +303,10 @@ async function selectTool(tool: ToolId): Promise<void> {
   const ok = await Toolbar.setPen(t.type, t.width, t.color);
   log('select', tool, ok);
   if (ok) {
+    // MagWrite's eraser is the one picked last: the eraser panel's, or a custom button's own.
+    const c = tool.startsWith('custom') ? customOf(tool as CustomId) : null;
+    if (tool === 'eraser') eraserPicked(null);
+    else if (c?.action === 'eraser') eraserPicked(c.eraser);
     setActive(tool);
     toolbarToolInUse = true;
   }
@@ -1618,6 +1642,7 @@ export async function captureSelect(tool: string | null): Promise<ToolId | null>
     const e = eraserFor(t);
     if (await Toolbar.setPen(e.type, e.width, e.color)) {
       setActive('eraser');
+      eraserPicked(t);
       toolbarToolInUse = true;
     }
   } else if (t.startsWith('fav')) {
