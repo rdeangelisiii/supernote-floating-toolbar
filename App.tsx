@@ -2,21 +2,29 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Dimensions, Image, PanResponder, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
 import { PluginManager, RattaFileSelector } from 'sn-plugin-lib';
+import { defaultFree, FREE_IDS, placeFree, sameFree, shiftFree, snapFree, type FreeLayout, type XY } from './src/freeform';
 import {
+  activeIds,
+  freeLayoutOf,
   getSettings,
   subscribeSettings,
   toolCount,
+  toolsOn,
   updateSettings,
   userLayoutOf,
   USER_IDS,
   type CaptureTool,
   type CustomAction,
   type CustomButton,
+  type QuickAction,
+  type QuickRule,
+  type QuickSymbol,
   type Settings,
   type ShapeChoice,
   type SizeLevel,
 } from './src/settings';
 import { SHAPE_PICTURES } from './src/shapePictures';
+import { shapeSpots } from './src/shapelayout';
 import {
   askMissingPermissions,
   getActionDiagnostics,
@@ -26,6 +34,9 @@ import {
   onPermissionAsk,
   permissionAskDone,
   setSettingsOpen,
+  followTab,
+  takeFirstTab,
+  type SettingsTab,
   setShown,
   setTestListener,
   setTestRecording,
@@ -33,21 +44,19 @@ import {
   takePermissionAsk,
   stickerTest,
 } from './src/controller';
-import { onTestEvent, TestPad, Toolbar, type TestLine } from './src/native';
+import { onQuickPad, onTestEvent, QuickPad, TestPad, Toolbar, type TestLine } from './src/native';
+import { tooAlike, tooSmall, uneven, compact, oneDirection, withArrows, type Drawing } from './src/quickmatch';
+import { isTool, MAX_SYMBOLS, QUICK_ACTIONS, QUICK_TIMES, quickDiag, quickOnToolbar, quickTapOn, readQuick, ruleWords, TAP_WORDS } from './src/quicktap';
 import { waitDiag } from './src/notewait';
 import { layerDiag } from './src/layers';
 import { magDiag } from './src/magwrite';
 import { cancelInsert, insertScreenOn, onInsertScreen } from './src/insertscreen';
-import { CAPTURE_EVENTS, CAPTURE_TOOL_NAMES, captureLines, captureRule, watchCaptureLines, type CaptureLine } from './src/capture';
+import { DP_PER_MM, joinTaps, TAPS, type Tap, CAPTURE_EVENTS, CAPTURE_SECTIONS, CAPTURE_TOOL_NAMES, captureLines, captureRule, setAllQuick, experimentalOn, sectionOn, toolbarUses, inSection, isQuick, watchCaptureLines, type CaptureLine } from './src/capture';
 
 const CAPTURE_GROUPS = [...new Set(CAPTURE_EVENTS.map(c => c.group))];
-/** Capture's sub-tabs: one per kind of input (each lists its groups), plus the log. */
+/** The Shortcuts tab's sub-tabs: its sections (each lists its groups), plus the log. */
 const CAPTURE_SUBS: { key: string; title: string; groups: string[] }[] = [
-  { key: 'button', title: 'Button', groups: CAPTURE_GROUPS.filter(g => g.startsWith('Stylus button')) },
-  { key: 'tip', title: 'Pen tip', groups: CAPTURE_GROUPS.filter(g => g.startsWith('Pen tip')) },
-  { key: 'eraser', title: 'Eraser', groups: CAPTURE_GROUPS.filter(g => g.startsWith('Eraser')) },
-  { key: 'fingers', title: 'Fingers', groups: CAPTURE_GROUPS.filter(g => g.startsWith('Fingers')) },
-  { key: 'sidebar', title: 'Side bar', groups: CAPTURE_GROUPS.filter(g => g.startsWith('Side bar')) },
+  ...CAPTURE_SECTIONS.map(t => ({ key: t.key, title: t.title, groups: CAPTURE_GROUPS.filter(g => inSection(t, g)) })),
   { key: 'log', title: 'Log', groups: [] },
 ];
 
@@ -67,6 +76,8 @@ function Toggle({
   onChange,
   disabled,
   stacked,
+  joined,
+  sub,
 }: {
   label: string;
   hint?: string;
@@ -74,6 +85,8 @@ function Toggle({
   onChange: (v: boolean) => void;
   disabled?: boolean; // grayed out and can't be changed
   stacked?: boolean; // for a narrow column: the hint goes below, over the whole width
+  joined?: boolean; // an option of this one follows: no line between them
+  sub?: boolean; // an option of the one above (joined): smaller, set in beside a line
 }) {
   const button = (
     <View style={[styles.switch, value && styles.switchOn]}>
@@ -91,8 +104,21 @@ function Toggle({
       </Pressable>
     );
   }
+  if (sub) {
+    return (
+      <View style={[styles.row, { paddingTop: 0 }]}>
+        <Pressable style={styles.subRow} disabled={disabled} onPress={() => onChange(!value)}>
+          <View style={[styles.rowText, disabled && { opacity: 0.4 }]}>
+            <Text style={[styles.label, { fontSize: 18 }]}>{label}</Text>
+            {hint ? <Text style={styles.hint}>{hint}</Text> : null}
+          </View>
+          <View style={disabled && { opacity: 0.4 }}>{button}</View>
+        </Pressable>
+      </View>
+    );
+  }
   return (
-    <Pressable style={[styles.row, disabled && { opacity: 0.4 }]} disabled={disabled} onPress={() => onChange(!value)}>
+    <Pressable style={[styles.row, joined && { borderBottomWidth: 0 }, disabled && { opacity: 0.4 }]} disabled={disabled} onPress={() => onChange(!value)}>
       <View style={styles.rowText}>
         <Text style={styles.label}>{label}</Text>
         {hint ? <Text style={styles.hint}>{hint}</Text> : null}
@@ -109,22 +135,24 @@ function Choice<T extends string | number>({
   options,
   value,
   onChange,
+  disabled,
 }: {
   label: string;
   hint?: React.ReactNode;
   options: { value: T; label: string }[];
   value: T;
   onChange: (v: T) => void;
+  disabled?: boolean; // grayed out and can't be changed
 }) {
   return (
-    <View style={styles.row}>
+    <View style={[styles.row, disabled && { opacity: 0.4 }]}>
       <View style={styles.rowText}>
         <Text style={styles.label}>{label}</Text>
         {hint ? <Text style={styles.hint}>{hint}</Text> : null}
       </View>
       <View style={styles.segment}>
         {options.map(o => (
-          <Pressable key={String(o.value)} style={[styles.segBtn, value === o.value && styles.segOn]} onPress={() => onChange(o.value)}>
+          <Pressable key={String(o.value)} style={[styles.segBtn, value === o.value && styles.segOn]} disabled={disabled} onPress={() => onChange(o.value)}>
             <Text style={[styles.segText, value === o.value && styles.segTextOn]}>{o.label}</Text>
           </Pressable>
         ))}
@@ -143,7 +171,7 @@ const SHAPE_MODES: { value: Settings['shapeMode']; label: string }[] = [
   { value: 'live', label: 'While dragging' },
 ];
 
-// Shape families for Settings > Shapes; each tile has a Rotate button for its quarter turns.
+// Shape families for Settings > Layouts > Shapes; each tile has a Rotate button for its quarter turns.
 const SHAPE_LIST: { value: Exclude<ShapeChoice, 'auto'>; label: string }[] = [
   { value: 'diamond', label: 'Diamond' },
   { value: 'diamondWide', label: 'Long diamond' },
@@ -153,7 +181,6 @@ const SHAPE_LIST: { value: Exclude<ShapeChoice, 'auto'>; label: string }[] = [
   { value: 'l', label: 'L' },
   { value: 'j', label: 'J' },
   { value: 'tetris', label: 'Tetris' },
-  { value: 'user', label: 'User design' },
 ];
 
 /** The Automatic tile's two small pictures: Normal (6-button Diamond) and Alternate (4-button Tetris). */
@@ -171,7 +198,7 @@ const AUTO_MINIS = [
 function extrasFor(s: Settings, k: number): string {
   let hasS = !!s.showSettingsButton;
   let c = (s.customButtons ?? []).filter(b => b.enabled).length;
-  const want = k - 3;
+  const want = k - toolsOn(s).length;
   while ((hasS ? 1 : 0) + c > want) {
     if (c > 0) c--;
     else hasS = false;
@@ -184,7 +211,7 @@ function extrasFor(s: Settings, k: number): string {
 }
 
 /**
- * Settings > Shapes: a tile with a picture and name for each shape. Tapping a tile picks the
+ * Settings > Layouts > Shapes: a tile with a picture and name for each shape. Tapping a tile picks the
  * shape; its Rotate button turns it a quarter turn. Tapping the Automatic tile again switches
  * Normal/Alternate; its Rotate turns the middle shape (and the preview).
  */
@@ -194,10 +221,47 @@ const TILE_GAP = 8; // between neighbouring tiles
 const TILE_PAD = 6;
 const TILES_SIDE = 8;
 
-function ShapesTab({ s }: { s: Settings }) {
+const LAYOUTS: { value: Settings['layout']; label: string }[] = [
+  { value: 'shapes', label: 'Shapes' },
+  { value: 'user', label: 'User design' },
+  { value: 'free', label: 'Freeform' },
+];
+
+/** Settings > Layouts: a sub-tab for each kind of layout; one of them is in use. */
+function LayoutsTab({ s }: { s: Settings }) {
+  const [sub, setSub] = useState(s.layout); // opens on the one in use
   const [areaW, setAreaW] = useState(Dimensions.get('window').width);
   const tileW = Math.max(120, Math.floor((areaW - 2 * TILES_SIDE) / TILES_ACROSS) - TILE_GAP - 1);
-  const n = Math.min(7, Math.max(3, toolCount(s)));
+  const inUse = s.layout === sub;
+  return (
+    <View onLayout={e => setAreaW(e.nativeEvent.layout.width)}>
+      <View style={styles.subBar}>
+        {LAYOUTS.map((l, i) => (
+          <Pressable key={l.value} style={[styles.subBtn, i > 0 && styles.tabDivider]} onPress={() => setSub(l.value)}>
+            <Text style={[styles.subText, sub === l.value && styles.subTextOn]}>{l.label}</Text>
+          </Pressable>
+        ))}
+      </View>
+      <Toggle
+        key={sub}
+        label="Use this layout"
+        hint={
+          inUse
+            ? 'The toolbar uses it now. To change that, turn on another one.'
+            : `The toolbar uses ${LAYOUTS.find(l => l.value === s.layout)?.label} now. You can look around and change things here first.`
+        }
+        value={inUse}
+        onChange={v => {
+          if (v) updateSettings({ layout: sub });
+        }}
+      />
+      {sub === 'shapes' ? <ShapesTab s={s} tileW={tileW} /> : sub === 'user' ? <UserDesignEditor s={s} tileW={tileW} /> : <FreeformEditor s={s} areaW={areaW} tileW={tileW} />}
+    </View>
+  );
+}
+
+function ShapesTab({ s, tileW }: { s: Settings; tileW: number }) {
+  const n = toolCount(s);
   const rotate = (value: ShapeChoice) => {
     if (value === 'auto') updateSettings({ shapeChoice: 'auto', autoTurn: ((s.autoTurn ?? 0) + 1) % 4 });
     else if (s.shapeChoice !== value) updateSettings({ shapeChoice: value, shapeTurn: 1 });
@@ -206,7 +270,8 @@ function ShapesTab({ s }: { s: Settings }) {
   const tile = (value: ShapeChoice, label: string) => {
     const on = s.shapeChoice === value;
     const picW = tileW - 2 * TILE_PAD, picH = Math.round(picW * 0.8);
-    const pic = value === 'auto' || value === 'user' ? null : SHAPE_PICTURES[`${value}_${on ? s.shapeTurn : 0}_${extrasFor(s, n)}`];
+    const key = `${value}_${on ? s.shapeTurn : 0}_${extrasFor(s, n)}`;
+    const pic = value === 'auto' || toolsOn(s).length < 3 ? null : SHAPE_PICTURES[key];
     return (
       <Pressable
         key={value}
@@ -223,10 +288,10 @@ function ShapesTab({ s }: { s: Settings }) {
           )
         }>
         <View style={[styles.tilePic, { width: picW, height: picH }]}>
-          {value === 'user' ? (
-            <UserMini s={s} w={picW - 8} h={picH - 8} turn={on ? s.shapeTurn : 0} />
-          ) : pic ? (
+          {pic ? (
             <Image source={{ uri: pic.uri }} style={{ width: pic.w, height: pic.h, maxWidth: picW - 8, maxHeight: picH - 8 }} resizeMode="contain" />
+          ) : value !== 'auto' ? (
+            <ShapeDrawing s={s} shape={key} w={picW - 8} h={picH - 8} />
           ) : (
             <View style={{ alignItems: 'center' }}>
               <Text style={styles.autoPic}>Morphing</Text>
@@ -254,10 +319,9 @@ function ShapesTab({ s }: { s: Settings }) {
   return (
     <View>
       <Text style={styles.tabHint}>
-        Pick the toolbar's shape, and tap Rotate to turn it. P Pen, L Lasso and E Eraser always stay
-        together; S is Settings, and 1, 2 and 3 are your custom buttons. The toolbar can have 3 to 7
-        buttons, and the pictures show your {toolCount(s)} buttons. User design lets you arrange
-        them yourself.
+        Pick the toolbar's shape, and tap Rotate to turn it. P Pen, L Lasso and E Eraser stay
+        together; S is Settings, and 1, 2 and 3 are your custom buttons. The toolbar can have 1 to 7
+        buttons, and the pictures show {toolCount(s) === 1 ? 'the 1 you have on' : `the ${toolCount(s)} you have on`}.
       </Text>
       <Text style={styles.tabHint}>
         Automatic changes the shape near the screen's edges. Normal: a Diamond in the middle, a row or
@@ -266,12 +330,12 @@ function ShapesTab({ s }: { s: Settings }) {
         screen edge. Rotate on the Automatic tile turns the middle shape; along edges and in corners
         the shape always follows the edge, though the preview shows every turn.
       </Text>
-      <View style={styles.tiles} onLayout={e => setAreaW(e.nativeEvent.layout.width)}>
+      <View style={styles.tiles}>
         {tile('auto', 'Automatic')}
         {SHAPE_LIST.map(o => tile(o.value, o.label))}
       </View>
-      {s.shapeChoice === 'user' ? <UserDesignEditor s={s} tileW={tileW} /> : <ShapePreview s={s} />}
-      {s.shapeChoice !== 'auto' && s.shapeChoice !== 'user' ? (
+      <ShapePreview s={s} />
+      {s.shapeChoice !== 'auto' ? (
         <Toggle
           label="Auto rotate"
           hint="Near an edge, the shape turns so its widest side lies against it; in a corner it turns to fit the corner (an L or J with its long arm along the longer edge). In the middle it keeps the turn you chose with Rotate."
@@ -279,7 +343,7 @@ function ShapesTab({ s }: { s: Settings }) {
           onChange={v => updateSettings({ autoRotate: v })}
         />
       ) : null}
-      {s.shapeChoice === 'auto' || (s.shapeChoice !== 'user' && s.autoRotate) ? (
+      {s.shapeChoice === 'auto' || s.autoRotate ? (
         <Choice
           label={s.shapeChoice === 'auto' ? 'Automatic shape changes' : 'Auto rotate changes'}
           hint="When released: it changes once you let go. While dragging: it changes as you move."
@@ -298,25 +362,33 @@ function ShapesTab({ s }: { s: Settings }) {
 
 type Pos = [number, number];
 
-/** Which of the 7 buttons are on: P, L and E always, S and the custom buttons as set. */
-function activeIds(s: Settings): Set<string> {
-  const on = new Set<string>(['P', 'L', 'E']);
-  if (s.showSettingsButton) on.add('S');
-  (s.customButtons ?? []).forEach((c, i) => {
-    if (c.enabled) on.add(String(i + 1));
-  });
-  return on;
-}
-
 const BTN_FILL: Record<string, string> = { P: '#969696', L: '#cdcdcd', E: '#cdcdcd', S: '#ebebeb' };
 
-/** A small picture of the design with the buttons that are on (the User design tile). */
-function UserMini({ s, w, h, turn, layout }: { s: Settings; k?: number; w: number; h: number; turn: number; layout?: Record<string, Pos> }) {
+/** A small picture of the design with the buttons that are on. */
+function UserMini({ s, w, h, turn, layout }: { s: Settings; w: number; h: number; turn: number; layout?: Record<string, Pos> }) {
   const lay = layout ?? userLayoutOf(s);
   const on = activeIds(s);
   const ids = USER_IDS.filter(id => on.has(id));
   let pts = ids.map(id => lay[id]);
   for (let t = 0; t < turn; t++) pts = pts.map(([x, y]) => [-y, x] as Pos);
+  return <ButtonsDrawing ids={ids} pts={pts} w={w} h={h} />;
+}
+
+/** A small picture of a shape with some of Pen, Lasso and Eraser turned off. shape: a key as in SHAPE_PICTURES. */
+function ShapeDrawing({ s, shape, w, h }: { s: Settings; shape: string; w: number; h: number }) {
+  const [fam, turn, extras] = shape.split('_');
+  const spots = shapeSpots(
+    fam as Parameters<typeof shapeSpots>[0],
+    Number(turn),
+    toolsOn(s).map(t => t[0].toUpperCase()),
+    extras.includes('S'),
+    extras.replace('S', '').split(''),
+  );
+  return <ButtonsDrawing ids={spots.map(p => p.id)} pts={spots.map(p => [p.x, p.y] as Pos)} w={w} h={h} />;
+}
+
+/** Buttons as lettered circles, fitted into w x h. pts in button steps. */
+function ButtonsDrawing({ ids, pts, w, h }: { ids: readonly string[]; pts: Pos[]; w: number; h: number }) {
   const xs = pts.map(p => p[0]), ys = pts.map(p => p[1]);
   const minX = Math.min(...xs), minY = Math.min(...ys);
   const spanX = Math.max(...xs) - minX + 1, spanY = Math.max(...ys) - minY + 1;
@@ -437,9 +509,10 @@ const round3 = (v: number) => Math.round(v * 1000) / 1000;
 const lineLayout = (): Record<string, Pos> => Object.fromEntries(USER_IDS.map((id, i) => [id, [i, 0] as Pos]));
 
 /**
- * Settings > Shapes > User design: all 7 buttons in one box; drag them with a finger or the pen.
+ * Settings > Layouts > User design: all 7 buttons in one box; drag them with a finger or the pen.
  * Buttons that aren't turned on have an X but can still be placed. Magnet: a button near a spot
- * touching another clicks into it. Move all drags the whole design. Reset puts them in a Line.
+ * touching another clicks into it. Move all drags the whole design. Reset puts them in a Line. Rotate
+ * turns the design on the note, not in the box (a wide one wouldn't fit it).
  */
 function UserDesignEditor({ s, tileW }: { s: Settings; tileW: number }) {
   const [areaW, setAreaW] = useState(600);
@@ -456,8 +529,6 @@ function UserDesignEditor({ s, tileW }: { s: Settings; tileW: number }) {
   const on = activeIds(s);
   // Centered when the editor opens, then fixed (it doesn't jump while you arrange the buttons).
   const [off, setOff] = useState<Pos>(() => centerOff(saved));
-  // A card waiting for a yes: replace a saved layout, load over unsaved changes, or empty it.
-  const [ask, setAsk] = useState<{ slot: number; what: 'save' | 'load' | 'clear' } | null>(null);
   const stateRef = useRef({ s, pts, off, u, moveAll, lassoOn, sel });
   stateRef.current = { s, pts, off, u, moveAll, lassoOn, sel };
   const save = (list: Pos[]) => {
@@ -561,14 +632,14 @@ function UserDesignEditor({ s, tileW }: { s: Settings; tileW: number }) {
   const [ox, oy] = off;
   return (
     <View>
-      <Section title="User design" />
       <Text style={styles.tabHint}>
         Arrange the buttons yourself. All 7 are here; the ones that aren't turned on have an X, but you
         can place them too, so they're ready when you turn them on (or push them aside). Drag a button
         with a finger or the pen. Buttons that touch share one outline; a button on its own gets its own
         tight outline, and they all move together as one toolbar. Lasso: drag a box around some
         buttons (or tap them) to select them, then drag any selected button to move them together.
-        Save a layout in Slot 1 or 2 on the right, and Load it back later.
+        Save a layout in Slot 1 or 2 on the right, and Load it back later. Rotate turns the whole
+        design a quarter turn on the note; in the box it stays as you arrange it.
       </Text>
       <Toggle
         label="Magnet"
@@ -612,6 +683,9 @@ function UserDesignEditor({ s, tileW }: { s: Settings; tileW: number }) {
         </Pressable>
         <Pressable style={styles.udCount} onPress={() => setOff(centerOff(saved))}>
           <Text style={styles.rotateText}>Center in the box</Text>
+        </Pressable>
+        <Pressable style={styles.udCount} onPress={() => updateSettings({ userTurn: (s.userTurn + 1) % 4 })}>
+          <Text style={styles.rotateText}>Rotate{s.userTurn ? ` (turned ${s.userTurn * 90}°)` : ''}</Text>
         </Pressable>
       </View>
       <View style={{ flexDirection: 'row', alignItems: 'flex-start' }}>
@@ -659,78 +733,291 @@ function UserDesignEditor({ s, tileW }: { s: Settings; tileW: number }) {
             />
           ) : null}
         </View>
-        <View style={{ marginLeft: 6, marginTop: 8 - TILE_GAP / 2 }}>
-        {[0, 1].map(slot => {
-          const slots = s.userSlots ?? [null, null];
-          const kept = slots[slot] ?? null;
-          const asking = ask?.slot === slot ? ask.what : null;
-          const unsaved = !slots.some(k => sameLayout(k, lay));
-          const doSave = () => {
-            const next = [...slots];
-            next[slot] = { ...lay };
-            updateSettings({ userSlots: next });
-            setAsk(null);
-          };
-          const doLoad = () => {
-            if (kept) {
-              updateSettings({ userLayout: { ...kept } });
-              setOff(centerOff(USER_IDS.map(id => kept[id] ?? [0, 0])));
-            }
-            setAsk(null);
-          };
-          const doClear = () => {
-            const next = [...slots];
-            next[slot] = null;
-            updateSettings({ userSlots: next });
-            setAsk(null);
-          };
-          const picW = tileW - 2 * TILE_PAD, picH = Math.round(picW * 0.8);
-          return (
-            <View key={`card${slot}`} style={[styles.tile, { width: tileW }]}>
-              <View style={[styles.tilePic, { width: picW, height: picH }]}>
-                {asking ? (
-                  <View style={{ alignItems: 'center' }}>
-                    <Text style={styles.udCardText}>
-                      {asking === 'save' ? 'Replace this layout?' : asking === 'load' ? 'Your changes aren’t saved. Load anyway?' : 'Empty this slot?'}
-                    </Text>
-                    <View style={{ flexDirection: 'row' }}>
-                      <Pressable style={styles.udCardBtn} onPress={asking === 'save' ? doSave : asking === 'load' ? doLoad : doClear}>
-                        <Text style={styles.udCardText}>Yes</Text>
-                      </Pressable>
-                      <Pressable style={styles.udCardBtn} onPress={() => setAsk(null)}>
-                        <Text style={styles.udCardText}>No</Text>
-                      </Pressable>
-                    </View>
-                  </View>
-                ) : kept ? (
-                  <UserMini s={s} w={picW - 8} h={picH - 8} turn={0} layout={kept} />
-                ) : (
-                  <Text style={styles.tileText}>Empty</Text>
-                )}
+        <LayoutCards
+          slots={s.userSlots ?? [null, null]}
+          tileW={tileW}
+          now={lay}
+          same={sameLayout}
+          picture={(k, w, h) => <UserMini s={s} w={w} h={h} turn={0} layout={k} />}
+          onSlots={userSlots => updateSettings({ userSlots })}
+          onLoad={k => {
+            updateSettings({ userLayout: { ...k } });
+            setOff(centerOff(USER_IDS.map(id => k[id] ?? [0, 0])));
+          }}
+        />
+      </View>
+    </View>
+  );
+}
+
+/**
+ * The two saved layouts beside an editor, each a card with Save, Load and an X to empty it. A fixed one
+ * can come first: it can only be loaded. Asks before anything that isn't saved is lost.
+ */
+function LayoutCards<T>({ slots, fixed, tileW, now, same, picture, onSlots, onLoad }: {
+  slots: (T | null)[];
+  fixed?: { label: string; layout: T };
+  tileW: number;
+  now: T; // the layout in the editor
+  same: (a: T | null, b: T) => boolean;
+  picture: (layout: T, w: number, h: number) => React.ReactNode;
+  onSlots: (slots: (T | null)[]) => void;
+  onLoad: (layout: T) => void;
+}) {
+  // A card waiting for a yes: replace a saved layout, load over unsaved changes, or empty it.
+  const [ask, setAsk] = useState<{ slot: number; what: 'save' | 'load' | 'clear' } | null>(null);
+  const unsaved = ![...slots, fixed?.layout ?? null].some(k => same(k, now));
+  const picW = tileW - 2 * TILE_PAD, picH = Math.round(picW * 0.8);
+  const card = (slot: number, label: string, kept: T | null) => {
+    const asking = ask?.slot === slot ? ask.what : null;
+    const own = slot >= 0; // not the fixed one
+    const put = (v: T | null) => {
+      onSlots([0, 1].map(k => (k === slot ? v : slots[k] ?? null)));
+      setAsk(null);
+    };
+    const doLoad = () => {
+      if (kept) onLoad(kept);
+      setAsk(null);
+    };
+    return (
+      <View key={label} style={[styles.tile, { width: tileW }]}>
+        <View style={[styles.tilePic, { width: picW, height: picH }]}>
+          {asking ? (
+            <View style={{ alignItems: 'center' }}>
+              <Text style={styles.udCardText}>
+                {asking === 'save' ? 'Replace this layout?' : asking === 'load' ? 'Your changes aren’t saved. Load anyway?' : 'Empty this slot?'}
+              </Text>
+              <View style={{ flexDirection: 'row' }}>
+                <Pressable style={styles.udCardBtn} onPress={asking === 'save' ? () => put(now) : asking === 'load' ? doLoad : () => put(null)}>
+                  <Text style={styles.udCardText}>Yes</Text>
+                </Pressable>
+                <Pressable style={styles.udCardBtn} onPress={() => setAsk(null)}>
+                  <Text style={styles.udCardText}>No</Text>
+                </Pressable>
               </View>
-              <Text style={styles.tileText}>{`Slot ${slot + 1}`}</Text>
-              {asking ? null : (
+            </View>
+          ) : kept ? (
+            picture(kept, picW - 8, picH - 8)
+          ) : (
+            <Text style={styles.tileText}>Empty</Text>
+          )}
+        </View>
+        <Text style={styles.tileText}>{label}</Text>
+        {asking ? null : (
+          <>
+            {own ? (
+              <Pressable style={[styles.cardCorner, { left: 6 }]} onPress={() => (kept ? setAsk({ slot, what: 'save' }) : put(now))}>
+                <Text style={styles.rotateText}>Save</Text>
+              </Pressable>
+            ) : null}
+            <Pressable
+              style={[styles.cardCorner, { right: 6 }, !kept && { borderColor: '#ccc' }]}
+              onPress={() => (kept ? (unsaved ? setAsk({ slot, what: 'load' }) : doLoad()) : undefined)}>
+              <Text style={[styles.rotateText, !kept && { color: '#bbb' }]}>Load</Text>
+            </Pressable>
+            {kept && own ? (
+              <Pressable style={styles.udCardX} hitSlop={10} onPress={() => setAsk({ slot, what: 'clear' })}>
+                <Text style={{ fontSize: 14, color: '#000' }}>✕</Text>
+              </Pressable>
+            ) : null}
+          </>
+        )}
+      </View>
+    );
+  };
+  return (
+    <View style={{ marginLeft: 6, marginTop: 8 - TILE_GAP / 2 }}>
+      {fixed ? card(-1, fixed.label, fixed.layout) : null}
+      {[0, 1].map(k => card(k, `Slot ${k + 1}`, slots[k] ?? null))}
+    </View>
+  );
+}
+
+// ------------------------------------------------------------------ Freeform
+
+/** A small picture of the screen with the buttons that are on. */
+function FreeMini({ s, layout, w, h }: { s: Settings; layout: FreeLayout; w: number; h: number }) {
+  const l = freeLayoutOf(s, layout);
+  const k = Math.min(w / l.w, h / l.h), on = activeIds(s);
+  const d = l.d * k;
+  return (
+    <View style={{ width: l.w * k, height: l.h * k, borderWidth: 1, borderColor: '#8c8c8c', borderRadius: 3 }}>
+      {FREE_IDS.filter(id => on.has(id)).map(id => (
+        <View
+          key={id}
+          style={[styles.udBtn, { left: l.at[id][0] * k - d / 2 - 1, top: l.at[id][1] * k - d / 2 - 1, width: d, height: d, borderRadius: d / 2, borderWidth: 1, backgroundColor: BTN_FILL[id] ?? '#fff' }]}
+        />
+      ))}
+    </View>
+  );
+}
+
+/**
+ * Settings > Layouts > Freeform: the whole screen in small, with all 7 buttons to scale. Drag them with a
+ * finger or the pen; those that aren't turned on have an X. They never overlap (src/freeform.ts).
+ */
+function FreeformEditor({ s, areaW, tileW }: { s: Settings; areaW: number; tileW: number }) {
+  const lay = freeLayoutOf(s);
+  // As big as fits beside the cards, and low enough to see all of it at once.
+  const k = Math.min((areaW - tileW - TILE_GAP - 40) / lay.w, (Dimensions.get('window').height * 0.64) / lay.h);
+  const [drag, setDrag] = useState<{ i: number; pts: XY[] } | null>(null);
+  const [lassoOn, setLassoOn] = useState(false);
+  const [sel, setSel] = useState<number[]>([]);
+  const [box, setBox] = useState<{ x0: number; y0: number; x1: number; y1: number } | null>(null);
+  const pts = drag?.pts ?? FREE_IDS.map(id => lay.at[id]);
+  const on = activeIds(s);
+  const magnet = s.freeMagnet !== false;
+  const now = { lay, pts, k, lassoOn, sel, magnet };
+  const ref = useRef(now);
+  ref.current = now;
+  const responders = useRef<Record<number, ReturnType<typeof PanResponder.create>>>({}).current;
+  const responder = (i: number) => {
+    if (!responders[i]) {
+      let start: XY[] = [];
+      let last: XY[] = [];
+      /** The buttons that move: the lassoed ones if this is one of them, else just this one. */
+      const moving = () => (ref.current.sel.includes(i) ? ref.current.sel : [i]);
+      responders[i] = PanResponder.create({
+        onStartShouldSetPanResponder: () => true,
+        onMoveShouldSetPanResponder: () => true,
+        onPanResponderTerminationRequest: () => false,
+        onPanResponderGrant: () => {
+          start = last = ref.current.pts;
+          setDrag({ i, pts: start });
+        },
+        onPanResponderMove: (_e, g) => {
+          const cur = ref.current, group = moving();
+          if (cur.lassoOn && Math.hypot(g.dx, g.dy) < 6) return; // a tap: see below
+          const rest = start.filter((_, j) => !group.includes(j));
+          let next: XY[] | null;
+          if (group.length === 1) {
+            const p = placeFree([start[i][0] + g.dx / cur.k, start[i][1] + g.dy / cur.k], rest, cur.lay, cur.magnet);
+            next = p && [p];
+          } else next = shiftFree(group.map(j => start[j]), rest, cur.lay, g.dx / cur.k, g.dy / cur.k);
+          if (!next) return; // it would cover another one: it waits where it is
+          last = start.map((p, j) => (group.includes(j) ? next![group.indexOf(j)] : p));
+          setDrag({ i, pts: last });
+        },
+        onPanResponderRelease: (_e, g) => {
+          const cur = ref.current, group = moving();
+          setDrag(null);
+          if (cur.lassoOn && Math.hypot(g.dx, g.dy) < 6) {
+            // A tap in lasso mode adds the button to the selection or takes it out.
+            setSel(cur.sel.includes(i) ? cur.sel.filter(j => j !== i) : [...cur.sel, i]);
+            return;
+          }
+          if (last === start) return;
+          if (group.length > 1 && cur.magnet) {
+            const to = snapFree(group.map(j => last[j]), last.filter((_, j) => !group.includes(j)), cur.lay);
+            last = last.map((p, j) => (group.includes(j) ? to[group.indexOf(j)] : p));
+          }
+          updateSettings({ freeLayout: { ...cur.lay, at: Object.fromEntries(FREE_IDS.map((id, j) => [id, [Math.round(last[j][0]), Math.round(last[j][1])] as XY])) } });
+        },
+        onPanResponderTerminate: () => setDrag(null),
+      });
+    }
+    return responders[i];
+  };
+  // The lasso box, dragged on the empty part of the screen (lasso mode only).
+  const from = useRef<XY>([0, 0]);
+  const areaResponder = useRef(
+    PanResponder.create({
+      onStartShouldSetPanResponder: () => ref.current.lassoOn,
+      onMoveShouldSetPanResponder: () => ref.current.lassoOn,
+      onPanResponderTerminationRequest: () => false,
+      onPanResponderGrant: e => {
+        const [x, y] = (from.current = [e.nativeEvent.locationX, e.nativeEvent.locationY]);
+        setBox({ x0: x, y0: y, x1: x, y1: y });
+      },
+      onPanResponderMove: (_e, g) => {
+        const [x, y] = from.current;
+        setBox({ x0: Math.min(x, x + g.dx), y0: Math.min(y, y + g.dy), x1: Math.max(x, x + g.dx), y1: Math.max(y, y + g.dy) });
+      },
+      onPanResponderRelease: (_e, g) => {
+        const cur = ref.current, [x, y] = from.current;
+        const between = (v: number, a: number, b: number) => v * cur.k >= Math.min(a, b) && v * cur.k <= Math.max(a, b);
+        setSel(cur.pts.flatMap((p, j) => (between(p[0], x, x + g.dx) && between(p[1], y, y + g.dy) ? [j] : [])));
+        setBox(null);
+      },
+      onPanResponderTerminate: () => setBox(null),
+    }),
+  ).current;
+  const d = lay.d * k;
+  return (
+    <View>
+      <Text style={styles.tabHint}>
+        The box is the whole screen, with the buttons in their real proportions. Drag each button to
+        where you want it, with a finger or the pen. All 7 are here; the ones that aren't turned on
+        have an X, but you can place them too, so they're ready when you turn them on. On the note each
+        button is on its own, and you can write everywhere between them. Lasso: drag a box around some
+        buttons (or tap them) to select them, then drag any selected button to move them together.
+      </Text>
+      <Toggle
+        label="Move buttons on the note"
+        hint={`Hold any button with one finger, and drag a different one with another finger. Letting go of either one ends the move, and the new place shows here too. With one finger a button works as usual and never moves.${s.holdForSettings ? ' Holding a button for 2 seconds still opens Settings; touching another button before that cancels it.' : ''}`}
+        value={!!s.freeMove}
+        onChange={v => updateSettings({ freeMove: v })}
+      />
+      <View style={{ flexDirection: 'row', alignItems: 'center', paddingHorizontal: 16, paddingTop: 8 }}>
+        <Pressable
+          style={[styles.udCount, lassoOn && styles.udCountOn]}
+          onPress={() => {
+            setLassoOn(!lassoOn);
+            if (lassoOn) setSel([]);
+          }}>
+          <Text style={styles.rotateText}>Lasso{lassoOn ? ` (on${sel.length ? `, ${sel.length} selected` : ''})` : ''}</Text>
+        </Pressable>
+      </View>
+      <View style={{ flexDirection: 'row', alignItems: 'flex-start', justifyContent: 'space-between', paddingLeft: 24, paddingRight: 4 }}>
+        <View style={[styles.udArea, { borderRadius: 4, width: lay.w * k + 2.4, height: lay.h * k + 2.4 }]} {...areaResponder.panHandlers}>
+          {FREE_IDS.map((id, i) => (
+            <View
+              key={id}
+              hitSlop={4}
+              {...responder(i).panHandlers}
+              style={[
+                styles.udBtn,
+                {
+                  left: pts[i][0] * k - d / 2,
+                  top: pts[i][1] * k - d / 2,
+                  width: d,
+                  height: d,
+                  borderRadius: d / 2,
+                  backgroundColor: BTN_FILL[id] ?? '#fff',
+                  borderWidth: drag?.i === i || sel.includes(i) ? 3 : 1.2,
+                  borderStyle: sel.includes(i) ? 'dashed' : 'solid',
+                },
+              ]}>
+              <Text style={{ fontSize: d * 0.55, lineHeight: d * 0.72, color: '#000' }}>{id}</Text>
+              {on.has(id) ? null : (
                 <>
-                  <Pressable style={[styles.cardCorner, { left: 6 }]} onPress={() => (kept ? setAsk({ slot, what: 'save' }) : doSave())}>
-                    <Text style={styles.rotateText}>Save</Text>
-                  </Pressable>
-                  <Pressable
-                    style={[styles.cardCorner, { right: 6 }, !kept && { borderColor: '#ccc' }]}
-                    onPress={() => (kept ? (unsaved ? setAsk({ slot, what: 'load' }) : doLoad()) : undefined)}>
-                    <Text style={[styles.rotateText, !kept && { color: '#bbb' }]}>Load</Text>
-                  </Pressable>
-                  {kept ? (
-                    <Pressable style={styles.udCardX} hitSlop={10} onPress={() => setAsk({ slot, what: 'clear' })}>
-                      <Text style={{ fontSize: 14, color: '#000' }}>✕</Text>
-                    </Pressable>
-                  ) : null}
+                  <View style={[styles.udX, { height: 1.8, width: d * 0.95, transform: [{ rotate: '45deg' }] }]} />
+                  <View style={[styles.udX, { height: 1.8, width: d * 0.95, transform: [{ rotate: '-45deg' }] }]} />
                 </>
               )}
             </View>
-          );
-        })}
+          ))}
+          {box ? (
+            <View pointerEvents="none" style={[styles.udLasso, { left: box.x0, top: box.y0, width: box.x1 - box.x0, height: box.y1 - box.y0 }]} />
+          ) : null}
         </View>
+        <LayoutCards
+          slots={s.freeSlots ?? [null, null]}
+          fixed={{ label: 'Default', layout: defaultFree(lay.w, lay.h, lay.d) }}
+          tileW={tileW}
+          now={lay}
+          same={(a, b) => !!a && sameFree(freeLayoutOf(s, a), b)}
+          picture={(l, w, h) => <FreeMini s={s} layout={l} w={w} h={h} />}
+          onSlots={freeSlots => updateSettings({ freeSlots })}
+          onLoad={l => updateSettings({ freeLayout: l })}
+        />
       </View>
+      <Toggle
+        label="Magnet"
+        hint="A button you move clicks into place beside another one, or against the edges and corners of the screen, once it's close. Off: it stays where you let go. Buttons never overlap."
+        value={magnet}
+        onChange={v => updateSettings({ freeMagnet: v })}
+      />
     </View>
   );
 }
@@ -741,7 +1028,8 @@ function UserDesignEditor({ s, tileW }: { s: Settings; tileW: number }) {
  * a corner (Normal or Alternate). The column for your own number of buttons gets a thick border.
  */
 function ShapePreview({ s }: { s: Settings }) {
-  const n = Math.min(7, Math.max(3, toolCount(s)));
+  const n = toolCount(s);
+  const fewest = Math.max(1, toolsOn(s).length);
   const at = s.autoTurn ?? 0; // Automatic preview turn
   const rows: { label: string; key: (k: number) => string }[] =
     s.shapeChoice === 'auto'
@@ -765,16 +1053,18 @@ function ShapePreview({ s }: { s: Settings }) {
       {rows.map(r => (
         <View key={r.label || 'one'} style={styles.previewRow}>
           {auto ? <Text style={styles.previewLabel}>{r.label}</Text> : null}
-          {[3, 4, 5, 6, 7].map(k => {
-            const pic = SHAPE_PICTURES[r.key(k)];
+          {[0, 1, 2, 3, 4].map(i => fewest + i).filter(k => k <= toolsOn(s).length + 4).map(k => {
+            const pic = toolsOn(s).length === 3 ? SHAPE_PICTURES[r.key(k)] : null;
             return (
               <View key={k} style={[styles.previewCell, k === n && styles.previewCellOn]}>
                 <View style={{ width: size, height: size, alignItems: 'center', justifyContent: 'center' }}>
                   {pic ? (
                     <Image source={{ uri: pic.uri }} style={{ width: pic.w, height: pic.h, maxWidth: size, maxHeight: size }} resizeMode="contain" />
-                  ) : null}
+                  ) : (
+                    <ShapeDrawing s={s} shape={r.key(k)} w={size} h={size} />
+                  )}
                 </View>
-                <Text style={styles.previewText}>{k} buttons</Text>
+                <Text style={styles.previewText}>{k === 1 ? '1 button' : `${k} buttons`}</Text>
               </View>
             );
           })}
@@ -799,6 +1089,7 @@ const CUSTOM_ACTIONS: { value: CustomAction | 'off'; label: string }[] = [
   { value: 'magwrite', label: 'MagWrite (open/close)' },
   { value: 'nextPage', label: 'Next page' },
   { value: 'prevPage', label: 'Previous page' },
+  { value: 'quickTap', label: 'Quick Tap (tap or write a symbol)' },
   { value: 'rotate', label: 'Rotate toolbar' },
   { value: 'textBox', label: 'Text box' },
 ];
@@ -809,6 +1100,10 @@ const CUSTOM_ACTIONS: { value: CustomAction | 'off'; label: string }[] = [
  */
 function CustomEditor({ s, index }: { s: Settings; index: number }) {
   const c = s.customButtons[index];
+  const [error, setError] = useState(false);
+  useEffect(() => {
+    if (toolCount(s) > 1) setError(false);
+  }, [s]);
   const set = (patch: Partial<CustomButton>) => {
     const list = s.customButtons.map((b, i) => (i === index ? { ...b, ...patch } : b));
     updateSettings({ customButtons: list });
@@ -819,8 +1114,13 @@ function CustomEditor({ s, index }: { s: Settings; index: number }) {
         label={`Custom button ${index + 1}`}
         options={CUSTOM_ACTIONS}
         value={c.enabled ? c.action : 'off'}
-        onChange={v => set(v === 'off' ? { enabled: false } : { enabled: true, action: v })}
+        onChange={v => {
+          const last = v === 'off' && c.enabled && toolCount(s) <= 1;
+          setError(last);
+          if (!last) set(v === 'off' ? { enabled: false } : { enabled: true, action: v });
+        }}
       />
+      {error && toolCount(s) <= 1 ? <Text style={[styles.tabHint, { color: '#000', fontWeight: 'bold' }]}>{ONE_BUTTON}</Text> : null}
       {c.enabled ? (
         <>
           {c.action === 'eraser' ? (
@@ -865,32 +1165,18 @@ function CustomEditor({ s, index }: { s: Settings; index: number }) {
             </Text>
           ) : null}
           {c.action === 'insert' ? (
-            <>
-              <Text style={styles.tabHint}>
-                Pick a picture, a PDF page, a note page or a text file. In the page picker, Insert puts a
-                picture in (NOTE's undo can take it off); Insert as handwriting redraws it as pen strokes
-                you can erase, in black, dark gray and light gray. Remove last insert in the eraser panel
-                takes handwriting inserts off again while the page is unchanged.
-              </Text>
-              <ChoiceGrid
-                label="Handwriting detail"
-                hint="How close the rows of strokes are. Fine looks sharpest but makes more strokes, so it's slower and the note gets bigger."
-                options={[
-                  { value: 'coarse' as const, label: 'Coarse' },
-                  { value: 'fine' as const, label: 'Fine' },
-                  { value: 'medium' as const, label: 'Medium' },
-                ]}
-                value={s.fillDetail ?? 'medium'}
-                onChange={v => updateSettings({ fillDetail: v })}
-              />
-              <Toggle
-                stacked
-                label="Clean up first"
-                hint="Before drawing: evens out shadows and uneven lighting, and removes ruled or grid lines and specks, so only the real content becomes strokes."
-                value={s.fillCleanup !== false}
-                onChange={v => updateSettings({ fillCleanup: v })}
-              />
-            </>
+            <Text style={styles.tabHint}>
+              Pick a picture, a PDF page, a note page or a text file. Pictures and pages go in as a picture,
+              and NOTE's undo can take it off. A note page can also go in as handwriting: its own pen strokes
+              are copied, so you can erase and change them. Remove last insert in the eraser panel takes
+              those off again while the page is unchanged.
+            </Text>
+          ) : null}
+          {c.action === 'quickTap' ? (
+            <Text style={styles.tabHint}>
+              A clear space on the toolbar. Tap in it with the pen, or write a symbol in it. What each one
+              does is set in the Quick Tap tab at the top.
+            </Text>
           ) : null}
           {c.action === 'rotate' ? (
             <Text style={styles.tabHint}>
@@ -916,23 +1202,31 @@ function Dropdown<T extends string>({
   options,
   value,
   onChange,
+  disabled,
+  beside,
 }: {
   label: string;
   hint?: string;
   options: { value: T; label: string }[];
   value: T;
   onChange: (v: T) => void;
+  disabled?: boolean; // grayed out and can't be changed
+  beside?: React.ReactNode; // shown to the right of the box
 }) {
-  const [open, setOpen] = useState(false);
+  const [opened, setOpen] = useState(false);
+  const open = opened && !disabled;
   const current = options.find(o => o.value === value)?.label ?? '';
   return (
-    <View style={styles.rowBlock}>
+    <View style={[styles.rowBlock, disabled && { opacity: 0.4 }]}>
       <Text style={styles.label}>{label}</Text>
       {hint ? <Text style={styles.hint}>{hint}</Text> : null}
-      <Pressable style={styles.dropBox} onPress={() => setOpen(!open)}>
-        <Text style={styles.dropText}>{current}</Text>
-        <Text style={styles.dropText}>{open ? '\u25B2' : '\u25BC'}</Text>
-      </Pressable>
+      <View style={{ flexDirection: 'row', alignItems: 'center' }}>
+        <Pressable style={[styles.dropBox, { flex: 1 }]} disabled={disabled} onPress={() => setOpen(!open)}>
+          <Text style={styles.dropText}>{current}</Text>
+          <Text style={styles.dropText}>{open ? '\u25B2' : '\u25BC'}</Text>
+        </Pressable>
+        {beside}
+      </View>
       {open ? (
         <View style={styles.dropList}>
           {options.map((o, i) => (
@@ -1095,10 +1389,11 @@ let cacheListing = '';
 /** Everything the plugin knows that helps testing, as text (Send to Claude). Never the token. */
 async function buildReport(note: string, testLines: TestLine[]): Promise<string> {
   const s = getSettings();
-  const { githubToken, ...rest } = s;
+  // The symbols' drawings stay on the tablet too: only how many lines each has.
+  const { githubToken, ...rest } = { ...s, quickSymbols: s.quickSymbols.map(q => ({ ...q, samples: q.samples.map(d => d.length) })) };
   void githubToken;
   const out: string[] = [];
-  out.push('Floating Toolbar report, build 0.5.47, ' + new Date().toString());
+  out.push('Floating Toolbar report, build 0.5.58, ' + new Date().toString());
   if (note.trim()) out.push('', 'User note: ' + note.trim());
   const d = getDiagnostics(), r = getRefreshDiagnostics(), a = getActionDiagnostics();
   out.push('', '===== Diagnostics =====');
@@ -1110,14 +1405,15 @@ async function buildReport(note: string, testLines: TestLine[]): Promise<string>
     out.push(`Pen hover over toolbar: ${h.events} events; fast mode: ${h.fast ?? '?'}`);
   } catch {}
   try {
-    out.push('', '===== Capture / input monitor =====', await Toolbar.captureStats());
+    out.push('', '===== Shortcuts / input monitor =====', await Toolbar.captureStats());
   } catch {}
   try {
     out.push('Wait for NOTE (last): ' + waitDiag.last);
     out.push('Layers (last insert): ' + layerDiag.last);
-    out.push('', '===== MagWrite =====', `Opened: ${magDiag.open}`, `Erasers: ${magDiag.erasers}`, `Page picture: ${magDiag.picture}`, `Finger gesture: ${magDiag.gesture}`, `Strokes read: ${magDiag.read}`, `Touches: ${magDiag.touches}`, `Writing: ${magDiag.write}`, `Pen to box: ${await Toolbar.magTiming()}`, `Box to note, last groups (strokes: ms in all): ${magDiag.speed}`, `Erasing: ${magDiag.erase}`, `Eraser to box: ${magDiag.rubSpeed}`, `Erase times, last groups (strokes: ms in all): ${magDiag.eraseSpeed}`);
+    out.push('', '===== MagWrite =====', `Opened: ${magDiag.open}`, `Erasers: ${magDiag.erasers}`, `Layer in use: ${magDiag.layer}`, `Page picture: ${magDiag.picture}`, `Finger gesture: ${magDiag.gesture}`, `Strokes read: ${magDiag.read}`, `Touches: ${magDiag.touches}`, `Writing: ${magDiag.write}`, `Pen to box: ${await Toolbar.magTiming()}`, `Pen on the page: ${await Toolbar.magPagePen()}`, `Real shape of Ink and Calligraphy lines: ${magDiag.shape}`, `Box to note, last groups (strokes: ms in all): ${magDiag.speed}`, `Erasing: ${magDiag.erase}`, `Undo and redo: ${magDiag.undo}`, `Eraser to box: ${magDiag.rubSpeed}`, `Erase times, last groups (strokes: ms in all): ${magDiag.eraseSpeed}`);
   } catch {}
-  out.push('', '===== Capture log =====');
+  out.push('', '===== Quick Tap =====', `Standalone button: ${s.quickAlone ? ['small', 'medium', 'large'][s.quickAloneSize] : 'off'}`, `Last: ${quickDiag.last}`);
+  out.push('', '===== Shortcuts log =====');
   for (const l of captureLines().slice(0, 30)) out.push(new Date(l.t).toTimeString().slice(0, 8) + '  ' + l.text);
   out.push('', '===== Test menu lines (newest first) =====');
   for (const l of testLines.slice(0, 60)) out.push(new Date(l.t).toTimeString().slice(0, 8) + '  ' + l.text + (l.count && l.count > 1 ? ` (x${l.count})` : ''));
@@ -1507,9 +1803,231 @@ const CAPTURE_TOOLS: { value: CaptureTool; label: string }[] = (Object.keys(CAPT
 }));
 
 /**
- * Settings > Capture: a test bed for a future, separate plugin. Screen-wide gestures, seen by an
+ * Settings > Shortcuts (called Capture in the code): a test bed for a future, separate plugin. Screen-wide gestures, seen by an
  * input monitor, switch NOTE's tool, whether the toolbar is shown or not (src/capture.ts).
  */
+/** A number changed in steps by − and +. picture: shown under it. */
+function Stepper({ label, hint, value, unit, limits, onChange, picture, disabled }: {
+  label: string;
+  hint: string;
+  value: number;
+  unit: (v: number) => string;
+  limits: readonly [number, number, number]; // least, most, step
+  onChange: (v: number) => void;
+  picture?: React.ReactNode; // shown right under the buttons, so it's seen while pressing them
+  disabled?: boolean; // all of it gray
+}) {
+  const [least, most, step] = limits;
+  const button = (sign: string, v: number) => (
+    <Pressable style={[styles.stepBtn, !disabled && (v < least || v > most) && { opacity: 0.4 }]} disabled={disabled || v < least || v > most} onPress={() => onChange(v)}>
+      <Text style={styles.stepText}>{sign}</Text>
+    </Pressable>
+  );
+  return (
+    <View style={[styles.rowBlock, disabled && { opacity: 0.4 }]}>
+      <View style={{ flexDirection: 'row', alignItems: 'center' }}>
+        <View style={{ flex: 1, paddingRight: 16 }}>
+          <Text style={styles.label}>{label}</Text>
+          <Text style={styles.hint}>{hint}</Text>
+        </View>
+        <View style={{ alignItems: 'center' }}>
+          <View style={{ flexDirection: 'row', alignItems: 'center' }}>
+            {button('\u2212', value - step)}
+            <Text style={styles.stepValue}>{unit(value)}</Text>
+            {button('+', value + step)}
+          </View>
+          {picture}
+        </View>
+      </View>
+    </View>
+  );
+}
+
+const seconds = (ms: number) => `${(ms / 1000).toFixed(2)} s`;
+const TRY_DOT = 3; // small: the taps can be set to be 0.25 mm (1.6 dp) apart
+
+/** The pen tip's tap settings, and a small window to try them. */
+function TapSettings({ s, off }: { s: Settings; off: boolean }) {
+  const [taps, setTaps] = useState<Tap[]>([]); // the ones that count together so far
+  const [said, setSaid] = useState('Tap here with the pen.');
+  const [measured, setMeasured] = useState(' '); // the speed and distance, whether they counted or not
+  const down = useRef<(Tap & { far: number }) | null>(null);
+  const apart = s.tapMm * DP_PER_MM;
+  useEffect(() => {
+    setTaps([]);
+    setSaid('Tap here with the pen.');
+    setMeasured(' ');
+  }, [s.tapMs, s.tapMm]);
+
+  const tapped = (tap: Tap) => {
+    const j = taps.length > 0 ? joinTaps(taps, tap, s) : null;
+    if (!j || j.ms > 2000) {
+      setTaps([tap]);
+      setSaid('One tap');
+      setMeasured('Tap again to see the speed and distance.');
+      return;
+    }
+    if (taps.length >= 3) {
+      setTaps([tap]);
+      setSaid('One tap (a new count, after three)');
+      setMeasured(`Speed: ${seconds(j.ms)}`);
+      return;
+    }
+    // Every speed, and the farthest any two are apart.
+    const all = [...taps, tap];
+    const speeds = all.slice(1).map((t, i) => seconds(t.t - all[i].t)).join(', then ');
+    const widest = Math.max(...all.slice(1).map((t, i) => joinTaps(all.slice(0, i + 1), t, s).mm));
+    setMeasured(`Speed: ${speeds}. Distance: ${widest.toFixed(2)} mm`);
+    if (j.slow || j.far) {
+      setTaps([tap]);
+      setSaid(`${taps.length === 2 ? 'Third tap not counted' : 'Not a double tap'}: ${[j.slow && 'too slow', j.far && 'too far apart'].filter(Boolean).join(' and ')}`);
+    } else {
+      setTaps(all);
+      setSaid(all.length === 2 ? 'Double tap' : 'Triple tap');
+    }
+  };
+  const dot = (x: number, y: number, key?: number) => (
+    <View key={key} pointerEvents="none" style={[styles.tryDot, { left: x - TRY_DOT / 2, top: y - TRY_DOT / 2 }]} />
+  );
+  return (
+    <>
+      <Section title="Double and triple tap" />
+      <Stepper
+        label="Time between taps"
+        hint="The longest time from one tap to the next. Shorter: you have to tap faster, and dots in your writing are less likely to count."
+        value={s.tapMs}
+        unit={seconds}
+        limits={TAPS.ms}
+        disabled={off}
+        onChange={v => updateSettings({ tapMs: v })}
+      />
+      <Stepper
+        label="Distance between taps"
+        hint="The farthest any two of the taps can be from each other, whether there are two or three. The dots under the buttons are that far apart, at their real size."
+        value={s.tapMm}
+        unit={v => `${v.toFixed(2)} mm`}
+        limits={TAPS.mm}
+        disabled={off}
+        onChange={v => updateSettings({ tapMm: v })}
+        picture={
+          <View style={{ height: 20, width: apart, marginTop: 6 }}>
+            <View style={{ position: 'absolute', left: 0, top: 9.5, width: apart, height: 1, backgroundColor: '#999' }} />
+            {dot(0, 10)}
+            {dot(apart, 10)}
+          </View>
+        }
+      />
+      <Toggle
+        label="Auto-erase tap spots"
+        hint="Erases the small ink spots a double or triple tap leaves on the page. Dots you meant to write, like a colon, can go too if you make them that fast and that close. Note: turn this off if it interferes with other tablet functions, like undo and redo."
+        value={s.tapErase !== false}
+        disabled={off}
+        onChange={v => updateSettings({ tapErase: v })}
+        joined
+      />
+      <Toggle
+        label="Direct erase"
+        hint="Erases the spots without NOTE's selection box showing. Warning: this resets NOTE's undo function each time, so you can't undo anything from before the taps. Use at your own risk."
+        value={s.tapDirect === true}
+        disabled={off || s.tapErase === false}
+        onChange={v => updateSettings({ tapDirect: v })}
+        sub
+      />
+      <View style={[styles.rowBlock, off && { opacity: 0.4 }]} pointerEvents={off ? 'none' : 'auto'}>
+        <Text style={styles.label}>Try it</Text>
+        <Text style={styles.hint}>Tap in the box the way you would on a note. The next tap has to land inside the circle. After two taps there are two circles, and the third has to land inside both.</Text>
+        <View
+          style={styles.tryBox}
+          onStartShouldSetResponder={() => true}
+          onResponderTerminationRequest={() => false}
+          onResponderGrant={({ nativeEvent: e }) => {
+            down.current = { t: e.timestamp, x: e.locationX, y: e.locationY, far: 0 };
+          }}
+          onResponderMove={({ nativeEvent: e }) => {
+            const d = down.current;
+            if (d) d.far = Math.max(d.far, Math.hypot(e.locationX - d.x, e.locationY - d.y));
+          }}
+          onResponderRelease={({ nativeEvent: e }) => {
+            const d = down.current;
+            down.current = null;
+            if (!d) return;
+            if (e.timestamp - d.t < TAPS.longest && d.far < TAPS.still * DP_PER_MM) tapped({ t: d.t, x: d.x, y: d.y });
+            else {
+              setTaps([]);
+              setSaid('That was a line or a press, not a tap.');
+              setMeasured(' ');
+            }
+          }}
+          onResponderTerminate={() => {
+            down.current = null;
+          }}>
+          {taps.length < 3
+            ? taps.map((t, i) => (
+                <View key={`c${i}`} pointerEvents="none" style={{ position: 'absolute', left: t.x - apart, top: t.y - apart, width: 2 * apart, height: 2 * apart, borderRadius: apart, borderWidth: 1, borderColor: '#999' }} />
+              ))
+            : null}
+          {taps.map((t, i) => dot(t.x, t.y, i))}
+        </View>
+        <Text style={[styles.label, { marginTop: 10 }]}>{said}</Text>
+        <Text style={styles.label}>{measured}</Text>
+      </View>
+    </>
+  );
+}
+
+const ONE_BUTTON = 'At least 1 button must be turned on.';
+
+/** Settings > Toolbar: which buttons are on it. The last one can't be turned off (custom buttons count too). */
+function ToolbarButtons({ s }: { s: Settings }) {
+  const [error, setError] = useState(false);
+  useEffect(() => {
+    if (toolCount(s) > 1) setError(false);
+  }, [s]);
+  const hidden = s.hiddenTools ?? [];
+  const item = (label: string, on: boolean, set: (v: boolean) => void) => (
+    <Pressable
+      key={label}
+      style={{ flexDirection: 'row', alignItems: 'center', marginTop: 12, marginRight: 36 }}
+      onPress={() => {
+        const last = on && toolCount(s) <= 1;
+        setError(last);
+        if (!last) set(!on);
+      }}>
+      <Text style={[styles.label, { marginRight: 12 }]}>{label}</Text>
+      <View style={[styles.switch, on && styles.switchOn]}>
+        <Text style={[styles.switchText, on && styles.switchTextOn]}>{on ? 'On' : 'Off'}</Text>
+      </View>
+    </Pressable>
+  );
+  const tool = (t: (typeof hidden)[number], label: string) =>
+    item(label, !hidden.includes(t), v => updateSettings({ hiddenTools: v ? hidden.filter(x => x !== t) : [...hidden, t] }));
+  return (
+    <View style={styles.rowBlock}>
+      <Text style={styles.label}>Toolbar buttons</Text>
+      <Text style={styles.hint}>Turn each button on the toolbar on or off. Custom buttons have their own section below.</Text>
+      <View style={{ flexDirection: 'row', flexWrap: 'wrap' }}>
+        {tool('pen', 'Pen')}
+        {tool('lasso', 'Lasso')}
+        {tool('eraser', 'Eraser')}
+        {item('Settings', s.showSettingsButton, v => updateSettings({ showSettingsButton: v }))}
+      </View>
+      {error && toolCount(s) <= 1 ? <Text style={[styles.label, { fontWeight: 'bold', marginTop: 12 }]}>{ONE_BUTTON}</Text> : null}
+    </View>
+  );
+}
+
+/** The Quick use switch beside a pull-down. */
+function QuickUse({ on, disabled, gray, onPress }: { on: boolean; disabled: boolean; gray: boolean; onPress: () => void }) {
+  return (
+    <Pressable style={[styles.quick, gray && { opacity: 0.4 }]} disabled={disabled} onPress={onPress}>
+      <Text style={[styles.label, { marginRight: 12 }]}>Quick use</Text>
+      <View style={[styles.switch, on && styles.switchOn]}>
+        <Text style={[styles.switchText, on && styles.switchTextOn]}>{on ? 'On' : 'Off'}</Text>
+      </View>
+    </Pressable>
+  );
+}
+
 function CaptureTab({ s }: { s: Settings }) {
   const [stats, setStats] = useState('Input monitor: not read yet');
   const [log, setLog] = useState<CaptureLine[]>(captureLines());
@@ -1521,19 +2039,57 @@ function CaptureTab({ s }: { s: Settings }) {
     const t = setInterval(read, 2000);
     return () => clearInterval(t);
   }, []);
+  const experimental = experimentalOn(s, sub.key);
+  const off = !sectionOn(s, sub.key); // the whole section: gray, its choices still showing
+  const risky = CAPTURE_EVENTS.filter(c => c.risky && sub.groups.includes(c.group));
+  /** The Quick use switch beside a shortcut. Gray while the shortcut is Off (nothing to go back from). */
+  const quickUse = (id: string, rowOff: boolean) => {
+    const on = isQuick(s, id), none = rowOff || captureRule(s, id, true) === 'off';
+    return <QuickUse on={on} disabled={none} gray={none && !rowOff} onPress={() => updateSettings({ captureQuick: { ...(s.captureQuick ?? {}), [id]: !on } })} />;
+  };
+  const shortcut = (c: (typeof CAPTURE_EVENTS)[number], disabled: boolean) => {
+    const inUse = toolbarUses(s, c.id);
+    const gray = disabled || inUse;
+    const seen = (s.captureSeen ?? []).includes(c.id) ? 'seen on this device' : 'not seen yet';
+    return (
+      <Dropdown
+        key={c.id}
+        label={c.label}
+        hint={inUse ? 'In use: this gesture shows and hides the toolbar. To use it here, turn that off in the Settings tab.' : `${c.hint ? c.hint + ' ' : ''}(${seen})`}
+        options={CAPTURE_TOOLS}
+        value={captureRule(s, c.id, true)}
+        disabled={gray}
+        beside={quickUse(c.id, gray)}
+        onChange={v => updateSettings({ captureMap: { ...(s.captureMap ?? {}), [c.id]: v } })}
+      />
+    );
+  };
   return (
     <View>
       <Text style={styles.tabHint}>
-        Capture is a test bed for a future plugin. While it's on, gestures anywhere on the page switch
+        Shortcuts is a test bed for a future plugin. While it's on, gestures anywhere on the page switch
         NOTE's tool, whether the toolbar is shown or not. It uses an unofficial Android feature (an
         input monitor); the line below says whether it works on this device.
       </Text>
       <Toggle
-        label="Screen-wide capture (experimental)"
+        label="Screen-wide shortcuts (experimental)"
         hint="Watches the pen, its button and your fingers across the whole screen while a note is open, without getting in NOTE's way."
         value={!!s.captureOn}
         onChange={v => updateSettings({ captureOn: v })}
       />
+      <View style={styles.row}>
+        <View style={styles.rowText}>
+          <Text style={styles.label}>Quick use toggle</Text>
+          <Text style={styles.hint}>Turns every shortcut's Quick use switch on or off at once. You can still change each one after that.</Text>
+        </View>
+        <View style={styles.segment}>
+          {[true, false].map(on => (
+            <Pressable key={String(on)} style={styles.segBtn} onPress={() => setAllQuick(on)}>
+              <Text style={styles.segText}>{on ? 'All on' : 'All off'}</Text>
+            </Pressable>
+          ))}
+        </View>
+      </View>
       <Text style={styles.diag}>{stats}</Text>
       <View style={styles.subBar}>
         {CAPTURE_SUBS.map((t, i) => (
@@ -1554,7 +2110,7 @@ function CaptureTab({ s }: { s: Settings }) {
             value={!!s.captureReturn}
             onChange={v => updateSettings({ captureReturn: v })}
           />
-          <Section title="Capture log" />
+          <Section title="Shortcuts log" />
           {log.length === 0 ? (
             <Text style={styles.diag}>Nothing yet.</Text>
           ) : (
@@ -1566,40 +2122,63 @@ function CaptureTab({ s }: { s: Settings }) {
           )}
         </>
       ) : (
-        <>
+        <View key={`${sub.key}${off}`}>
+          <Toggle
+            label={`${sub.title} shortcuts`}
+            hint="Turns this whole section on or off. What you've set below is kept."
+            value={!off}
+            onChange={v => updateSettings({ captureOff: { ...(s.captureOff ?? {}), [sub.key]: !v } })}
+          />
           <Text style={styles.tabHint}>
-            Each input can switch to a tool. "Seen" means Capture has noticed that input on this
+            Each input can switch to a tool. "Seen" means Shortcuts has noticed that input on this
             device; "not seen yet" ones may not be detectable here. NOTE still gets every input too, so
-            pen taps leave ink and side-bar swipes still do Supernote's own action.
-            {sub.key === 'sidebar' ? ' Side-bar touches are named by a first guess: the Log shows what each one looked like.' : ''}
+            pen taps leave ink{sub.key === 'tip' ? ' (Auto-erase tap spots, below, removes it)' : ''}.
+            {sub.key === 'sidebar' ? " Swipes on the side bars are left to Supernote (undo, redo, refresh and its side menu). The Log shows what each touch looked like." : ''}
           </Text>
-          {sub.groups.map(g => (
-            <View key={g}>
-              {sub.groups.length > 1 || g !== sub.title ? <Section title={g} /> : null}
-              {CAPTURE_EVENTS.filter(c => c.group === g).map(c => {
-                const toolbarUses =
-                  (c.id === 'f3Double' && s.threeFingerToggle) || (c.id === 'f4Double' && s.fourFingerToggle);
-                const seen = (s.captureSeen ?? []).includes(c.id) ? 'seen on this device' : 'not seen yet';
-                return (
-                  <Dropdown
-                    key={c.id}
-                    label={c.label}
-                    hint={
-                      toolbarUses
-                        ? 'In use: this gesture shows and hides the toolbar (Settings tab).'
-                        : `${c.hint ? c.hint + ' ' : ''}(${seen})`
-                    }
-                    options={CAPTURE_TOOLS}
-                    value={toolbarUses ? 'off' : captureRule(s, c.id)}
-                    onChange={v => {
-                      if (!toolbarUses) updateSettings({ captureMap: { ...(s.captureMap ?? {}), [c.id]: v } });
-                    }}
-                  />
-                );
-              })}
-            </View>
-          ))}
-        </>
+          <Text style={styles.tabHint}>
+            Quick use: the tool is for one use. When you lift the pen, it goes back to the tool you had before.
+            {sub.key === 'eraser' ? ' After using the eraser end, it goes back once you take that end away from the screen.' : ''}
+          </Text>
+          {sub.groups.map(g => {
+            const list = CAPTURE_EVENTS.filter(c => c.group === g && !c.risky);
+            return list.length === 0 ? null : (
+              <View key={g}>
+                {sub.groups.length > 1 || g !== sub.title ? <Section title={g} /> : null}
+                {list.map(c => shortcut(c, off))}
+              </View>
+            );
+          })}
+          {sub.key === 'tip' ? <TapSettings s={s} off={off} /> : null}
+          {risky.length > 0 ? (
+            <>
+              <Section title="Experimental" />
+              <Toggle
+                label="Use experimental shortcuts"
+                hint="These are more likely to be triggered by accident, or to get in the way of how the tablet normally works. Use them with caution."
+                value={experimental}
+                disabled={off}
+                onChange={v => updateSettings({ captureExperimental: { ...(s.captureExperimental ?? {}), [sub.key]: v } })}
+              />
+              {risky.map((c, i) => (
+                <View key={c.id}>
+                  {sub.key === 'sidebar' && risky[i - 1]?.group !== c.group ? <Section title={c.group} /> : null}
+                  {shortcut(c, off || !experimental)}
+                  {c.id === 'eraserNear' ? (
+                    <Stepper
+                      label="Time held close"
+                      hint="How long to hold the eraser end close to the screen, without touching, before it switches. If it touches first, it just erases."
+                      value={s.eraserNearMs}
+                      unit={v => (v > 0 ? seconds(v) : 'At once')}
+                      limits={[0, 2000, 250]}
+                      disabled={off || !experimental || captureRule(s, c.id, true) === 'off'}
+                      onChange={v => updateSettings({ eraserNearMs: v })}
+                    />
+                  ) : null}
+                </View>
+              ))}
+            </>
+          ) : null}
+        </View>
       )}
       <View style={{ height: 40 }} />
     </View>
@@ -1621,8 +2200,9 @@ function MagWriteTab({ s }: { s: Settings }) {
         page, and a line you start beside it keeps going behind it. Write
         in the box with the pen; each stroke lands in the frame, shrunk by the zoom. The box moves to the
         top of the screen while the frame is in the bottom quarter, and back down when it isn't. The buttons on its bar: move the
-        box, frame up a row, left, right, new row, Pen or Eraser, pen size, zoom, height (S, M or L), and close. Pen size: a thick line means the pen is magnified like the
+        box, frame up a row, left, right, new row, Pen or Eraser, pen size, undo, redo, zoom, height (S, M or L), and close. They work with a finger or the pen; writing is always with the pen. Pen size: a thick line means the pen is magnified like the
         page; a thin line means it's the pen's real size in the box, so it comes out thinner on the page.
+        Undo and redo are for what you write and erase in the box, until you close it or turn the page. NOTE's own undo doesn't cover that.
         Open it with a custom button set to MagWrite (Settings tab), or with your fingers (below).
       </Text>
       <Toggle label="MagWrite" hint="Turns on the MagWrite custom button and the finger gestures below." value={!!s.magOn} onChange={v => updateSettings({ magOn: v })} />
@@ -1637,12 +2217,6 @@ function MagWriteTab({ s }: { s: Settings }) {
         hint="The same with two fingers. NOTE may use two-finger pinches itself."
         value={!!s.magTwo}
         onChange={v => updateSettings({ magTwo: v })}
-      />
-      <Toggle
-        label="Finger taps on the buttons"
-        hint="On: a finger works the zoom window's buttons, and drags the window by its move button, as the pen does. Fingers are ignored while the pen is at the window. Writing is always with the pen."
-        value={!!s.magFingers}
-        onChange={v => updateSettings({ magFingers: v })}
       />
       <Choice
         label="Zoom window height"
@@ -1662,11 +2236,206 @@ function MagWriteTab({ s }: { s: Settings }) {
       <Text style={styles.diag}>Writing: {magDiag.write}</Text>
       <Text style={styles.diag}>Erasers: {magDiag.erasers}</Text>
       <Text style={styles.diag}>Erasing: {magDiag.erase}</Text>
+      <Text style={styles.diag}>Undo and redo: {magDiag.undo}</Text>
       <Text style={styles.tabHint}>
-        The Eraser in the box is the one picked for the page: Spot and Region cut strokes, Stroke removes
-        them whole. The stylus button and the pen's eraser end erase as they do on the page. Handwriting
-        only, older writing too, on the current layer.
+        The Eraser button in the box removes whole strokes (Stroke Eraser). The stylus button and the pen's
+        eraser end erase as they do on the page: Spot and Region cut strokes. Handwriting only, older
+        writing too, on the current layer.
       </Text>
+    </View>
+  );
+}
+
+/** What a tap or symbol does: the pull-down, with its Quick use switch (gray unless it's a tool). */
+function QuickRuleRow({ label, rule, onChange }: { label: string; rule: QuickRule; onChange: (r: QuickRule) => void }) {
+  const tool = isTool(rule.action), on = tool && !!rule.once;
+  return (
+    <Dropdown
+      label={label}
+      options={QUICK_ACTIONS}
+      value={rule.action}
+      beside={<QuickUse on={on} disabled={!tool} gray={!tool} onPress={() => onChange({ ...rule, once: !on })} />}
+      onChange={(v: QuickAction) => onChange({ ...rule, action: v })}
+    />
+  );
+}
+
+const DRAW_BOX = 130; // dp: about 20 mm, big enough to write in comfortably
+const NO_LINES: Drawing[] = [[], [], []];
+
+/** Settings > Quick Tap: what taps and symbols in its button do (src/quicktap.ts). */
+function QuickTapTab({ s }: { s: Settings }) {
+  // The symbol being drawn: a new one (id 0), or a saved one drawn again.
+  const [draft, setDraft] = useState<{ id: number; lines: Drawing[]; rule: QuickRule; directed: boolean } | null>(null);
+  const [tried, setTried] = useState('Tap or write in the circle with the pen.');
+  const [, bump] = useState(0);
+  useEffect(() => {
+    const t = setInterval(() => bump(n => n + 1), 2000); // the last one read
+    return () => clearInterval(t);
+  }, []);
+  useEffect(() => {
+    const sub = onQuickPad(e => {
+      if (e.name === 'try') {
+        const r = readQuick({ taps: e.taps ?? 0, strokes: e.strokes }, getSettings());
+        Toolbar.quickTapDone(e.id ?? 0, r.known, 'try');
+        setTried(r.known ? `${r.what}: ${ruleWords(r.rule)}` : r.what);
+      } else {
+        const lines = JSON.parse(e.strokes) as Drawing;
+        setDraft(d => (d ? { ...d, lines: d.lines.map((l, i) => (e.name === `draw${i}` ? lines : l)) } : d));
+      }
+    });
+    return () => sub.remove();
+  }, []);
+  const symbols = s.quickSymbols;
+  const change = (id: number, patch: Partial<QuickSymbol>) => updateSettings({ quickSymbols: symbols.map(q => (q.id === id ? { ...q, ...patch } : q)) });
+
+  const all = draft ? draft.lines.every(l => l.length > 0) : false;
+  const small = draft ? draft.lines.some(l => l.length > 0 && tooSmall(l)) : false;
+  const others = symbols.filter(q => q.id !== draft?.id);
+  const alike = draft && all && !small ? tooAlike(draft.lines, others, draft.directed) : -1;
+  const mixed = !!draft && draft.directed && all && !small && !oneDirection(draft.lines);
+  let note = 'Draw the symbol once in each box.';
+  if (small) note = 'One of them is too small to read. Clear it and draw it bigger.';
+  else if (draft && all && uneven(draft.lines)) note = "One of them doesn't look like the others. Clear it and draw it again, or save it as it is.";
+  else if (mixed) note = "They weren't all drawn in the same direction. Clear the one that's different and draw it again.";
+  else if (draft && alike >= 0 && draft.directed !== !!others[alike].directed) {
+    const n = symbols.indexOf(others[alike]) + 1;
+    note = draft.directed
+      ? `Symbol ${n} looks a lot like this in any direction. Drawn in this direction, it will count as this one.`
+      : `Symbol ${n} looks a lot like this, but in one direction only. Drawn in that direction, it will count as symbol ${n}.`;
+  } else if (alike >= 0) note = `This looks a lot like symbol ${symbols.indexOf(others[alike]) + 1}. The two could get mixed up. You can still save it.`;
+  else if (all) note = 'All three look good.';
+  const save = () => {
+    if (!draft) return;
+    const samples = draft.lines.map(compact);
+    if (draft.id > 0) change(draft.id, { ...draft.rule, directed: draft.directed, samples });
+    else updateSettings({ quickSymbols: [...symbols, { ...draft.rule, directed: draft.directed, id: Math.max(0, ...symbols.map(q => q.id)) + 1, samples }] });
+    setDraft(null);
+  };
+  const button = (label: string, onPress: () => void, disabled = false) => (
+    <Pressable style={[styles.testBtn, disabled && { opacity: 0.4 }]} disabled={disabled} onPress={onPress}>
+      <Text style={styles.testBtnText}>{label}</Text>
+    </Pressable>
+  );
+  const editor = draft ? (
+    <View style={styles.rowBlock}>
+      <Text style={styles.label}>{draft.id > 0 ? `Draw symbol ${symbols.findIndex(q => q.id === draft.id) + 1} again` : 'New symbol'}</Text>
+      <Text style={styles.hint}>Draw it the same way in all three boxes, the way you'd write it on the toolbar. It can have more than one line.</Text>
+      <View style={{ flexDirection: 'row', marginTop: 10 }}>
+        {draft.lines.map((l, i) => (
+          <View key={i} style={{ marginRight: 16, alignItems: 'center' }}>
+            <View style={styles.drawBox}>
+              <QuickPad mode="draw" name={`draw${i}`} strokes={JSON.stringify(l)} style={{ width: DRAW_BOX, height: DRAW_BOX }} />
+            </View>
+            {button('Clear', () => setDraft({ ...draft, lines: draft.lines.map((x, k) => (k === i ? [] : x)) }), l.length === 0)}
+          </View>
+        ))}
+      </View>
+      <Text style={[styles.label, { marginTop: 8 }]}>{note}</Text>
+      <View style={{ marginHorizontal: -24 }}>
+        <Toggle
+          label="Match direction"
+          hint="On: each line also has to go the same way you drew it, so a swipe from left to right is a different symbol than one from right to left. Off: only the shape has to match."
+          value={draft.directed}
+          onChange={directed => setDraft({ ...draft, directed })}
+        />
+        <QuickRuleRow label="What it does" rule={draft.rule} onChange={rule => setDraft({ ...draft, rule })} />
+      </View>
+      <View style={{ flexDirection: 'row', marginTop: 10, marginLeft: -4 }}>
+        {button('Save', save, !all || small || mixed)}
+        {button('Cancel', () => setDraft(null))}
+      </View>
+    </View>
+  ) : null;
+  // The button's size on the toolbar, or on its own if it's only there (46 dp, times the size chosen).
+  const real = 46 * [0.8, 1, 1.25][s.quickAlone && !quickOnToolbar(s) ? s.quickAloneSize : s.size];
+  return (
+    <View>
+      <Text style={styles.tabHint}>
+        Quick Tap is a clear space, on the toolbar or on its own. Tap in it with the pen, or write a symbol in it,
+        and it does what you set here. Then it clears for the next one. A "?" means it wasn't sure what you wrote, so it did
+        nothing. A line can run past the edge, as long as it starts inside.
+      </Text>
+      {quickTapOn(s) ? null : (
+        <Text style={[styles.tabHint, { color: '#000', fontWeight: 'bold' }]}>
+          It isn't on yet. Turn on the standalone button below, or set one of the custom buttons to Quick Tap in the
+          Settings tab.
+        </Text>
+      )}
+      <Text style={styles.tabHint}>
+        Quick use: the tool is for one use. When you lift the pen, it goes back to the tool you had before.
+      </Text>
+      <Section title="Standalone Quick Tap" />
+      <Toggle
+        label="Standalone button"
+        hint="Quick Tap as a floating button of its own, even when the toolbar is off. It does the same as the one on the toolbar. Drag it by the pull tab with a finger or the pen. The gear opens this page."
+        value={s.quickAlone}
+        onChange={v => updateSettings({ quickAlone: v })}
+      />
+      <Choice label="Button size" options={SIZES} value={s.quickAloneSize} onChange={v => updateSettings({ quickAloneSize: v })} />
+      <Section title="Taps" />
+      {TAP_WORDS.map((w, i) => (
+        <QuickRuleRow
+          key={w}
+          label={`If ${w.toLowerCase()}`}
+          rule={s.quickTaps[i + 1] ?? { action: 'off' }}
+          onChange={r => updateSettings({ quickTaps: { ...s.quickTaps, [i + 1]: r } })}
+        />
+      ))}
+      <Stepper
+        label="Time between taps"
+        hint="The longest time from one tap to the next. A shorter time also makes single taps react sooner when more taps are set."
+        value={s.quickTapMs}
+        unit={seconds}
+        limits={QUICK_TIMES.tap}
+        onChange={v => updateSettings({ quickTapMs: v })}
+      />
+      <Section title="Symbols" />
+      {symbols.length === 0 && !draft ? <Text style={styles.tabHint}>None yet. Add one, like a P for a favorite pen.</Text> : null}
+      {symbols.map((q, i) =>
+        draft?.id === q.id ? (
+          <View key={q.id}>{editor}</View>
+        ) : (
+          <View key={q.id} style={{ flexDirection: 'row', alignItems: 'center', paddingLeft: 24, borderBottomWidth: 1, borderColor: '#bbb' }}>
+            <View style={styles.drawBox}>
+              <QuickPad mode="show" strokes={JSON.stringify(q.directed ? withArrows(q.samples[0]) : q.samples[0])} style={{ width: 84, height: 84 }} />
+            </View>
+            <View style={{ flex: 1, marginBottom: -1 }}>
+              <QuickRuleRow label={`Symbol ${i + 1}`} rule={{ action: q.action, once: q.once }} onChange={r => change(q.id, r)} />
+            </View>
+            <View style={{ marginRight: 20 }}>
+              {button('Draw again', () => setDraft({ id: q.id, lines: NO_LINES, rule: { action: q.action, once: q.once }, directed: !!q.directed }), !!draft)}
+              {button('Delete', () => updateSettings({ quickSymbols: symbols.filter(x => x.id !== q.id) }), !!draft)}
+            </View>
+          </View>
+        ),
+      )}
+      {draft?.id === 0 ? editor : null}
+      {draft ? null : (
+        <View style={[styles.testRow, { paddingHorizontal: 20 }]}>
+          {button('Add a symbol', () => setDraft({ id: 0, lines: NO_LINES, rule: { action: 'off' }, directed: false }), symbols.length >= MAX_SYMBOLS)}
+          <Text style={[styles.hint, { alignSelf: 'center', marginLeft: 8 }]}>{`${symbols.length} of ${MAX_SYMBOLS}`}</Text>
+        </View>
+      )}
+      <Stepper
+        label="Wait before reading a symbol"
+        hint="How long after you lift the pen. Longer gives you more time between the lines of one symbol; shorter reacts sooner."
+        value={s.quickPauseMs}
+        unit={seconds}
+        limits={QUICK_TIMES.pause}
+        onChange={v => updateSettings({ quickPauseMs: v })}
+      />
+      <Section title="Try it" />
+      <View style={styles.rowBlock}>
+        <Text style={styles.hint}>This circle is the same size as the button. It shows what it read and what that would do, without doing it.</Text>
+        <View style={{ flexDirection: 'row', alignItems: 'center', marginTop: 12 }}>
+          <QuickPad mode="try" name="try" style={{ width: real, height: real }} />
+          <Text style={[styles.label, { flex: 1, marginLeft: 24 }]}>{tried}</Text>
+        </View>
+      </View>
+      <Section title="Last result" />
+      <Text style={styles.diag}>{quickDiag.last}</Text>
+      <View style={{ height: 40 }} />
     </View>
   );
 }
@@ -1677,9 +2446,13 @@ function SettingsScreen({ closing }: { closing: boolean }): React.JSX.Element {
   const [visible, setVisible] = useState(isShown());
   const [uninstallNote, setUninstallNote] = useState('');
   const [hover, setHover] = useState<{ events: number; near: boolean; fast?: string } | null>(null);
-  const [tab, setTab] = useState<'settings' | 'shapes' | 'tests' | 'capture' | 'magwrite'>('settings');
+  const [tab, setTab] = useState<SettingsTab>(takeFirstTab);
   useEffect(() => {
     Toolbar.hoverStats().then(setHover, () => {});
+  }, []);
+  useEffect(() => {
+    followTab(setTab);
+    return () => followTab(null);
   }, []);
   // Tell the toolbar this screen is open, so its gear button closes it.
   useEffect(() => {
@@ -1711,6 +2484,7 @@ function SettingsScreen({ closing }: { closing: boolean }): React.JSX.Element {
               }
             };
 
+  const free = s.layout === 'free';
   return (
     <View style={styles.root}>
       <View style={styles.titleBar}>
@@ -1729,10 +2503,10 @@ function SettingsScreen({ closing }: { closing: boolean }): React.JSX.Element {
         </Pressable>
       </View>
       <View style={styles.tabBar}>
-        {(['settings', 'shapes', 'tests', 'capture', 'magwrite'] as const).map((t, i) => (
+        {(['settings', 'shapes', 'tests', 'capture', 'magwrite', 'quicktap'] as const).map((t, i) => (
           <Pressable key={t} style={[styles.tabBtn, i > 0 && styles.tabDivider, tab === t && styles.tabOn]} onPress={() => setTab(t)}>
             <Text style={[styles.tabText, tab === t && styles.tabTextOn]}>
-              {t === 'settings' ? 'Settings' : t === 'shapes' ? 'Shapes' : t === 'tests' ? 'Test menu' : t === 'capture' ? 'Capture' : 'MagWrite'}
+              {t === 'settings' ? 'Settings' : t === 'shapes' ? 'Layouts' : t === 'tests' ? 'Test menu' : t === 'capture' ? 'Shortcuts' : t === 'magwrite' ? 'MagWrite' : 'Quick Tap'}
             </Text>
           </Pressable>
         ))}
@@ -1747,9 +2521,13 @@ function SettingsScreen({ closing }: { closing: boolean }): React.JSX.Element {
         <ScrollView {...SCROLL_PROPS}>
           <MagWriteTab s={s} />
         </ScrollView>
+      ) : tab === 'quicktap' ? (
+        <ScrollView {...SCROLL_PROPS}>
+          <QuickTapTab s={s} />
+        </ScrollView>
       ) : tab === 'shapes' ? (
         <ScrollView {...SCROLL_PROPS}>
-          <ShapesTab s={s} />
+          <LayoutsTab s={s} />
         </ScrollView>
       ) : (
       <ScrollView {...SCROLL_PROPS}>
@@ -1762,6 +2540,7 @@ function SettingsScreen({ closing }: { closing: boolean }): React.JSX.Element {
             setVisible(v);
           }}
         />
+        <ToolbarButtons s={s} />
         <Choice label="Toolbar size" options={SIZES} value={s.size} onChange={v => updateSettings({ size: v })} />
         <Toggle
           label="Show toolbar at startup"
@@ -1783,11 +2562,18 @@ function SettingsScreen({ closing }: { closing: boolean }): React.JSX.Element {
         />
 
         <Section title="Moving" />
+        {free ? (
+          <Text style={styles.tabHint}>
+            The Freeform layout is in use. Its buttons are moved in Layouts, so what's gray here and
+            below has no effect with it.
+          </Text>
+        ) : null}
         <Choice
           label="Moving the toolbar"
           hint="Drag: move it with a finger right away. Long press: hold a finger on it for half a second first. Locked: it stays put. The pen never moves it."
           options={MOVE_MODES}
           value={s.moveMode}
+          disabled={free && !s.quickAlone}
           onChange={v => updateSettings({ moveMode: v })}
         />
 
@@ -1795,6 +2581,7 @@ function SettingsScreen({ closing }: { closing: boolean }): React.JSX.Element {
           label="Magnet"
           hint="Let go near an edge or corner and the toolbar snaps flush against it. Off: it stays exactly where you drop it."
           value={s.magnet}
+          disabled={free}
           onChange={v => updateSettings({ magnet: v })}
         />
 
@@ -1810,28 +2597,37 @@ function SettingsScreen({ closing }: { closing: boolean }): React.JSX.Element {
           label="Space at the top"
           hint="Keeps a small space between the toolbar and the top edge of the screen. This makes a drag on the toolbar less likely to open Supernote's pull-down menu, but it can still occur if swiping from too close to the edge."
           value={s.topGap}
+          disabled={free}
           onChange={v => updateSettings({ topGap: v })}
         />
         <Toggle
           label="Pull tab at the top"
           hint="While the toolbar sits at the top, a small tab with a four-way arrow hangs under it. The tab goes away once the toolbar is moved down, unless Pull tab below is on. This is mostly a visual reminder of where to drag the toolbar from the top. The only differences: with Long press moving, dragging the tab skips the hold, and the tab is the only place the pen can drag the toolbar from."
           value={s.dragTab || !!s.pullTab}
-          disabled={!!s.pullTab}
+          disabled={free || !!s.pullTab}
           onChange={v => updateSettings({ dragTab: v })}
         />
         <Toggle
           label="Pull tab"
           hint="(Wait! I actually like the pull tab! Please have it always showing.)"
           value={!!s.pullTab}
+          disabled={free}
           onChange={v => updateSettings({ pullTab: v })}
         />
 
         <Section title="Settings screen" />
         <Toggle
-          label="Show Settings button"
-          hint="Turns the Settings button on the toolbar on or off."
-          value={s.showSettingsButton}
-          onChange={v => updateSettings({ showSettingsButton: v })}
+          label="Double tap pull tab for Settings"
+          hint={
+            free
+              ? 'The Freeform layout has no pull tab.'
+              : s.dragTab || s.pullTab
+              ? `Double tap the toolbar's pull tab with a finger or the pen to open this screen, or to close it again.${s.pullTab ? '' : ' With only Pull tab at the top on, the tab shows while the toolbar is at the top.'}`
+              : 'Turn on Pull tab or Pull tab at the top first.'
+          }
+          value={s.tabForSettings}
+          disabled={free || (!s.dragTab && !s.pullTab)}
+          onChange={v => updateSettings({ tabForSettings: v })}
         />
         <Toggle
           label="Hold 2 seconds to open Settings"
@@ -1841,7 +2637,7 @@ function SettingsScreen({ closing }: { closing: boolean }): React.JSX.Element {
         />
         <Toggle
           label="Hide toolbar while Settings is open"
-          hint="The toolbar will stay visible over the Settings screen unless it's hidden. Having the toolbar visible can help with seeing changes made to the toolbar while still in Settings, without having to open and close Settings. The Settings page can be quickly toggled on and off with the Gear icon."
+          hint="The toolbar will stay visible over the Settings screen unless it's hidden. Having the toolbar visible can help with seeing changes made to the toolbar while still in Settings, without having to open and close Settings. The Settings page can be quickly toggled on and off with the Gear icon. This also counts for the standalone Quick Tap button."
           value={s.hideDuringSettings}
           onChange={v => updateSettings({ hideDuringSettings: v })}
         />
@@ -1904,7 +2700,7 @@ function SettingsScreen({ closing }: { closing: boolean }): React.JSX.Element {
         </Text>
         <Text style={styles.diag}>Fast screen mode while dragging: {hover?.fast ?? 'not read yet'}</Text>
         <Text style={styles.footer}>
-          Test build 0.5.47. Uses unofficial Supernote system calls; a firmware update may break them.
+          Test build 0.5.58. Uses unofficial Supernote system calls; a firmware update may break them.
         </Text>
       </ScrollView>
       )}
@@ -1938,6 +2734,7 @@ const styles = StyleSheet.create({
   rowText: { flex: 1, paddingRight: 16 },
   label: { fontSize: 21, color: '#000' },
   hint: { fontSize: 16, color: '#444', marginTop: 4 },
+  subRow: { flex: 1, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginLeft: 12, paddingLeft: 20, borderLeftWidth: 2, borderColor: '#000' },
   switch: { borderWidth: 1.5, borderColor: '#000', borderRadius: 18, width: 76, paddingVertical: 6, alignItems: 'center' },
   switchOn: { backgroundColor: '#000' },
   switchText: { fontSize: 18, color: '#000' },
@@ -1953,6 +2750,12 @@ const styles = StyleSheet.create({
   tabOn: { backgroundColor: '#000' },
   tabText: { fontSize: 20, color: '#000' },
   tabTextOn: { color: '#fff', fontWeight: 'bold' },
+  stepBtn: { borderWidth: 1.5, borderColor: '#000', borderRadius: 8, width: 56, height: 48, alignItems: 'center', justifyContent: 'center' },
+  stepText: { fontSize: 24, color: '#000' },
+  stepValue: { fontSize: 20, color: '#000', width: 104, textAlign: 'center' },
+  tryBox: { height: 170, maxWidth: 420, borderWidth: 1.5, borderColor: '#000', borderRadius: 8, marginTop: 10, overflow: 'hidden' },
+  tryDot: { position: 'absolute', width: TRY_DOT, height: TRY_DOT, borderRadius: TRY_DOT / 2, backgroundColor: '#000' },
+  drawBox: { borderWidth: 1.5, borderColor: '#000', borderRadius: 8, overflow: 'hidden' },
   tabHint: { fontSize: 16, color: '#444', paddingHorizontal: 24, paddingTop: 16 },
   testRow: { flexDirection: 'row', flexWrap: 'wrap', paddingHorizontal: 12, paddingTop: 8 },
   testBtn: { borderWidth: 1.5, borderColor: '#000', borderRadius: 8, paddingHorizontal: 14, paddingVertical: 8, margin: 4 },
@@ -1997,6 +2800,7 @@ const styles = StyleSheet.create({
   segText: { fontSize: 18, color: '#000' },
   segTextOn: { color: '#fff' },
   dropBox: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', borderWidth: 1.5, borderColor: '#000', borderRadius: 8, paddingHorizontal: 16, paddingVertical: 10, marginTop: 10, maxWidth: 420 },
+  quick: { flexDirection: 'row', alignItems: 'center', marginTop: 10, marginLeft: 24 },
   dropList: { borderWidth: 1.5, borderColor: '#000', borderRadius: 8, marginTop: 4, maxWidth: 420, overflow: 'hidden' },
   dropItem: { paddingHorizontal: 16, paddingVertical: 12 },
   dropItemLine: { borderTopWidth: 1, borderColor: '#999' },

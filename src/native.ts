@@ -5,8 +5,10 @@ interface NativeToolbar {
   configure(cfg: {
     size: number;
     showSettings: boolean;
+    tools: string; // which of pen, lasso and eraser are on the toolbar, with commas between them
     moveMode: number; // 0 drag, 1 long press, 2 locked
     holdSettings: boolean; // a 3 s finger hold opens Settings
+    tabSettings: boolean; // a double tap on the pull tab opens or closes Settings
     shapeMode: number; // Automatic shape changes: 1 when released, 2 while dragging
     fixedShape: number; // a shape chosen in Settings (family * 4 + turn), or -1 for Automatic
     autoAlt: boolean; // Automatic uses the alternate shapes
@@ -19,6 +21,7 @@ interface NativeToolbar {
     shape: number; // the saved Automatic shape (family * 4 + turn), with x/y
     customs: string; // JSON list of the custom buttons turned on (see ToolbarView.setCustoms)
     userDesign: string; // JSON: the user's own shapes (see ToolbarView.setUserDesign)
+    free: string; // JSON: the Freeform layout (see FreeToolbar.configure), or '' when it's not in use
     penLabel: string;
     penType: number;
     penColor: number;
@@ -54,7 +57,19 @@ interface NativeToolbar {
   sendToGitHub(token: string, report: string, recordingPath: string): Promise<string>;
   /** Capture: start/stop the screen-wide input monitor; waitForDouble delays single clicks. */
   captureConfig(on: boolean, enabled: string): void;
+  /** Quick use: report the next stroke on the page once it's finished (gesture "used"). */
+  captureQuick(on: boolean): void;
+  /** Pen tip taps count together within this time (ms, touch to touch) and distance (screen pixels, between any two). */
+  captureTaps(gapMs: number, nearPx: number, eraserMs: number): void;
+  /** Pen strokes made since the count was `before`; -1: not known, -2: the pen has touched again since the taps. */
+  captureMarks(before: number): Promise<number>;
   captureStats(): Promise<string>;
+  /** Quick Tap: watch: a use of the page's tool has to be told (Quick use); times in ms; the most taps that do something. */
+  quickTapConfig(watch: boolean, tapMs: number, pauseMs: number, topTaps: number): void;
+  /** Clears what Quick Tap read, or shows "?" first if it isn't known. try: the circle in Settings. */
+  quickTapDone(id: number, known: boolean, where: QuickPlace | 'try'): void;
+  /** Quick Tap's own button. x, y: the middle of its big circle on the screen, or -1 for the usual place. */
+  quickBubble(on: boolean, size: number, moveMode: number, x: number, y: number): void;
   deviceInfo(): Promise<{ model: string; board: string; density: number; width: number; height: number }>;
   /** Back: a full-screen picture of the page being opened, until previewHide (or 5 s). */
   previewShow(path: string): Promise<true | string>;
@@ -71,7 +86,6 @@ interface NativeToolbar {
   prepareTiming(): Promise<string>;
   setPrepareJpeg(ok: boolean): void;
   injectDoubleTap(x: number, y: number): Promise<string>;
-  fillImage(src: string, maxW: number, maxH: number, step: number, cleanup: boolean, maxStrokes: number, maxPoints: number): Promise<string>;
   pdfPageCount(path: string): Promise<number>;
   renderPdfPage(path: string, page: number, dst: string, maxW: number, maxH: number): Promise<string>;
   readTextFile(path: string): Promise<string>;
@@ -82,7 +96,8 @@ interface NativeToolbar {
   /** The clipboard's text ("" when empty). */
   readClipboard(): Promise<string>;
   /** Insert's page chooser (events: onPickerEvent). */
-  pickerOpen(title: string, count: number, start: number, isNote: boolean): void;
+  /** inkToo: offer Insert as handwriting beside Insert as picture. */
+  pickerOpen(title: string, count: number, start: number, inkToo: boolean): void;
   pickerSetPicture(page: number, path: string): void;
   pickerClose(): void;
   // MagWrite (src/magwrite.ts): the frame on the page and the box that magnifies it.
@@ -99,16 +114,28 @@ interface NativeToolbar {
   magGestureConfig(on: boolean, two: boolean, three: boolean): void;
   /** Its height (0 small, 1 medium, 2 large) or zoom was changed while it's open. */
   magConfigure(height: number, zoom: number): void;
-  /** Whether a finger can use the buttons on MagWrite's box. */
-  magSetFingers(on: boolean): void;
   /** Which eraser (0 spot, 1 stroke, 2 region) its Eraser, the stylus button and the eraser end are. */
   magSetErasers(main: number, button: number, end: number): void;
-  /** A picture of the whole page; strokes numbered up to upTo (since the box opened) are in it. */
-  magSetPage(path: string, upTo: number): void;
+  /** What the pen's tip does on the page: 0 writes, 10 / 11 / 12 erases (spot, stroke, region), -1 neither. */
+  magSetPageTool(tool: number): void;
+  /** A picture of the whole page; strokes numbered up to upTo (since the box opened) are in it, and what was written on the page before asOf. */
+  magSetPage(path: string, upTo: number, asOf: number): void;
+  /** The real shape of a line in the box: parts [x, y, x, y, …] in screen pixels (id: the stroke's number; below 0: written on the page). */
+  magOutline(id: number, parts: number[][]): void;
+  /** Strokes made on the page itself that the box followed (for the report). */
+  magPagePen(): Promise<string>;
   magNewPage(upTo: number): void;
   magMessage(m: string): void;
   /** Erased strokes, each [width, x, y, x, y, …] in screen pixels, painted out of the box. */
   magErased(strokes: number[][]): void;
+  /** Whether the box's Undo and Redo have something to do (gray if not). */
+  magSetSteps(undo: boolean, redo: boolean): void;
+  /** Undo took these off the page, each [id, width, x, y, …]: the box's line with that number goes; one it doesn't have is painted out. */
+  magTakeBack(strokes: number[][]): void;
+  /** Undo put these on the page again: their line (screen pixels), and their real shape if there are parts (as in magOutline). */
+  magShow(strokes: { id: number; width: number; color: number; marker: boolean; points: number[]; parts: number[][] }[]): void;
+  /** A short message in the box, for a few seconds. */
+  magNotice(m: string): void;
 }
 
 export const Toolbar: NativeToolbar = NativeModules.FloatingToolbar;
@@ -117,6 +144,25 @@ export const emitter = new NativeEventEmitter(NativeModules.FloatingToolbar);
 
 /** The Test menu's pad (android/.../TestPadView.java). */
 export const TestPad = requireNativeComponent<{ style?: ViewStyle }>('FTTestPad');
+
+/**
+ * A box to draw a symbol in (draw), a saved one's picture (show), or Quick Tap's button to try (try), at
+ * the real size if it's given that (android/.../QuickPadView.java). strokes: JSON, for draw and show.
+ */
+export const QuickPad = requireNativeComponent<{ mode: 'draw' | 'show' | 'try'; name?: string; strokes?: string; style?: ViewStyle }>('FTQuickPad');
+
+/** Where Quick Tap was used: its button on the toolbar, or the one on its own. */
+export type QuickPlace = 'toolbar' | 'alone';
+
+/** What was drawn in a QuickPad so far, or what the one to try has read (with id and taps, as in onQuickTap). */
+export function onQuickPad(cb: (e: { name: string; strokes: string; id?: number; taps?: number }) => void) {
+  return DeviceEventEmitter.addListener('ftQuickPad', cb);
+}
+
+/** Quick Tap's button has read a number of taps, or a symbol (taps 0): JSON lines in hundredths of a millimeter. */
+export function onQuickTap(cb: (e: { id: number; taps: number; strokes: string; where?: QuickPlace }) => void) {
+  return emitter.addListener('ftQuickTap', cb);
+}
 
 export interface TestLine {
   t: number;
@@ -131,8 +177,8 @@ export function onPickerEvent(cb: (e: { kind: 'page' | 'pick' | 'pickInk' | 'can
   return emitter.addListener('pkEvent', cb);
 }
 
-/** Capture: a screen-wide gesture (arriveHeld, click, doubleClick, fingerTriple, away). */
-export function onCapture(cb: (e: { gesture: string; words: string }) => void) {
+/** Capture: a screen-wide gesture (btnClick1, penDouble, fTap3, away; src/capture.ts lists them). */
+export function onCapture(cb: (e: { gesture: string; words: string; taps?: string }) => void) {
   return emitter.addListener('ftCapture', cb);
 }
 
@@ -141,7 +187,7 @@ export function onTestEvent(cb: (e: { status?: string; lines?: TestLine[] }) => 
   return DeviceEventEmitter.addListener('ftTest', cb);
 }
 
-export type ButtonId = 'pen' | 'lasso' | 'eraser' | 'settings' | 'settingsHold' | 'custom1' | 'custom2' | 'custom3';
+export type ButtonId = 'pen' | 'lasso' | 'eraser' | 'settings' | 'settingsHold' | 'quickSettings' | 'custom1' | 'custom2' | 'custom3';
 
 export function onTap(cb: (button: ButtonId) => void) {
   return emitter.addListener('ftTap', (e: { button: ButtonId }) => cb(e.button));
@@ -149,6 +195,16 @@ export function onTap(cb: (button: ButtonId) => void) {
 
 export function onMoved(cb: (x: number, y: number, shape: number) => void) {
   return emitter.addListener('ftMoved', (e: { x: number; y: number; shape?: number }) => cb(e.x, e.y, e.shape ?? 0));
+}
+
+/** Freeform: a button (P, L, E, S, 1, 2 or 3) was dragged on the note. Its middle, and the screen's size as it's held. */
+export function onFreeMoved(cb: (e: { button: string; x: number; y: number; w: number; h: number }) => void) {
+  return emitter.addListener('ftFreeMoved', cb);
+}
+
+/** Quick Tap's own button was dragged: the middle of its big circle now. */
+export function onBubbleMoved(cb: (x: number, y: number) => void) {
+  return emitter.addListener('ftBubbleMoved', (e: { x: number; y: number }) => cb(e.x, e.y));
 }
 
 export function onOption(cb: (id: string) => void) {
@@ -164,7 +220,7 @@ export function onVisible(cb: (e: { visible: boolean; pkg: string; activity: str
 }
 
 export interface HostToolEvent {
-  kind: 'pen' | 'eraser' | 'lasso' | 'gesture' | 'noteEraser' | 'penEnd' | 'penEraser'; // the last three: see HostLog.java; gesture: NOTE's two-finger hold, type 1 start / 0 end
+  kind: 'pen' | 'eraser' | 'lasso' | 'gesture' | 'penEnd' | 'penEraser'; // the last two: see HostLog.java; gesture: NOTE's two-finger hold, type 1 start / 0 end
   type?: number;
   size?: number;
   color?: number;

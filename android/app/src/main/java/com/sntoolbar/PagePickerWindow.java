@@ -16,12 +16,12 @@ import android.view.View;
 import android.view.WindowManager;
 
 /**
- * Insert's page chooser (a PDF or a note): a full-screen panel with a preview of one page.
+ * Insert's page chooser (a PDF, a note, or just a picture): a full-screen panel with a preview of one page.
  * - Swipe the preview left / right (finger or pen) for the next / previous page; − and + too.
  * - A scroll bar along the bottom: drag it to any page (the number follows; the picture is made
  *   when you let go).
  * - Go to page: a number keypad of its own (the window can't bring up the system keyboard).
- * - Insert, or for a note: Insert as picture / Insert as handwriting. Cancel.
+ * - Insert (as a picture), or for a note: Insert as picture / Insert as handwriting. Cancel.
  * The pictures come from JS (it asks for a page, JS makes its picture and sends the path back).
  */
 @SuppressLint("ViewConstructor")
@@ -42,7 +42,7 @@ final class PagePickerWindow extends View {
     private boolean attached = false;
     private String title = "";
     private int page = 0, count = 1;
-    private boolean isNote = false;
+    private boolean inkToo = false;
     private Bitmap picture;
     private boolean loading = true;
     private final Paint text = new Paint(Paint.ANTI_ALIAS_FLAG), line = new Paint(Paint.ANTI_ALIAS_FLAG),
@@ -79,10 +79,10 @@ final class PagePickerWindow extends View {
         return attached;
     }
 
-    void open(String title, int count, int startPage, boolean isNote) {
+    void open(String title, int count, int startPage, boolean inkToo) {
         this.title = title;
         this.count = Math.max(1, count);
-        this.isNote = isNote;
+        this.inkToo = inkToo;
         this.page = Math.max(0, Math.min(this.count - 1, startPage));
         keypad = false;
         typed = "";
@@ -140,7 +140,7 @@ final class PagePickerWindow extends View {
 
     private String[] labels() {
         String pg = "Page " + (page + 1) + " of " + count;
-        return isNote
+        return inkToo
                 ? new String[]{"\u2212", pg, "+", "Go to page", "Insert as\npicture", "Insert as\nhandwriting", "Cancel"}
                 : new String[]{"\u2212", pg, "+", "Go to page", "Insert", "Cancel"};
     }
@@ -157,7 +157,7 @@ final class PagePickerWindow extends View {
     }
 
     private RectF previewArea() {
-        float top = 60 * dp, bottom = getHeight() - barH() - sliderH() - (isNote ? 30 * dp : 8 * dp);
+        float top = 60 * dp, bottom = getHeight() - barH() - sliderH() - (inkToo ? 30 * dp : 8 * dp);
         return new RectF(24 * dp, top, getWidth() - 24 * dp, bottom);
     }
 
@@ -214,7 +214,7 @@ final class PagePickerWindow extends View {
         } else {
             c.drawText(loading ? "Loading page " + (page + 1) + "…" : "This page couldn't be shown.", w / 2, area.centerY(), text);
         }
-        if (isNote) {
+        if (inkToo) {
             text.setTextSize(14 * dp);
             c.drawText("As handwriting: the page's items are copied, editable, without its background. NOTE's undo can't remove them.",
                     w / 2, area.bottom + 22 * dp, text);
@@ -232,7 +232,7 @@ final class PagePickerWindow extends View {
             RectF r = cell(i, labels.length);
             text.setTextSize((i == 0 || i == 2 ? 30 : 16) * dp);
             drawCentered(c, labels[i], r.centerX(), r.centerY());
-            boolean insert = isNote ? (i == 4 || i == 5) : i == 4;
+            boolean insert = inkToo ? (i == 4 || i == 5) : i == 4;
             if (insert || i == 3) c.drawRoundRect(new RectF(r.left + 8 * dp, r.top + 8 * dp, r.right - 8 * dp, r.bottom - 8 * dp), 10 * dp, 10 * dp, line);
         }
         if (keypad) drawKeypad(c);
@@ -267,6 +267,7 @@ final class PagePickerWindow extends View {
     @SuppressLint("ClickableViewAccessibility")
     @Override
     public boolean onTouchEvent(MotionEvent ev) {
+        OwnTouches.note(ev);
         if (ev.getToolType(0) == MotionEvent.TOOL_TYPE_ERASER) return true;
         int a = ev.getActionMasked();
         float x = ev.getX(), y = ev.getY();
@@ -332,7 +333,7 @@ final class PagePickerWindow extends View {
             keypad = true;
             typed = "";
             invalidate();
-        } else if (isNote) {
+        } else if (inkToo) {
             if (i == 4) listener.onPick(page, false);
             else if (i == 5) listener.onPick(page, true);
             else if (i == 6) listener.onCancel();

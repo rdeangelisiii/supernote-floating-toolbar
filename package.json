@@ -1,6 +1,6 @@
 {
   "name": "FloatingToolbar",
-  "version": "0.5.47",
+  "version": "0.5.58",
   "description": "A floating Pen / Lasso / Eraser / Settings toolbar for Supernote notes.",
   "private": true,
   "scripts": {

@@ -1,5 +1,5 @@
 // What the toolbar buttons do. Runs in the plugin's background JS runtime.
-import { eraserPicked, magPageChanged, magPageCheck, magPageTouch, toggleMagWrite } from './magwrite';
+import { setPageTool, magPageChanged, magPageCheck, magPageTouch, toggleMagWrite } from './magwrite';
 import { dropInsert } from './insertscreen';
 import { freeElements } from './elements';
 import { pagePicture, pictureFolders, pluginFolder, templatePicture } from './pictures';
@@ -8,16 +8,19 @@ import { checkShapes, prepareForInsert, undoPrepare } from './reinsert';
 import { saveAndSettle, waitForNote } from './notewait';
 import { cleanUpTextBox, insertTextBox, textBoxDiag, textBoxPending } from './textbox';
 import { describe, moveOnto, offPageDiag, scanOffPage, shrinkable, shrinkOnto, slideAllOnto, type OffPageItem, type OffPageScan } from './offpage';
+import { eraseTapSpots } from './tapspots';
 import { layerDiag, otherLayersHint } from './layers';
 import { PluginCommAPI, PluginFileAPI, PluginManager, PluginNoteAPI } from 'sn-plugin-lib';
 import {
   Toolbar,
   onHostTool,
   onMenuClosed,
+  onFreeMoved,
   onMoved,
   onOption,
   onTap,
   onVisible,
+  onBubbleMoved,
   showMenu,
   type ButtonId,
   type MenuEntry,
@@ -44,14 +47,19 @@ import {
   isKnownPen,
   type Tool,
 } from './pens';
+import { dropFree } from './freeform';
 import {
   getSettings,
   loadSettings,
   MAX_FAVORITES,
   shapeNumber,
+  toolsOn,
   subscribeSettings,
   updateSettings,
   userLayoutOf,
+  activeIds,
+  freeLayoutOf,
+  type CustomAction,
   type CustomButton,
   type PenState,
   type Settings,
@@ -88,10 +96,37 @@ export function setSettingsOpen(open: boolean) {
 /** Show the toolbar if the user turned it on, unless Settings is open and set to hide it. */
 let appliedVisible: boolean | null = null;
 function applyVisibility() {
+  applyBubble();
   const want = shown && !(settingsOpen && getSettings().hideDuringSettings);
   if (want === appliedVisible) return; // settings change often (pen tracking, position)
   appliedVisible = want;
   Toolbar.setEnabled(want);
+}
+
+/** The same for Quick Tap's own button: on when its setting is, whether the toolbar is or not. */
+let appliedBubble = '';
+function applyBubble() {
+  const s = getSettings();
+  const on = s.quickAlone && !(settingsOpen && s.hideDuringSettings);
+  const key = on ? [s.quickAloneSize, s.moveMode, s.quickAloneX, s.quickAloneY].join() : '';
+  if (key === appliedBubble) return;
+  appliedBubble = key;
+  Toolbar.quickBubble(on, s.quickAloneSize, moveNumber(s), s.quickAloneX, s.quickAloneY);
+}
+const moveNumber = (s: Settings) => (s.moveMode === 'longPress' ? 1 : s.moveMode === 'locked' ? 2 : 0);
+
+/** The tab Settings opens on: Quick Tap from that button's gear, else the first. */
+export type SettingsTab = 'settings' | 'shapes' | 'tests' | 'capture' | 'magwrite' | 'quicktap';
+let firstTab: SettingsTab = 'settings';
+export function takeFirstTab(): SettingsTab {
+  const t = firstTab;
+  firstTab = 'settings';
+  return t;
+}
+let showTab: ((t: SettingsTab) => void) | null = null;
+/** Settings, while it's there: called with the tab to go to. */
+export function followTab(cb: ((t: SettingsTab) => void) | null) {
+  showTab = cb;
 }
 /** Screen size in pixels, used as the page size when the page can't be read. */
 const screen = { width: 0, height: 0 };
@@ -109,12 +144,14 @@ function pushConfig(s: Settings = getSettings()) {
   Toolbar.configure({
     size: s.size,
     showSettings: s.showSettingsButton,
-    moveMode: s.moveMode === 'longPress' ? 1 : s.moveMode === 'locked' ? 2 : 0,
+    tools: toolsOn(s).join(),
+    moveMode: moveNumber(s),
     holdSettings: s.holdForSettings,
+    tabSettings: !!s.tabForSettings,
     shapeMode: s.shapeMode === 'live' ? 2 : 1,
-    fixedShape: s.shapeChoice === 'auto' ? -1 : shapeNumber(s.shapeChoice, s.shapeTurn),
+    fixedShape: s.layout === 'user' ? shapeNumber('user', s.userTurn) : s.shapeChoice === 'auto' ? -1 : shapeNumber(s.shapeChoice, s.shapeTurn),
     autoAlt: s.autoAlt,
-    autoRotate: !!s.autoRotate && s.shapeChoice !== 'auto' && s.shapeChoice !== 'user',
+    autoRotate: !!s.autoRotate && s.layout === 'shapes' && s.shapeChoice !== 'auto',
     autoTurn: s.autoTurn ?? 0,
     magnet: s.magnet,
     topGap: s.topGap,
@@ -123,6 +160,7 @@ function pushConfig(s: Settings = getSettings()) {
     shape: s.shape,
     customs: customsForToolbar(s),
     userDesign: JSON.stringify(userLayoutOf(s)),
+    free: s.layout === 'free' ? JSON.stringify({ move: s.freeMove, tall: freeLayoutOf(s).at, wide: freeLayoutOf(s, s.freeLayout, true).at }) : '',
     penLabel: sizeLabel(p.type, p.width),
     penType: p.type,
     penColor: p.color,
@@ -210,13 +248,11 @@ function onNoteGesture(start: boolean) {
   gestureEndedAt = now;
 }
 
-/** NOTE sent a tool (from the system log): follow it, unless it is only NOTE refreshing. */
-/** NOTE's own erasers, for MagWrite: the one picked in its toolbar, and what the stylus erases with. */
+/** What the stylus erases with in NOTE, for MagWrite: with its eraser end, and with its button held. */
 function onNoteEraser(e: { kind: string; type?: number; size?: number }) {
-  if (e.kind === 'noteEraser' || e.kind === 'penEnd') {
-    const mode = e.type === 2 ? 'region' : e.type === 1 ? 'stroke' : 'spot';
-    if (e.kind === 'noteEraser') eraserPicked(mode);
-    else if (getSettings().stylusEnd !== mode) updateSettings({ stylusEnd: mode });
+  if (e.kind === 'penEnd') {
+    const mode = e.type === 1 ? 'stroke' : 'spot';
+    if (getSettings().stylusEnd !== mode) updateSettings({ stylusEnd: mode });
     return;
   }
   // A stroke just made on the page with the eraser end or the button held: go by what NOTE used.
@@ -226,8 +262,9 @@ function onNoteEraser(e: { kind: string; type?: number; size?: number }) {
   if (getSettings()[key] !== mode) updateSettings({ [key]: mode });
 }
 
-function onNoteTool(e: { kind: Tool | 'gesture' | 'noteEraser' | 'penEnd' | 'penEraser'; type?: number; size?: number; color?: number; line: string }) {
-  if (e.kind === 'noteEraser' || e.kind === 'penEnd' || e.kind === 'penEraser') {
+/** NOTE sent a tool (from the system log): follow it, unless it is only NOTE refreshing. */
+function onNoteTool(e: { kind: Tool | 'gesture' | 'penEnd' | 'penEraser'; type?: number; size?: number; color?: number; line: string }) {
+  if (e.kind === 'penEnd' || e.kind === 'penEraser') {
     onNoteEraser(e);
     return;
   }
@@ -262,6 +299,9 @@ function onNoteTool(e: { kind: Tool | 'gesture' | 'noteEraser' | 'penEnd' | 'pen
     return;
   }
   toolbarToolInUse = false; // the user picked a tool in NOTE: NOTE's tool is the one in use now
+  toolPicked();
+  eraserNow = e.type === 0 ? 'spot' : e.type === 1 ? 'stroke' : e.type === 2 ? 'region' : null;
+  setPageTool(e.kind === 'pen' ? 0 : e.kind === 'eraser' && typeof e.type === 'number' && e.type >= 0 && e.type <= 2 ? 10 + e.type : -1);
   if (e.kind === 'pen') {
     if (typeof e.type === 'number' && isKnownPen(e.type)) {
       const width = typeof e.size === 'number' ? widthFromLog(e.type, e.size) : pen().width;
@@ -297,22 +337,38 @@ async function readHostPen(): Promise<void> {
   }
 }
 
+let toolPicks = 0; // counts the tools chosen, here and in NOTE
+let onPick: (() => void) | null = null;
+function toolPicked() {
+  toolPicks++;
+  onPick?.();
+}
+/** Told at once when a tool is chosen (src/capture.ts: what a Quick use shortcut still waited for is dropped). */
+export function watchPicks(cb: () => void) {
+  onPick = cb;
+}
+let eraserNow: 'spot' | 'stroke' | 'region' | null = null; // which eraser is in use, when it's an eraser
+
 async function selectTool(tool: ToolId): Promise<void> {
+  if (!restoring) toolPicked();
   const t = tool === 'pen' ? pen() : tool === 'lasso' ? LASSO : tool === 'eraser' ? eraserPen() : customTool(tool);
   if (!t) return;
   const ok = await Toolbar.setPen(t.type, t.width, t.color);
   log('select', tool, ok);
   if (ok) {
-    // MagWrite's eraser is the one picked last: the eraser panel's, or a custom button's own.
-    const c = tool.startsWith('custom') ? customOf(tool as CustomId) : null;
-    if (tool === 'eraser') eraserPicked(null);
-    else if (c?.action === 'eraser') eraserPicked(c.eraser);
+    tellPageTool(t);
     setActive(tool);
     toolbarToolInUse = true;
   }
 }
 
 /** The pen-service values of the eraser chosen in the eraser panel. */
+/** Tell MagWrite what the pen does on the page now, so its box can show it at once. */
+function tellPageTool(t: { type: number }) {
+  eraserNow = t === ERASER ? 'spot' : t === STROKE_ERASER ? 'stroke' : t === REGION_ERASER ? 'region' : null;
+  setPageTool(t === ERASER ? 10 : t === STROKE_ERASER ? 11 : t === REGION_ERASER ? 12 : t === LASSO ? -1 : 0);
+}
+
 function eraserPen() {
   return eraserFor(getSettings().eraserMode);
 }
@@ -362,6 +418,7 @@ function customsForToolbar(s: Settings): string {
     if (c.action === 'insertPage') return [{ ...base, icon: 'insert' }];
     if (c.action === 'insert') return [{ ...base, icon: 'tray' }];
     if (c.action === 'magwrite') return [{ ...base, icon: 'magnify' }];
+    if (c.action === 'quickTap') return [{ ...base, icon: 'quicktap' }];
     return [{ ...base, icon: 'text', text: symbols[c.action] ?? '?' }];
   });
   return JSON.stringify(list);
@@ -385,7 +442,13 @@ async function onCustom(id: CustomId): Promise<void> {
     await selectTool(id);
     return;
   }
-  if (c.action === 'magwrite') {
+  if (c.action === 'quickTap') return; // the pen's taps and symbols come by onQuickTap; a finger's do nothing
+  await runAction(c.action);
+}
+
+/** A custom button's action that isn't a tool. */
+async function runAction(action: Exclude<CustomAction, 'eraser' | 'favorite' | 'quickTap'>): Promise<void> {
+  if (action === 'magwrite') {
     if (!getSettings().magOn) {
       showNote('MagWrite is off. Turn it on in Settings > MagWrite.');
       return;
@@ -394,7 +457,7 @@ async function onCustom(id: CustomId): Promise<void> {
     if (why) showNote(why);
     return;
   }
-  if (c.action === 'insert') {
+  if (action === 'insert') {
     closeMenu();
     let why: string | null;
     try {
@@ -407,7 +470,7 @@ async function onCustom(id: CustomId): Promise<void> {
     if (why) showNote(`Insert didn't work: ${why}`);
     return;
   }
-  if (c.action === 'textBox') {
+  if (action === 'textBox') {
     closeMenu();
     const cur = await currentPage();
     if (!cur) {
@@ -425,11 +488,13 @@ async function onCustom(id: CustomId): Promise<void> {
     else if (textBoxDiag.hint) showNote(textBoxDiag.hint);
     return;
   }
-  if (c.action === 'rotate') {
+  if (action === 'rotate') {
     // Fixed shape: a quarter turn clockwise. Automatic: in the middle a quarter turn; along an edge
     // it jumps to the opposite edge, in a corner to the other corner on the same edge (native).
     const s = getSettings();
-    if (s.shapeChoice === 'auto') {
+    if (s.layout === 'free') showNote('Rotate toolbar does nothing with the Freeform layout.');
+    else if (s.layout === 'user') updateSettings({ userTurn: (s.userTurn + 1) % 4 });
+    else if (s.shapeChoice === 'auto') {
       const r = await Toolbar.autoRotate();
       if (r === 'middle') updateSettings({ autoTurn: ((s.autoTurn ?? 0) + 1) % 4 });
     } else updateSettings({ shapeTurn: (s.shapeTurn + 1) % 4 });
@@ -437,12 +502,28 @@ async function onCustom(id: CustomId): Promise<void> {
   }
   let why: string | null;
   try {
-    why = await runPageAction(c.action);
+    why = await runPageAction(action);
   } catch (e) {
     why = String(e instanceof Error ? e.message : e);
   }
-  actionDiag.custom = `${c.action}: ${why ?? 'done'}`;
-  if (why) showNote(`${ACTION_NAMES[c.action] ?? c.action} didn't work: ${why}`);
+  actionDiag.custom = `${action}: ${why ?? 'done'}`;
+  if (why) showNote(`${ACTION_NAMES[action] ?? action} didn't work: ${why}`);
+}
+
+/** Quick Tap: a custom button's action (not a tool: see switchTo in src/capture.ts). */
+export async function quickAction(action: Parameters<typeof runAction>[0]): Promise<void> {
+  closeMenu();
+  await runAction(action);
+  if (action !== 'magwrite') magPageChanged();
+}
+
+/** Quick Tap: close an open panel before a tool is chosen; says so if it's an empty favorite slot. */
+export function quickToolReady(tool: string): boolean {
+  closeMenu();
+  const slot = tool.startsWith('fav') ? Number(tool.slice(3)) : 0;
+  if (slot === 0 || (getSettings().favorites ?? [])[slot - 1]) return true;
+  showNote(`Favorite slot ${slot} is empty. Save a pen there in the pen panel first.`);
+  return false;
 }
 
 const ACTION_NAMES: Record<string, string> = {
@@ -680,7 +761,10 @@ async function hidePreviewWhenShown(target: Place) {
 }
 
 function backInUse(): boolean {
-  return (getSettings().customButtons ?? []).some(c => c.enabled && c.action === 'backPage');
+  const s = getSettings();
+  const on = (s.customButtons ?? []).filter(c => c.enabled).map(c => c.action);
+  if (on.includes('backPage')) return true;
+  return (s.quickAlone || on.includes('quickTap')) && [...Object.values(s.quickTaps ?? {}), ...(s.quickSymbols ?? [])].some(r => r.action === 'backPage');
 }
 
 async function checkPage() {
@@ -1350,13 +1434,14 @@ async function onButton(button: ButtonId): Promise<void> {
     return;
   }
   if (button === 'custom1' || button === 'custom2' || button === 'custom3') {
+    const did = customOf(button)?.action;
+    if (did === 'quickTap') return;
     closeMenu();
     await onCustom(button);
-    const did = customOf(button)?.action;
     if (did !== 'favorite' && did !== 'eraser' && did !== 'magwrite') magPageChanged();
     return;
   }
-  if (button === 'settings') {
+  if (button === 'settings' || button === 'quickSettings') {
     closeMenu();
     // The gear opens Settings, and closes it again when it's already open (like Done).
     if (settingsOpen) {
@@ -1364,6 +1449,8 @@ async function onButton(button: ButtonId): Promise<void> {
       await PluginManager.closePluginView();
     } else {
       dropInsert();
+      firstTab = button === 'quickSettings' ? 'quicktap' : 'settings';
+      if (button === 'quickSettings') showTab?.('quicktap');
       setSettingsOpen(true);
       await PluginManager.showPluginView();
     }
@@ -1630,7 +1717,7 @@ function flushRaw() {
 // ------------------------------------------------------------------ Capture (test bed)
 
 /**
- * Capture: switch NOTE's tool. tool: pen, lasso, eraser, region, stroke, fav1-fav5, or a toolbar
+ * Capture: switch NOTE's tool. tool: pen, lasso, eraser (the toolbar's), spot, region, stroke, fav1-fav5, or a toolbar
  * tool from before (null: the Pen). Returns the tool in use before, for "previous".
  */
 export async function captureSelect(tool: string | null): Promise<ToolId | null> {
@@ -1638,11 +1725,12 @@ export async function captureSelect(tool: string | null): Promise<ToolId | null>
   const t = tool ?? 'pen';
   if (t === 'pen' || t === 'lasso' || t === 'eraser' || t === 'custom1' || t === 'custom2' || t === 'custom3') {
     await selectTool(t);
-  } else if (t === 'region' || t === 'stroke') {
+  } else if (t === 'spot' || t === 'region' || t === 'stroke') {
     const e = eraserFor(t);
+    toolPicked();
     if (await Toolbar.setPen(e.type, e.width, e.color)) {
+      tellPageTool(e);
       setActive('eraser');
-      eraserPicked(t);
       toolbarToolInUse = true;
     }
   } else if (t.startsWith('fav')) {
@@ -1654,6 +1742,50 @@ export async function captureSelect(tool: string | null): Promise<ToolId | null>
     await selectTool('pen');
   }
   return before;
+}
+
+/** Erase the ink spots of a pen tip double or triple tap (src/tapspots.ts). Returns what happened, in words. */
+export async function eraseSpots(taps: string, penWidth: number): Promise<string> {
+  ownLassoUntil = Date.now() + 1500; // the lasso isn't the user's
+  try {
+    const direct = getSettings().tapDirect === true;
+    if (direct && !((await hasPerm(FILE_READ)) && (await hasPerm(FILE_WRITE)))) return `tap spots left: ${NO_PERMISSION}`;
+    return await eraseTapSpots(taps, penWidth, screen, direct);
+  } finally {
+    ownLassoUntil = Date.now() + 200;
+  }
+}
+
+/** The tool in use now, exactly: which eraser, and the pen's type, width and color. */
+export type ToolNow = { tool: ToolId | null; eraser: 'spot' | 'stroke' | 'region' | null; pen: PenState };
+export function toolNow(): ToolNow {
+  return { tool: activeTool, eraser: eraserNow, pen: pen() };
+}
+
+/** Changes whenever a tool is chosen, on the toolbar, by a shortcut or in NOTE. */
+export function toolPick(): number {
+  return toolPicks;
+}
+
+/** Capture's Quick use: back to exactly the tool from before. */
+export async function captureBack(t: ToolNow): Promise<void> {
+  const last = pen();
+  if (last.type !== t.pen.type || last.width !== t.pen.width || last.color !== t.pen.color) {
+    // A favorite pen was used: the pen from before is the toolbar's again.
+    updateSettings({ lastPen: t.pen });
+    Toolbar.setPenDisplay(sizeLabel(t.pen.type, t.pen.width), t.pen.type, t.pen.color);
+  }
+  if (t.tool !== 'eraser' || !t.eraser) {
+    await selectTool(t.tool ?? 'pen');
+    return;
+  }
+  const e = eraserFor(t.eraser);
+  toolPicked();
+  if (await Toolbar.setPen(e.type, e.width, e.color)) {
+    tellPageTool(e);
+    setActive('eraser');
+    toolbarToolInUse = true;
+  }
 }
 
 /** Capture: back to a tool from before (null: the Pen). */
@@ -1768,6 +1900,12 @@ export async function startToolbar(): Promise<void> {
     openMenu = null;
   });
   onMoved((x, y, shape) => updateSettings({ x, y, shape }));
+  onFreeMoved(e => {
+    const s = getSettings();
+    const l = freeLayoutOf(s, s.freeLayout, e.w > e.h);
+    updateSettings({ freeLayout: dropFree(l, e.button, [e.x, e.y], [...activeIds(s)], s.freeMagnet) });
+  });
+  onBubbleMoved((x, y) => updateSettings({ quickAloneX: x, quickAloneY: y }));
   onHostTool(onNoteTool);
   Toolbar.watchHostTool();
 

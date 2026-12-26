@@ -41,6 +41,8 @@ final class ToolbarView extends View {
         void onPenNear(boolean near);
         /** The pen is over the drag tab (hovering or on it): block ink everywhere, so a drag can't ink. */
         void onPenOnTab(boolean on);
+        /** Quick Tap has read something: see QuickTapPad.Host.read. */
+        void onQuickTap(int id, int taps, java.util.List<int[]> strokes);
     }
 
     private static final float[] SCALES = {0.8f, 1.0f, 1.25f};
@@ -52,10 +54,69 @@ final class ToolbarView extends View {
         holdSettings = on;
     }
 
+    // ---------------------------------------------------------------- one button on its own
+    // The Freeform layout (FreeToolbar) shows each button in a view of its own: a plain circle.
+
+    interface Fingers {
+        /** Every touch on the button comes here first. True: it's dealt with. */
+        boolean onFinger(ToolbarView v, MotionEvent ev);
+        /** The screen was turned, or changed in another way. */
+        void onTurned(ToolbarView v);
+    }
+
+    private String alone; // the only button here, or null: the whole toolbar
+    private Fingers fingers;
+    private boolean lifted = false;
+
+    void setAlone(String id, Fingers f) {
+        alone = id;
+        fingers = f;
+        shape = shapeOf(FAM_LINE, 0);
+        relayout();
+    }
+
+    /** It's being dragged: a thicker outline. */
+    void setLifted(boolean on) {
+        if (lifted == on) return;
+        lifted = on;
+        invalidate();
+    }
+
+    /** The touch on it now does nothing more: no tap, and a hold doesn't open Settings. */
+    void dropTouch() {
+        main.removeCallbacks(startDrag);
+        main.removeCallbacks(holdFired);
+        downButton = null;
+        moved = true;
+    }
+
+    @Override
+    protected void onConfigurationChanged(android.content.res.Configuration c) {
+        super.onConfigurationChanged(c);
+        if (fingers != null) fingers.onTurned(this);
+    }
+
     // Hold to open Settings: a finger held still for 2 s, whatever the move mode. In long-press mode
     // the drag has already started by then; it's canceled (the toolbar hasn't moved) and the lift
     // that follows doesn't tap a button.
     private final Runnable holdFired = this::holdSettingsFired;
+
+    // A double tap on the pull tab, with a finger or the pen, works like the Settings button.
+    private static final long TAB_TAP_MS = 300;    // a longer touch isn't a tap
+    private static final long TAB_DOUBLE_MS = 450; // from one touch to the next
+    private boolean tabSettings = false;
+    private long tabTapped = -TAB_DOUBLE_MS * 2;
+
+    void setTabSettings(boolean on) {
+        tabSettings = on;
+    }
+
+    private void tabTap(long down, long up) {
+        if (!tabSettings || up - down > TAB_TAP_MS) return;
+        boolean second = down - tabTapped <= TAB_DOUBLE_MS;
+        tabTapped = second ? -TAB_DOUBLE_MS * 2 : down; // a third tap starts over
+        if (second) listener.onButtonTap(SETTINGS);
+    }
 
     private void holdSettingsFired() {
         if (dragging) {
@@ -347,12 +408,13 @@ final class ToolbarView extends View {
         Custom[] saved = customs;
         int savedPoly = polyCount;
         PointF[] more;
+        java.util.List<String> moreNames = new java.util.ArrayList<>();
         try {
             Custom extra = new Custom();
             extra.id = "custom9";
             customs = java.util.Arrays.copyOf(customs, customs.length + 1);
             customs[customs.length - 1] = extra;
-            more = layoutFor(buildOrder(), fam, shape % 4, step, s, new java.util.ArrayList<>(), new java.util.ArrayList<>());
+            more = layoutFor(buildOrder(), fam, shape % 4, step, s, moreNames, new java.util.ArrayList<>());
         } catch (Exception e) {
             more = null;
         } finally {
@@ -360,11 +422,11 @@ final class ToolbarView extends View {
             polyCount = savedPoly;
         }
         if (more == null || more.length != c.length + 1) return null;
-        // Line the two layouts up on the Pen, then take the new place farthest from every button.
+        // Line the two layouts up on the Pen (or without it, on the first button), then take the new place farthest from every button.
         int pi = 0;
         for (int i = 0; i < order.length; i++) if (PEN.equals(order[i])) pi = i;
         String[] names2 = buildOrderWith("custom9");
-        int pj = java.util.Arrays.asList(names2).indexOf(PEN);
+        int pj = core.contains(PEN) ? java.util.Arrays.asList(names2).indexOf(PEN) : moreNames.indexOf(order[0]);
         if (pj < 0 || pj >= more.length) return null;
         float ox = c[pi].x - more[pj].x, oy = c[pi].y - more[pj].y;
         java.util.List<float[]> spots = new java.util.ArrayList<>();
@@ -563,7 +625,7 @@ final class ToolbarView extends View {
 
     private Custom[] customs = new Custom[0];
 
-    /** [{id: custom1|custom2|custom3, icon: pen|eraser|rotate|text, ...}] (custom 1 first) */
+    /** [{id: custom1|custom2|custom3, icon: pen|eraser|rotate|quicktap|text, ...}] (custom 1 first) */
     void setCustoms(String json) {
         java.util.List<Custom> list = new java.util.ArrayList<>();
         try {
@@ -589,7 +651,7 @@ final class ToolbarView extends View {
     }
 
     // ---------------------------------------------------------------- user design
-    // The user's own arrangement, from Settings > Shapes > User design: one place for each of the 7
+    // The user's own arrangement, from Settings > Layouts > User design: one place for each of the 7
     // buttons by name (P, L, E, S, 1, 2, 3), in units of the distance between touching buttons. Only
     // the buttons turned on show, each at its own place (gaps allowed). Buttons that touch share one
     // outline; separate ones get their own; all of them move together as one toolbar.
@@ -618,12 +680,22 @@ final class ToolbarView extends View {
     }
 
     /** A button's name in the User design: P, L, E, S, or the custom button's number. */
-    private String userKey(String id) {
+    static String keyOf(String id) {
         if (PEN.equals(id)) return "P";
         if (LASSO.equals(id)) return "L";
         if (ERASER.equals(id)) return "E";
         if (SETTINGS.equals(id)) return "S";
         return id.startsWith("custom") ? id.substring(6) : id;
+    }
+
+    /** Which of Pen, Lasso and Eraser are on the toolbar, in this order (configure lays them out). */
+    private java.util.List<String> core = java.util.Arrays.asList(PEN, LASSO, ERASER);
+
+    /** Their names, with commas between them. */
+    void setTools(String names) {
+        java.util.List<String> on = java.util.Arrays.asList(names.split(",")), l = new java.util.ArrayList<>();
+        for (String t : new String[]{PEN, LASSO, ERASER}) if (on.contains(t)) l.add(t);
+        core = l;
     }
 
     private Custom custom(String id) {
@@ -637,9 +709,10 @@ final class ToolbarView extends View {
      * With only one custom button on, it goes at the far end after Settings.
      */
     private String[] buildOrder() {
+        if (alone != null) return new String[]{alone};
         java.util.List<String> l = new java.util.ArrayList<>();
         if (customs.length >= 2) l.add(customs[0].id);
-        l.add(PEN); l.add(LASSO); l.add(ERASER);
+        l.addAll(core);
         if (showSettings) l.add(SETTINGS);
         if (customs.length >= 2) for (int i = 1; i < customs.length; i++) l.add(customs[i].id);
         else if (customs.length == 1) l.add(customs[0].id);
@@ -648,7 +721,7 @@ final class ToolbarView extends View {
 
     /** Pen, Lasso, Eraser, then Settings and the custom buttons: the order for rows (Block, Tetris). */
     private String[] coreFirst() {
-        java.util.List<String> l = new java.util.ArrayList<>(java.util.Arrays.asList(PEN, LASSO, ERASER));
+        java.util.List<String> l = new java.util.ArrayList<>(core);
         if (showSettings) l.add(SETTINGS);
         for (Custom c : customs) l.add(c.id);
         return l.toArray(new String[0]);
@@ -687,6 +760,61 @@ final class ToolbarView extends View {
     private boolean penOnTab = false;
     private final Runnable tabLeft = () -> setPenOnTab(false);
 
+    // Quick Tap: a custom button that is a small space to write in. Ink is blocked everywhere while the
+    // pen is over it, as on the tab: a line that runs past the button's edge must not go on on the page.
+    private QuickTapPad quick;
+    private String writingIn; // the button the pen is writing in, else null
+    private String wroteIn;   // ... or wrote in last: its lines show there
+    private final Runnable fastOff = () -> {
+        quickIsFast = false;
+        if (!dragging && !EinkFast.magNeeds) EinkFast.set(getContext(), false);
+    };
+
+    private boolean quickIsFast = false;
+
+    private boolean isQuick(String button) {
+        Custom c = button == null ? null : custom(button);
+        return c != null && "quicktap".equals(c.icon);
+    }
+
+    /** Fast e-ink updates while the pen is at the button, so its line shows as it's written. */
+    private void quickFast() {
+        main.removeCallbacks(fastOff);
+        EinkFast.set(getContext(), true);
+        quickIsFast = true;
+        main.postDelayed(fastOff, writingIn != null ? 10000 : 1500);
+    }
+
+    private void quickTouch(MotionEvent ev) {
+        PointF c = null;
+        for (int i = 0; i < order.length; i++) if (order[i].equals(writingIn)) c = centers[i];
+        int a = ev.getActionMasked();
+        if (c == null) quick.clear(); // the button was taken off meanwhile
+        else quick.touch(ev, c.x, c.y);
+        if (a == MotionEvent.ACTION_UP || a == MotionEvent.ACTION_CANCEL) {
+            writingIn = null;
+            quickFast();
+            // The pen usually hovers on over the button after lifting; if not, let go.
+            main.removeCallbacks(tabLeft);
+            main.postDelayed(tabLeft, 500);
+        }
+    }
+
+    /** JS has dealt with what Quick Tap read. known: it was something (else a "?" shows for a moment). */
+    void quickDone(int id, boolean known) {
+        quick.done(id, known);
+    }
+
+    /** The toolbar is being taken off the screen. */
+    void quickReset() {
+        writingIn = null;
+        quick.clear();
+        main.removeCallbacks(tabLeft);
+        setPenOnTab(false);
+        main.removeCallbacks(fastOff);
+        if (quickIsFast) fastOff.run();
+    }
+
     private void setPenOnTab(boolean on) {
         if (penOnTab == on) return;
         penOnTab = on;
@@ -699,7 +827,10 @@ final class ToolbarView extends View {
         if (tool == MotionEvent.TOOL_TYPE_STYLUS) {
             int a = ev.getActionMasked();
             if (a == MotionEvent.ACTION_HOVER_ENTER || a == MotionEvent.ACTION_HOVER_MOVE) {
-                boolean on = onTab(ev.getX(), ev.getY()) && buttonAt(ev.getX(), ev.getY()) == null;
+                String over = buttonAt(ev.getX(), ev.getY());
+                boolean overQuick = isQuick(over);
+                boolean on = overQuick || (onTab(ev.getX(), ev.getY()) && over == null);
+                if (overQuick) quickFast();
                 if (on) {
                     main.removeCallbacks(tabLeft);
                     setPenOnTab(true);
@@ -736,6 +867,17 @@ final class ToolbarView extends View {
         white.setColor(0xFFFFFFFF);
         text.setColor(0xFF000000);
         text.setTextAlign(Paint.Align.CENTER);
+        quick = new QuickTapPad(main, dp * 160 / 25.4f, new QuickTapPad.Host() {
+            @Override
+            public void redraw() {
+                invalidate();
+            }
+
+            @Override
+            public void read(int id, int taps, java.util.List<int[]> strokes) {
+                listener.onQuickTap(id, taps, strokes);
+            }
+        });
         relayout();
     }
 
@@ -825,7 +967,7 @@ final class ToolbarView extends View {
         float s = SCALES[sizeLevel];
         d = 46 * dp * s;
         float pad = 5 * dp * s;
-        hullR = d / 2 + pad;
+        hullR = alone != null ? d / 2 : d / 2 + pad; // alone: the button's own circle
         float step = d + 4 * dp * s; // center distance of neighbouring buttons
         String[] names = buildOrder();
         int fam = shape / 4, turn = shape % 4;
@@ -844,7 +986,7 @@ final class ToolbarView extends View {
         java.util.List<PointF> pts = new java.util.ArrayList<>();
         polyCount = 0;
         if (fam == FAM_DIAMOND || fam == FAM_WIDE) {
-            layoutDiamond(names, fam == FAM_WIDE, step, s, pts, nm, lk);
+            layoutDiamond(fam == FAM_WIDE, step, s, pts, nm, lk);
         } else if (fam == FAM_BLOCK) {
             String[] rows = coreFirst(); // Pen, Lasso / Eraser, Settings / custom buttons
             for (int i = 0; i < n; i++) add(pts, nm, rows[i], (i % 2) * step, (i / 2) * step);
@@ -854,7 +996,7 @@ final class ToolbarView extends View {
             neighbourLinks(pts, step, lk);
         } else if (fam == FAM_USER) {
             for (String id : coreFirst()) {
-                String key = userKey(id);
+                String key = keyOf(id);
                 float[] p = userDesign.get(key);
                 if (p == null) p = new float[]{java.util.Arrays.asList(USER_IDS).indexOf(key), 0};
                 add(pts, nm, id, p[0] * step, p[1] * step);
@@ -972,28 +1114,33 @@ final class ToolbarView extends View {
     /**
      * Diamonds (before turning). Polygon points go round the outline in order (the outline needs
      * that). With 4+ buttons the polygon is Pen, Lasso, Eraser and the 4th button (Settings, or
-     * the first custom button without it); the 5th and 6th are added as described above.
+     * the first custom button without it); the 5th and 6th are added as described above. With one of
+     * those turned off the next one takes its place. Two buttons: a pair; one: just that.
      */
-    private void layoutDiamond(String[] names, boolean wide, float step, float s, java.util.List<PointF> pts,
+    private void layoutDiamond(boolean wide, float step, float s, java.util.List<PointF> pts,
                                java.util.List<String> nm, java.util.List<int[]> lk) {
         float h = d / 2 + 3 * dp * s;  // short offset (side buttons of the tall diamond)
         float v = d * 0.92f;           // long offset (top/bottom buttons of the tall diamond)
-        if (names.length < 4) {
+        String[] r = coreFirst(); // the places in the shape are filled in this order
+        if (r.length < 3) {
+            for (int i = 0; i < r.length; i++) add(pts, nm, r[i], wide ? i * step : 0, wide ? 0 : i * step);
+            if (r.length == 2) lk.add(new int[]{0, 1});
+            return;
+        }
+        if (r.length == 3) {
             if (wide) {
-                add(pts, nm, PEN, -v / 2, 0); add(pts, nm, LASSO, v / 2, -h); add(pts, nm, ERASER, v / 2, h);
+                add(pts, nm, r[0], -v / 2, 0); add(pts, nm, r[1], v / 2, -h); add(pts, nm, r[2], v / 2, h);
             } else {
-                add(pts, nm, PEN, 0, -v / 2); add(pts, nm, ERASER, h, v / 2); add(pts, nm, LASSO, -h, v / 2);
+                add(pts, nm, r[0], 0, -v / 2); add(pts, nm, r[2], h, v / 2); add(pts, nm, r[1], -h, v / 2);
             }
             polyCount = 3;
             return;
         }
-        java.util.List<String> rest = new java.util.ArrayList<>(java.util.Arrays.asList(names));
-        rest.remove(PEN); rest.remove(LASSO); rest.remove(ERASER);
-        String fourth = rest.contains(SETTINGS) ? SETTINGS : rest.get(0);
-        rest.remove(fourth);
+        String first = r[0], second = r[1], third = r[2], fourth = r[3];
+        java.util.List<String> rest = java.util.Arrays.asList(r).subList(4, r.length);
         polyCount = 4;
         if (wide) {
-            add(pts, nm, PEN, -v, 0); add(pts, nm, LASSO, 0, -h); add(pts, nm, fourth, v, 0); add(pts, nm, ERASER, 0, h);
+            add(pts, nm, first, -v, 0); add(pts, nm, second, 0, -h); add(pts, nm, fourth, v, 0); add(pts, nm, third, 0, h);
             // One more: right of the right button. Two: custom 2 there and custom 1 left of the Pen.
             // Three: custom 3 right of custom 2.
             if (rest.size() == 1) { add(pts, nm, rest.get(0), v + step, 0); lk.add(new int[]{2, 4}); }
@@ -1008,8 +1155,8 @@ final class ToolbarView extends View {
             // 6 buttons: a long diamond. Pen on top, Lasso and Eraser below it, then Settings and
             // custom 1, custom 2 at the bottom; one outline around all of them.
             float y1 = step * RT, y2 = y1 + step, y3 = y2 + step * RT;
-            add(pts, nm, PEN, 0, 0); add(pts, nm, ERASER, step / 2, y1); add(pts, nm, rest.get(0), step / 2, y2);
-            add(pts, nm, rest.get(1), 0, y3); add(pts, nm, fourth, -step / 2, y2); add(pts, nm, LASSO, -step / 2, y1);
+            add(pts, nm, first, 0, 0); add(pts, nm, third, step / 2, y1); add(pts, nm, rest.get(0), step / 2, y2);
+            add(pts, nm, rest.get(1), 0, y3); add(pts, nm, fourth, -step / 2, y2); add(pts, nm, second, -step / 2, y1);
             polyCount = 6;
             if (rest.size() >= 3) {
                 // 7 buttons: custom 3 as a tail, below custom 2 (or above the Pen, toward the middle).
@@ -1018,7 +1165,7 @@ final class ToolbarView extends View {
             }
             return;
         }
-        add(pts, nm, PEN, 0, -v); add(pts, nm, ERASER, h, 0); add(pts, nm, fourth, 0, v); add(pts, nm, LASSO, -h, 0);
+        add(pts, nm, first, 0, -v); add(pts, nm, third, h, 0); add(pts, nm, fourth, 0, v); add(pts, nm, second, -h, 0);
         float dir = tailUp ? -1 : 1;
         int a = tailUp ? 0 : 2; // the button the tail hangs from
         if (rest.size() == 1) {
@@ -1086,9 +1233,9 @@ final class ToolbarView extends View {
         int top = Math.max(1, n - 4), bot = n - top;
         java.util.List<String> all = new java.util.ArrayList<>(java.util.Arrays.asList(coreFirst()));
         java.util.List<String> bottom, upper;
-        if (n == 3) {
-            bottom = java.util.Arrays.asList(LASSO, ERASER);
-            upper = java.util.Collections.singletonList(PEN);
+        if (n <= 3) {
+            bottom = all.subList(1, n);
+            upper = all.subList(0, 1);
         } else {
             bottom = all.subList(0, bot);
             upper = all.subList(bot, n);
@@ -1269,7 +1416,7 @@ final class ToolbarView extends View {
             canvas.drawRoundRect(bubbleRect, rr, rr, stroke);
         }
         canvas.drawPath(hull, white);
-        float outline = dragging ? 3f * dp : 1.5f * dp;
+        float outline = dragging || lifted ? 3f * dp : 1.5f * dp;
         stroke.setStrokeWidth(outline);
         canvas.drawPath(hull, stroke);
         stroke.setStrokeWidth(1.2f * dp);
@@ -1282,6 +1429,15 @@ final class ToolbarView extends View {
             PointF c = centers[i];
             canvas.drawCircle(c.x, c.y, d / 2, white);
             boolean active = order[i].equals(activeTool);
+            if (isQuick(order[i])) {
+                // A clear space: a thin dashed circle, and what's being written in it.
+                stroke.setStrokeWidth(1.2f * dp);
+                stroke.setPathEffect(new DashPathEffect(new float[]{4 * dp, 3 * dp}, 0));
+                canvas.drawCircle(c.x, c.y, d / 2, stroke);
+                stroke.setPathEffect(null);
+                if (order[i].equals(wroteIn)) quick.draw(canvas, c.x, c.y, d / 2, 2 * dp, stroke, text);
+                continue;
+            }
             stroke.setStrokeWidth(active ? 3.5f * dp * SCALES[sizeLevel] : 1.2f * dp);
             canvas.drawCircle(c.x, c.y, active ? d / 2 - 1.2f * dp : d / 2, stroke);
             stroke.setStrokeWidth(1.2f * dp);
@@ -1295,8 +1451,14 @@ final class ToolbarView extends View {
 
     /** The drag tab's icon: a cross of four arrows. */
     private void drawMoveArrows(Canvas canvas, float cx, float cy) {
+        moveArrows(canvas, cx, cy, d, 1.6f * dp, stroke, fill);
+        stroke.setStrokeWidth(1.2f * dp);
+    }
+
+    /** d: a button's diameter, which the cross is made to fit beside. */
+    static void moveArrows(Canvas canvas, float cx, float cy, float d, float width, Paint stroke, Paint fill) {
         float a = d * 0.17f, hd = d * 0.07f;
-        stroke.setStrokeWidth(1.6f * dp);
+        stroke.setStrokeWidth(width);
         canvas.drawLine(cx - a, cy, cx + a, cy, stroke);
         canvas.drawLine(cx, cy - a, cx, cy + a, stroke);
         int[][] dirs = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}};
@@ -1309,7 +1471,6 @@ final class ToolbarView extends View {
             head.close();
             canvas.drawPath(head, fill);
         }
-        stroke.setStrokeWidth(1.2f * dp);
     }
 
     private void drawIcon(Canvas canvas, String which, float cx, float cy) {
@@ -1504,6 +1665,10 @@ final class ToolbarView extends View {
 
     /** The system Settings gear: 8 rounded teeth, outlined, with a round center hole. */
     private void drawGear(Canvas canvas, float cx, float cy, float s) {
+        gear(canvas, cx, cy, s, 1.8f * dp, stroke);
+    }
+
+    static void gear(Canvas canvas, float cx, float cy, float s, float width, Paint stroke) {
         int teeth = 8;
         float rOut = s * 0.50f, rIn = s * 0.38f;
         Path g = new Path();
@@ -1521,7 +1686,7 @@ final class ToolbarView extends View {
         }
         g.close();
         Paint gear = new Paint(stroke);
-        gear.setStrokeWidth(1.8f * dp);
+        gear.setStrokeWidth(width);
         gear.setPathEffect(new CornerPathEffect(s * 0.05f));
         canvas.drawPath(g, gear);
         canvas.drawCircle(cx, cy, s * 0.17f, gear);
@@ -1543,10 +1708,15 @@ final class ToolbarView extends View {
     @Override
     public boolean onTouchEvent(MotionEvent ev) {
         OwnTouches.note(ev);
+        if (fingers != null && fingers.onFinger(this, ev)) return true;
         int tool = ev.getToolType(0);
         boolean finger = tool == MotionEvent.TOOL_TYPE_FINGER;
         pen.onTouch(ev);
         float slop = (finger ? 12 : 6) * dp;
+        if (writingIn != null && ev.getActionMasked() != MotionEvent.ACTION_DOWN) {
+            quickTouch(ev);
+            return true;
+        }
         switch (ev.getActionMasked()) {
             case MotionEvent.ACTION_DOWN:
                 penDrag = false;
@@ -1574,6 +1744,16 @@ final class ToolbarView extends View {
                     downButton = null;
                     moved = true; // its lift must not tap again
                     String b = buttonAt(ev.getX(), ev.getY());
+                    if (isQuick(b)) {
+                        if (!b.equals(wroteIn)) quick.clear();
+                        writingIn = wroteIn = b;
+                        requestUnbufferedDispatch(ev); // points as they come, not once per screen update
+                        main.removeCallbacks(tabLeft);
+                        setPenOnTab(true);
+                        quickFast();
+                        quickTouch(ev);
+                        return true;
+                    }
                     if (b != null) listener.onButtonTap(b);
                     return true;
                 }
@@ -1610,6 +1790,7 @@ final class ToolbarView extends View {
             }
             case MotionEvent.ACTION_UP:
                 main.removeCallbacks(startDrag);
+                boolean onTab = downOnTab && (finger || penDrag);
                 if (penDrag) {
                     penDrag = false;
                     // Stay blocked a moment: the pen usually hovers on over the tab after lifting.
@@ -1625,6 +1806,8 @@ final class ToolbarView extends View {
                         && downButton.equals(buttonAt(ev.getX(), ev.getY()))
                         && tool != MotionEvent.TOOL_TYPE_ERASER) {
                     listener.onButtonTap(downButton);
+                } else if (!moved && onTab) {
+                    tabTap(ev.getDownTime(), ev.getEventTime());
                 }
                 downButton = null;
                 return true;

@@ -2,7 +2,8 @@
  * Insert (a custom button action): pick a file with Supernote's file chooser and put it on the
  * page.
  * - Pictures (PNG, JPG, WEBP, BMP, GIF's first frame, HEIC): shrunk to fit the page, as a picture.
- * - PDF and note pages: a page chooser with a preview, then that page as a picture.
+ * - PDF and note pages: a page chooser with a preview, then that page as a picture (a note page also
+ *   as handwriting: its own items copied).
  * - Text files (.txt): text boxes from the top of the page, continuing on new pages after it
  *   (each page's part measured with NOTE's font, so no box runs off its page).
  * NOTE only reads pictures from some folders, so they're written to the first folder that works.
@@ -13,7 +14,6 @@ import { onPickerEvent, Toolbar } from './native';
 import { pagePicture, pictureFolders } from './pictures';
 import { checkShapes, prepareForInsert } from './reinsert';
 import { saveAndSettle, waitForNote } from './notewait';
-import { insertFilled, fillDiag } from './fill';
 import { useMainLayer } from './layers';
 import { claimChooser, closeInsertScreen, insertCanceled } from './insertscreen';
 
@@ -260,8 +260,8 @@ async function insertFromPages(path: string, kind: 'pdf' | 'note' | 'image', w: 
       ink = asInk;
       resolve(p);
     };
-    // Every kind offers both: as a picture, or as handwriting (a note's own items; else traced).
-    Toolbar.pickerOpen(path.split('/').pop() ?? 'Insert', count, 0, true);
+    // Only a note page can go in as handwriting: its own items are copied.
+    Toolbar.pickerOpen(path.split('/').pop() ?? 'Insert', count, 0, kind === 'note');
   });
   Toolbar.pickerClose();
   if (picked < 0) {
@@ -271,17 +271,6 @@ async function insertFromPages(path: string, kind: 'pdf' | 'note' | 'image', w: 
   if (ink && kind === 'note') {
     pickerSource = null;
     return copyNotePage(path, picked);
-  }
-  if (ink) {
-    // Redrawn as rows of pen strokes (scan-line fill).
-    const [pathRes, pageRes]: any[] = await Promise.all([PluginCommAPI.getCurrentFilePath(), PluginCommAPI.getCurrentPageNum()]);
-    if (!pathRes?.success || typeof pageRes?.result !== 'number') return "couldn't tell which page is open";
-    const file = kind === 'image' ? path : await pageImage(picked, 'fill-page.png', w * 2, h * 2);
-    pickerSource = null;
-    if (!file) return "that page couldn't be made into a picture";
-    const why = await insertFilled(file, { path: String(pathRes.result), page: pageRes.result }, w, h);
-    insertDiag.copied = `filled: ${fillDiag.last}`;
-    return why;
   }
   if (kind === 'image') {
     pickerSource = null;

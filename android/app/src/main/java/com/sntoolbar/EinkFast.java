@@ -17,6 +17,8 @@ final class EinkFast {
     private static final int HWC_REGAL = 9;
 
     private static boolean on = false;
+    /** MagWrite's box needs it now: whoever else used it leaves it on. */
+    static volatile boolean magNeeds = false;
     static String lastResult = "not used yet";
 
     private EinkFast() {}

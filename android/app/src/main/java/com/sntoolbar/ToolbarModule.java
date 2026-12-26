@@ -62,6 +62,10 @@ public class ToolbarModule extends ReactContextBaseJavaModule {
     private boolean toolbarAttached;
     private WindowManager.LayoutParams toolbarParams;
 
+    /** The Freeform layout (each button on its own) takes the toolbar's place while freeJson isn't empty. */
+    private FreeToolbar free;
+    private String freeJson = "";
+
     private OptionMenu menu;
     private WindowManager.LayoutParams menuParams;
 
@@ -69,8 +73,10 @@ public class ToolbarModule extends ReactContextBaseJavaModule {
     private volatile boolean noteInFront;
     private int sizeLevel = 1;
     private boolean showSettings = true;
+    private String tools = "pen,lasso,eraser"; // which of them are on the toolbar
     private int moveMode = ToolbarView.MOVE_DRAG;
     private boolean holdSettings = true;
+    private boolean tabSettings = false; // a double tap on the pull tab opens and closes Settings
     /** Automatic shape changes near edges: 1 when released, 2 while dragging. */
     private int shapeMode = 1;
     /** A shape chosen in Settings (ToolbarView.shapeOf(family, turn)), or -1 for Automatic. */
@@ -169,8 +175,10 @@ public class ToolbarModule extends ReactContextBaseJavaModule {
     public void configure(ReadableMap cfg) {
         sizeLevel = cfg.hasKey("size") ? cfg.getInt("size") : sizeLevel;
         showSettings = !cfg.hasKey("showSettings") || cfg.getBoolean("showSettings");
+        if (cfg.hasKey("tools")) tools = cfg.getString("tools");
         if (cfg.hasKey("moveMode")) moveMode = cfg.getInt("moveMode");
         if (cfg.hasKey("holdSettings")) holdSettings = cfg.getBoolean("holdSettings");
+        if (cfg.hasKey("tabSettings")) tabSettings = cfg.getBoolean("tabSettings");
         if (cfg.hasKey("shapeMode")) shapeMode = cfg.getInt("shapeMode");
         if (cfg.hasKey("fixedShape")) fixedShape = cfg.getInt("fixedShape");
         if (cfg.hasKey("autoAlt")) autoAlt = cfg.getBoolean("autoAlt");
@@ -178,6 +186,7 @@ public class ToolbarModule extends ReactContextBaseJavaModule {
         if (cfg.hasKey("autoTurn")) autoTurn = cfg.getInt("autoTurn") & 3;
         if (cfg.hasKey("customs")) customsJson = cfg.getString("customs");
         if (cfg.hasKey("userDesign")) userDesignJson = cfg.getString("userDesign");
+        if (cfg.hasKey("free")) freeJson = cfg.getString("free");
         if (cfg.hasKey("magnet")) magnet = cfg.getBoolean("magnet");
         if (cfg.hasKey("topGap")) topGap = cfg.getBoolean("topGap");
         if (cfg.hasKey("dragTab")) dragTabOn = cfg.getBoolean("dragTab");
@@ -227,6 +236,7 @@ public class ToolbarModule extends ReactContextBaseJavaModule {
         activeTool = tool == null || tool.isEmpty() ? null : tool;
         main.post(() -> {
             if (toolbar != null) toolbar.setActiveTool(activeTool);
+            if (free != null) free.setActiveTool(activeTool);
         });
     }
 
@@ -241,11 +251,14 @@ public class ToolbarModule extends ReactContextBaseJavaModule {
                 toolbar.setPenType(penType);
                 toolbar.setPenColor(penColor);
                 toolbar.setHoldForSettings(holdSettings);
+                toolbar.setTabSettings(tabSettings);
                 toolbar.setUserDesign(userDesignJson);
+                toolbar.setTools(tools);
                 toolbar.setCustoms(customsJson);
                 toolbar.setShape(shownShape());
                 toolbar.configure(sizeLevel, showSettings, moveMode, penLabel);
             }
+            if (freeShown()) configureFree();
         });
     }
 
@@ -255,6 +268,7 @@ public class ToolbarModule extends ReactContextBaseJavaModule {
         eraserRegion = region;
         main.post(() -> {
             if (toolbar != null) toolbar.setEraserRegion(region);
+            if (free != null) free.setEraserRegion(region);
         });
     }
 
@@ -429,6 +443,7 @@ public class ToolbarModule extends ReactContextBaseJavaModule {
     private boolean captureOn = false;
     private CaptureMonitor capture;
     private SideBarWatcher sideBar;
+    private PenLog penLog;
     private java.util.Set<String> captureEnabled = new java.util.HashSet<>();
 
     /** on: Capture on or off. enabled: comma-separated gesture ids set to do something. */
@@ -454,8 +469,158 @@ public class ToolbarModule extends ReactContextBaseJavaModule {
                 sideBar = null;
             }
             if (sideBar != null) sideBar.enabled = captureEnabled;
+            if (on && penLog == null) {
+                penLog = new PenLog((key, down, at) -> {
+                    CaptureMonitor c = capture;
+                    if (c != null) c.penKey(key, down, at);
+                });
+                penLog.start();
+            } else if (!on && penLog != null) {
+                penLog.stop();
+                penLog = null;
+            }
         });
     }
+
+    /**
+     * How close together pen tip taps are to count as a double or triple tap (ms, touch to touch; screen pixels),
+     * and how long the eraser end is held close to count as brought close (ms).
+     */
+    @ReactMethod
+    public void captureTaps(double gapMs, double nearPx, double eraserMs) {
+        CaptureMonitor.eraserMs = (long) eraserMs;
+        CaptureMonitor.tapGap = (long) gapMs;
+        CaptureMonitor.tapNear = (float) nearPx;
+    }
+
+    /**
+     * Auto-erase tap spots: the pen strokes NOTE has made since its count was `before` (-1: its log
+     * hasn't told of any stroke, so not known; -2: the pen has touched the screen again since the taps).
+     */
+    @ReactMethod
+    public void captureMarks(double before, Promise p) {
+        CaptureMonitor c = capture;
+        if (c == null || c.touchedSince) p.resolve(-2);
+        else p.resolve(HostLog.trailsSeen ? HostLog.inks - (int) before : -1);
+    }
+
+    /** Quick use: report the next stroke on the page once it's finished (ftCapture, gesture "used"). */
+    @ReactMethod
+    public void captureQuick(boolean on) {
+        main.post(() -> {
+            if (capture == null) return;
+            final CaptureMonitor c = capture;
+            HostLog.trailsToo = on ? type -> c.strokeMade() : null;
+            c.setQuick(on);
+        });
+    }
+
+    // ------------------------------------------------------------------ Quick Tap
+
+    /** Quick Tap is set to go back after one use somewhere: the input monitor has to run for that. */
+    private boolean quickTapWatch = false;
+
+    /** watch: see quickTapWatch. The times (ms) and the most taps that do something: see QuickTapPad. */
+    @ReactMethod
+    public void quickTapConfig(boolean watch, int tapMs, int pauseMs, int topTaps) {
+        QuickTapPad.tapMs = tapMs;
+        QuickTapPad.pauseMs = pauseMs;
+        QuickTapPad.topTaps = topTaps;
+        main.post(() -> {
+            if (quickTapWatch == watch) return;
+            quickTapWatch = watch;
+            if (watch) startWatching(); // knows when NOTE is in front
+            updateMonitor();
+        });
+    }
+
+    /** What Quick Tap read has been dealt with: clear it (known), or show "?" first. where: "toolbar", "alone" or "try". */
+    @ReactMethod
+    public void quickTapDone(int id, boolean known, String where) {
+        main.post(() -> {
+            if ("try".equals(where)) {
+                if (QuickPadView.trying != null) QuickPadView.trying.answered(id, known);
+            } else if ("alone".equals(where)) {
+                if (bubble != null) bubble.quickDone(id, known);
+            } else {
+                if (toolbar != null) toolbar.quickDone(id, known);
+                if (free != null) free.quickDone(id, known);
+            }
+        });
+    }
+
+    // Quick Tap on its own (QuickBubble), with the toolbar or without it.
+    private QuickBubble bubble;
+    private boolean bubbleOn = false;    // wanted, while NOTE is in front
+    private boolean penOnBubble = false; // the pen is over it or touching it: no ink anywhere
+
+    private boolean bubbleShown() {
+        return bubble != null && bubble.isUp();
+    }
+
+    /** size: 0 small, 1 medium, 2 large. moveMode: as for the toolbar. x, y: the big circle's middle, or -1. */
+    @ReactMethod
+    public void quickBubble(boolean on, int size, int moveMode, int x, int y) {
+        if (on) startWatching();
+        main.post(() -> {
+            if (on && bubble == null) bubble = new QuickBubble(ctx(), wm(), bubbleListener);
+            if (on) bubble.configure(size, moveMode, x, y);
+            if (bubbleOn == on) return;
+            bubbleOn = on;
+            syncVisibility();
+        });
+    }
+
+    private void showBubble() {
+        if (!bubbleShown()) bubble.show();
+    }
+
+    private void hideBubble() {
+        if (!bubbleShown()) return;
+        if (!barShown()) closeMenu(); // a message beside it
+        bubble.hide();
+        lastAreas = null;
+        if (areasInUse()) updateDisabledAreas();
+        else areas.execute(HostPen::clearDisabledAreas);
+    }
+
+    private final QuickBubble.Listener bubbleListener = new QuickBubble.Listener() {
+        @Override
+        public void onPen(boolean on) {
+            penOnBubble = on;
+            updateDisabledAreas();
+        }
+
+        @Override
+        public void onGear() {
+            WritableMap m = Arguments.createMap();
+            m.putString("button", "quickSettings");
+            emit("ftTap", m);
+        }
+
+        @Override
+        public void onDragStart() {
+            closeMenu();
+        }
+
+        @Override
+        public void onMoved(int x, int y) {
+            WritableMap m = Arguments.createMap();
+            m.putInt("x", x);
+            m.putInt("y", y);
+            emit("ftBubbleMoved", m);
+        }
+
+        @Override
+        public void onQuickTap(int id, int taps, List<int[]> strokes) {
+            WritableMap m = Arguments.createMap();
+            m.putInt("id", id);
+            m.putInt("taps", taps);
+            m.putString("strokes", QuickPadView.json(strokes));
+            m.putString("where", "alone");
+            emit("ftQuickTap", m);
+        }
+    };
 
     // ------------------------------------------------------------------ Back's page preview
     // While Back opens another note, a picture of that page covers the screen at once, so the switch
@@ -545,7 +710,7 @@ public class ToolbarModule extends ReactContextBaseJavaModule {
         if (previewShown) {
             previewShown = false;
             lastAreas = null;
-            if (toolbarAttached || magRect != null || settingsInkBlock) updateDisabledAreas();
+            if (areasInUse()) updateDisabledAreas();
             else areas.execute(HostPen::clearDisabledAreas);
         }
     }
@@ -568,7 +733,7 @@ public class ToolbarModule extends ReactContextBaseJavaModule {
                 if (magWin != null) magWin.setHidden(true);
             } else main.postDelayed(magBack, 400);
             lastAreas = null;
-            if (toolbarAttached || magRect != null || previewShown || settingsInkBlock) updateDisabledAreas();
+            if (areasInUse()) updateDisabledAreas();
             else areas.execute(HostPen::clearDisabledAreas);
         });
     }
@@ -576,7 +741,8 @@ public class ToolbarModule extends ReactContextBaseJavaModule {
     // ------------------------------------------------------------------ MagWrite
     // The box itself is MagWriteWindow; the page picture and page changes are in src/magwrite.ts.
 
-    private MagWriteWindow magWin;
+    private volatile MagWriteWindow magWin; // read on the capture thread too
+    private boolean magLeaving = false; // a stroke in MagWrite's box is going past its edge
     private boolean magFrameBlock = false; // the pen is over MagWrite's frame or the box's move button (hovering or touching)
     private volatile Rect magRect = null; // MagWrite's writing box: no ink there while it's open
 
@@ -665,41 +831,6 @@ public class ToolbarModule extends ReactContextBaseJavaModule {
 
     /** Whether prepareImage may save photos as JPEG (turned off if NOTE refuses one). */
     private static volatile boolean jpegOk = true;
-
-    /**
-     * "Insert as handwriting": a picture file redrawn as rows of pen strokes (see Filler). Resolves
-     * JSON {w, h, step, strokes: [[shade, x, y, x, y, …], …], points, cut, timing} in the picture's
-     * pixels (decoded to fit maxW x maxH), or "error: …".
-     */
-    @ReactMethod
-    public void fillImage(String src, double maxW, double maxH, double step, boolean cleanup, double maxStrokes, double maxPoints, Promise p) {
-        new Thread(() -> {
-            try {
-                long t0 = System.currentTimeMillis();
-                BitmapFactory.Options o = new BitmapFactory.Options();
-                o.inJustDecodeBounds = true;
-                BitmapFactory.decodeFile(src, o);
-                int sample = 1;
-                while (o.outWidth / (sample * 2) >= maxW && o.outHeight / (sample * 2) >= maxH) sample *= 2;
-                o = new BitmapFactory.Options();
-                o.inSampleSize = sample;
-                Bitmap b = BitmapFactory.decodeFile(src, o);
-                if (b == null) {
-                    p.resolve("error: this picture can't be read");
-                    return;
-                }
-                b = fitBitmap(b, (int) maxW, (int) maxH);
-                long t1 = System.currentTimeMillis();
-                String out = Filler.fill(b, (int) step, cleanup, (int) maxStrokes, (int) maxPoints);
-                b.recycle();
-                org.json.JSONObject j = new org.json.JSONObject(out);
-                j.put("timing", "decode " + (t1 - t0) + " ms, " + j.optString("timing"));
-                p.resolve(j.toString());
-            } catch (Throwable e) {
-                p.resolve("error: " + e);
-            }
-        }).start();
-    }
 
     @ReactMethod
     public void setPrepareJpeg(boolean ok) {
@@ -967,7 +1098,7 @@ public class ToolbarModule extends ReactContextBaseJavaModule {
     }
 
     @ReactMethod
-    public void pickerOpen(String title, double count, double start, boolean isNote) {
+    public void pickerOpen(String title, double count, double start, boolean inkToo) {
         main.post(() -> {
             if (picker == null) {
                 picker = new PagePickerWindow(ctx(), new PagePickerWindow.Listener() {
@@ -983,7 +1114,7 @@ public class ToolbarModule extends ReactContextBaseJavaModule {
                 });
             }
             try {
-                picker.open(title, (int) count, (int) start, isNote);
+                picker.open(title, (int) count, (int) start, inkToo);
                 pickerShown = true;
                 lastAreas = null;
                 updateDisabledAreas();
@@ -1010,7 +1141,7 @@ public class ToolbarModule extends ReactContextBaseJavaModule {
             if (!pickerShown) return;
             pickerShown = false;
             lastAreas = null;
-            if (toolbarAttached || magRect != null || previewShown || settingsInkBlock) updateDisabledAreas();
+            if (areasInUse()) updateDisabledAreas();
             else areas.execute(HostPen::clearDisabledAreas);
         });
     }
@@ -1055,6 +1186,10 @@ public class ToolbarModule extends ReactContextBaseJavaModule {
                 if (magWin == null) magWin = new MagWriteWindow(ctx(), magListener);
                 magWin.setHidden(settingsInkBlock);
                 magWin.open((int) height, (float) zoom, (float) x, (float) y, realPen);
+                HostLog.trails = type -> main.post(() -> {
+                    if (magWin != null) magWin.pageTrail(type);
+                });
+                updateMonitor(); // follows the pen on the page
                 p.resolve(true);
             } catch (Exception e) {
                 p.resolve("could not show the boxes: " + e);
@@ -1082,6 +1217,12 @@ public class ToolbarModule extends ReactContextBaseJavaModule {
     @ReactMethod
     public void magTiming(Promise p) {
         main.post(() -> p.resolve(magWin != null ? magWin.timing() : "not opened yet"));
+    }
+
+    /** For the report: strokes made on the page itself that the box followed. */
+    @ReactMethod
+    public void magPagePen(Promise p) {
+        main.post(() -> p.resolve(magWin != null ? magWin.pageShown + " shown at once, " + magWin.pageDropped + " taken back" : "not opened yet"));
     }
 
     @ReactMethod
@@ -1121,19 +1262,19 @@ public class ToolbarModule extends ReactContextBaseJavaModule {
         });
     }
 
-    /** Whether a finger can use the buttons on MagWrite's box (else only the pen). */
+    /** What the pen's tip does on the page: 0 writes, 10 / 11 / 12 erases (spot, stroke, region), -1 neither. */
     @ReactMethod
-    public void magSetFingers(boolean on) {
+    public void magSetPageTool(double tool) {
         main.post(() -> {
-            if (magWin != null) magWin.setFingerButtons(on);
+            if (magWin != null) magWin.setPageTool((int) tool);
         });
     }
 
-    /** A picture of the whole page for the box; strokes numbered up to upTo are in it. */
+    /** A picture of the whole page for the box; strokes numbered up to upTo are in it, and what was written on the page before asOf. */
     @ReactMethod
-    public void magSetPage(String path, double upTo) {
+    public void magSetPage(String path, double upTo, double asOf) {
         main.post(() -> {
-            if (magWin != null && magWin.isOpen()) magWin.setPage(path, (int) upTo);
+            if (magWin != null && magWin.isOpen()) magWin.setPage(path, (int) upTo, (long) asOf);
         });
     }
 
@@ -1168,13 +1309,87 @@ public class ToolbarModule extends ReactContextBaseJavaModule {
         });
     }
 
+    private static float[] floats(ReadableArray a) {
+        float[] f = new float[a == null ? 0 : a.size()];
+        for (int j = 0; j < f.length; j++) f[j] = (float) a.getDouble(j);
+        return f;
+    }
+
+    private static java.util.List<float[]> lists(ReadableArray a) {
+        java.util.List<float[]> list = new java.util.ArrayList<>();
+        for (int i = 0; a != null && i < a.size(); i++) if (a.getArray(i) != null) list.add(floats(a.getArray(i)));
+        return list;
+    }
+
+    /** Whether the box's Undo and Redo have something to do. */
+    @ReactMethod
+    public void magSetSteps(boolean undo, boolean redo) {
+        main.post(() -> {
+            if (magWin != null) magWin.setSteps(undo, redo);
+        });
+    }
+
+    /** Undo took these off the page: [[id, width, x, y, x, y, …], …] in screen pixels. */
+    @ReactMethod
+    public void magTakeBack(ReadableArray strokes) {
+        java.util.List<float[]> list = lists(strokes);
+        main.post(() -> {
+            if (magWin != null && magWin.isOpen()) magWin.takeBack(list);
+        });
+    }
+
+    /** Undo put these on the page again: [{id, width, color, marker, points, parts}, …] in screen pixels. */
+    @ReactMethod
+    public void magShow(ReadableArray strokes) {
+        java.util.List<Runnable> show = new java.util.ArrayList<>();
+        for (int i = 0; i < strokes.size(); i++) {
+            com.facebook.react.bridge.ReadableMap m = strokes.getMap(i);
+            if (m == null) continue;
+            int id = (int) m.getDouble("id"), argb = PenIcon.argbOf((int) m.getDouble("color"));
+            float width = (float) m.getDouble("width");
+            boolean marker = m.getBoolean("marker");
+            float[] pts = floats(m.getArray("points"));
+            java.util.List<float[]> parts = lists(m.getArray("parts"));
+            show.add(() -> magWin.show(id, pts, width, argb, marker, parts));
+        }
+        main.post(() -> {
+            if (magWin != null && magWin.isOpen()) for (Runnable r : show) r.run();
+        });
+    }
+
+    @ReactMethod
+    public void magNotice(String m) {
+        main.post(() -> {
+            if (magWin != null && magWin.isOpen()) magWin.setNotice(m);
+        });
+    }
+
+    /** The real shape of a line in the box: [[x, y, x, y, …], …] in screen pixels (id: the stroke's number; below 0: written on the page). */
+    @ReactMethod
+    public void magOutline(double id, ReadableArray parts) {
+        java.util.List<float[]> list = new java.util.ArrayList<>();
+        for (int i = 0; i < parts.size(); i++) {
+            ReadableArray a = parts.getArray(i);
+            if (a == null) continue;
+            float[] f = new float[a.size()];
+            for (int j = 0; j < f.length; j++) f[j] = (float) a.getDouble(j);
+            list.add(f);
+        }
+        main.post(() -> {
+            if (magWin != null && magWin.isOpen()) magWin.outline((int) id, list);
+        });
+    }
+
     private void closeMag(String why) {
         boolean was = magWin != null && magWin.isOpen();
         if (magWin != null) magWin.close();
         magRect = null;
         magFrameBlock = false;
+        magLeaving = false;
+        HostLog.trails = null;
+        updateMonitor();
         lastAreas = null;
-        if (toolbarAttached || magRect != null || previewShown || settingsInkBlock) updateDisabledAreas();
+        if (areasInUse()) updateDisabledAreas();
         else areas.execute(HostPen::clearDisabledAreas);
         if (was) {
             WritableMap m = Arguments.createMap();
@@ -1204,6 +1419,13 @@ public class ToolbarModule extends ReactContextBaseJavaModule {
         public void onEraser() {
             WritableMap m = Arguments.createMap();
             m.putString("kind", "eraser");
+            emit("magEvent", m);
+        }
+
+        @Override
+        public void onUndo(boolean redo) {
+            WritableMap m = Arguments.createMap();
+            m.putString("kind", redo ? "redo" : "undo");
             emit("magEvent", m);
         }
 
@@ -1269,6 +1491,38 @@ public class ToolbarModule extends ReactContextBaseJavaModule {
         }
 
         @Override
+        public void onLeaving(boolean on) {
+            if (magLeaving == on) return;
+            magLeaving = on;
+            updateDisabledAreas();
+        }
+
+        @Override
+        public boolean inkBlocked() {
+            return (toolbarAttached && penOnTabBlock) || (freeShown() && free.penOnQuick()) || penOnBubble || penDragInkBlock || previewShown || settingsInkBlock || pickerShown || magFrameBlock;
+        }
+
+        @Override
+        public void onPageStroke(int id, float[] xy, long began) {
+            WritableMap m = Arguments.createMap();
+            m.putString("kind", "pageStroke");
+            m.putInt("id", id);
+            m.putDouble("began", began);
+            m.putArray("points", arr(xy));
+            emit("magEvent", m);
+        }
+
+        @Override
+        public void onPageErase(float[] xy, int mode, long began) {
+            WritableMap m = Arguments.createMap();
+            m.putString("kind", "pageErase");
+            m.putInt("mode", mode);
+            m.putDouble("began", began);
+            m.putArray("points", arr(xy));
+            emit("magEvent", m);
+        }
+
+        @Override
         public void onPenNear(boolean near) {
             WritableMap m = Arguments.createMap();
             m.putString("kind", "pen");
@@ -1281,15 +1535,19 @@ public class ToolbarModule extends ReactContextBaseJavaModule {
     public void captureStats(Promise p) {
         main.post(() -> p.resolve((capture != null ? capture.stats() : "Input monitor: off")
                 + "\nSide bar: " + (sideBar != null ? sideBar.status : "off")
+                + "\nStylus button: " + (penLog != null ? penLog.status() : "off")
                 + "\nToolbar touch area: " + ToolbarView.touchRegionStatus));
     }
 
     private void updateMonitor() {
-        boolean want = captureOn || magGestures || TestRecorder.isActive();
+        boolean want = captureOn || quickTapWatch || magGestures || TestRecorder.isActive() || (magWin != null && magWin.isOpen());
         if (want && capture == null) {
             capture = new CaptureMonitor(ctx(), new CaptureMonitor.Listener() {
                 @Override
                 public void onGesture(String gesture, String words) {
+                    // Two fingers on the Freeform buttons, moving one of them: not a gesture on the page.
+                    FreeToolbar own = free;
+                    if (own != null && gesture.startsWith("f") && own.handlingFingers()) return;
                     if (gesture.endsWith("Spread") || gesture.endsWith("Pinch")) {
                         if (settingsInkBlock) return; // fingers on Settings, not on the note
                         boolean two = gesture.startsWith("f2");
@@ -1303,7 +1561,7 @@ public class ToolbarModule extends ReactContextBaseJavaModule {
                         }
                         return;
                     }
-                    if (!captureOn) return;
+                    if (!captureOn && !(quickTapWatch && "used".equals(gesture))) return;
                     WritableMap m = Arguments.createMap();
                     m.putString("gesture", gesture);
                     m.putString("words", words);
@@ -1311,8 +1569,24 @@ public class ToolbarModule extends ReactContextBaseJavaModule {
                 }
 
                 @Override
+                public void onTaps(String gesture, String words, String taps) {
+                    if (!captureOn) return;
+                    WritableMap m = Arguments.createMap();
+                    m.putString("gesture", gesture);
+                    m.putString("words", words);
+                    m.putString("taps", taps);
+                    emit("ftCapture", m);
+                }
+
+                @Override
                 public boolean noteInFront() {
                     return noteInFront;
+                }
+
+                @Override
+                public void onPenTouch(android.view.MotionEvent ev, int action, int tool) {
+                    MagWriteWindow w = magWin;
+                    if (w != null) w.pagePen(ev, action, tool);
                 }
             });
         }
@@ -1339,7 +1613,7 @@ public class ToolbarModule extends ReactContextBaseJavaModule {
     public void hoverStats(Promise p) {
         main.post(() -> {
             WritableMap m = Arguments.createMap();
-            m.putInt("events", toolbar != null ? toolbar.hoverEventCount() : 0);
+            m.putInt("events", (toolbar != null ? toolbar.hoverEventCount() : 0) + (free != null ? free.hoverEventCount() : 0));
             m.putBoolean("near", penOverToolbar);
             m.putString("fast", EinkFast.lastResult);
             p.resolve(m);
@@ -1413,10 +1687,15 @@ public class ToolbarModule extends ReactContextBaseJavaModule {
 
     private void syncVisibility() {
         boolean want = enabled && noteInFront;
-        if (want && !toolbarAttached) attachToolbar();
-        else if (!want && toolbarAttached) detachToolbar();
+        boolean one = freeJson.isEmpty();
+        if (toolbarAttached && !(want && one)) detachToolbar();
+        if (freeShown() && !(want && !one)) hideFree();
+        if (want && one && !toolbarAttached) attachToolbar();
+        else if (want && !one && !freeShown()) showFree();
+        if (bubbleOn && noteInFront) showBubble();
+        else hideBubble();
         WritableMap m = Arguments.createMap();
-        m.putBoolean("visible", toolbarAttached);
+        m.putBoolean("visible", barShown() || bubbleShown());
         m.putString("pkg", frontPkg);
         m.putString("activity", frontActivity);
         emit("ftVisible", m);
@@ -1428,7 +1707,101 @@ public class ToolbarModule extends ReactContextBaseJavaModule {
     private boolean appliedGap = false;
     private int appliedTurn = 0;
 
+    private boolean freeShown() {
+        return free != null && free.isUp();
+    }
+
+    /** The toolbar is on the screen, in one piece or as separate buttons. */
+    private boolean barShown() {
+        return toolbarAttached || freeShown();
+    }
+
+    private void configureFree() {
+        FreeToolbar.Look l = new FreeToolbar.Look();
+        l.size = sizeLevel;
+        l.penType = penType;
+        l.penColor = penColor;
+        l.penLabel = penLabel;
+        l.customs = customsJson;
+        l.activeTool = activeTool;
+        l.eraserRegion = eraserRegion;
+        l.holdSettings = holdSettings;
+        List<String> ids = new ArrayList<>(java.util.Arrays.asList(tools.split(",")));
+        ids.remove("");
+        if (showSettings) ids.add(ToolbarView.SETTINGS);
+        try {
+            org.json.JSONArray a = new org.json.JSONArray(customsJson);
+            for (int i = 0; i < a.length(); i++) ids.add(a.getJSONObject(i).getString("id"));
+        } catch (Exception e) {
+            Log.w(TAG, "custom buttons: " + e);
+        }
+        free.configure(ids, freeJson, l);
+        updateDisabledAreas();
+    }
+
+    private void showFree() {
+        if (free == null) {
+            free = new FreeToolbar(ctx(), wm(), new FreeToolbar.Listener() {
+                @Override
+                public void onTap(String button) {
+                    WritableMap m = Arguments.createMap();
+                    m.putString("button", button);
+                    emit("ftTap", m);
+                }
+
+                @Override
+                public void onHoldSettings() {
+                    onTap("settingsHold");
+                }
+
+                @Override
+                public void onQuickTap(int id, int taps, List<int[]> strokes) {
+                    WritableMap m = Arguments.createMap();
+                    m.putInt("id", id);
+                    m.putInt("taps", taps);
+                    m.putString("strokes", QuickPadView.json(strokes));
+                    emit("ftQuickTap", m);
+                }
+
+                @Override
+                public void onPen() {
+                    updateDisabledAreas();
+                }
+
+                @Override
+                public void onDragStart() {
+                    closeMenu();
+                    emit("ftMenuClosed", Arguments.createMap());
+                }
+
+                @Override
+                public void onMoved(String key, int x, int y, int w, int h) {
+                    WritableMap m = Arguments.createMap();
+                    m.putString("button", key);
+                    m.putInt("x", x);
+                    m.putInt("y", y);
+                    m.putInt("w", w);
+                    m.putInt("h", h);
+                    emit("ftFreeMoved", m);
+                }
+            });
+        }
+        configureFree();
+        free.show();
+        updateDisabledAreas();
+    }
+
+    private void hideFree() {
+        closeMenu();
+        free.hide();
+        lastAreas = null;
+        if (areasInUse()) updateDisabledAreas();
+        else areas.execute(HostPen::clearDisabledAreas);
+    }
+
     private void applyConfig() {
+        if (freeJson.isEmpty() ? freeShown() : toolbarAttached) syncVisibility(); // the other kind of layout
+        if (freeShown()) configureFree();
         if (toolbar == null) return;
         Rect before = toolbarAttached ? toolbarRect() : null;
         int oldShape = toolbar.shape();
@@ -1440,7 +1813,9 @@ public class ToolbarModule extends ReactContextBaseJavaModule {
         toolbar.setPenType(penType);
         toolbar.setPenColor(penColor);
         toolbar.setHoldForSettings(holdSettings);
+        toolbar.setTabSettings(tabSettings);
         toolbar.setUserDesign(userDesignJson);
+        toolbar.setTools(tools);
         toolbar.setCustoms(customsJson);
         if (fixedShape >= 0) toolbar.setTailUp(false);
         toolbar.setShape(shownShape());
@@ -1481,6 +1856,15 @@ public class ToolbarModule extends ReactContextBaseJavaModule {
                     WritableMap m = Arguments.createMap();
                     m.putString("button", button);
                     emit("ftTap", m);
+                }
+
+                @Override
+                public void onQuickTap(int id, int taps, java.util.List<int[]> strokes) {
+                    WritableMap m = Arguments.createMap();
+                    m.putInt("id", id);
+                    m.putInt("taps", taps);
+                    m.putString("strokes", QuickPadView.json(strokes));
+                    emit("ftQuickTap", m);
                 }
 
                 @Override
@@ -1546,7 +1930,9 @@ public class ToolbarModule extends ReactContextBaseJavaModule {
         toolbar.setEraserRegion(eraserRegion);
         toolbar.setActiveTool(activeTool);
         toolbar.setHoldForSettings(holdSettings);
+        toolbar.setTabSettings(tabSettings);
         toolbar.setUserDesign(userDesignJson);
+        toolbar.setTools(tools);
         toolbar.setCustoms(customsJson);
         toolbar.setShape(shownShape());
         toolbar.configure(sizeLevel, showSettings, moveMode, penLabel);
@@ -1585,6 +1971,7 @@ public class ToolbarModule extends ReactContextBaseJavaModule {
     private void detachToolbar() {
         endDrag(); // a drag cut off by hiding the toolbar must not leave fast mode on
         closeMenu();
+        toolbar.quickReset();
         try {
             wm().removeView(toolbar);
         } catch (Exception e) {
@@ -1594,7 +1981,7 @@ public class ToolbarModule extends ReactContextBaseJavaModule {
         penOverToolbar = false;
         lastAreas = new ArrayList<Rect>().toString(); // the clear below leaves no areas
         areas.execute(HostPen::clearDisabledAreas); // same lane as updates, so it always comes last
-        if (magRect != null || previewShown || settingsInkBlock) {
+        if (areasInUse()) {
             lastAreas = null;
             updateDisabledAreas(); // what still needs blocking (Settings open, the box, a preview)
         }
@@ -1873,12 +2260,17 @@ public class ToolbarModule extends ReactContextBaseJavaModule {
                 toolbarParams.x + toolbar.viewWidth(), toolbarParams.y + toolbar.viewHeight());
     }
 
+    /** Something of ours is on the screen that blocks ink somewhere, or will when the pen comes to it. */
+    private boolean areasInUse() {
+        return barShown() || bubbleShown() || magRect != null || previewShown || settingsInkBlock || pickerShown;
+    }
+
     /** Tell NOTE not to ink under the toolbar (and the open menu). */
     private void updateDisabledAreas() {
-        if (!toolbarAttached && magRect == null && !previewShown && !settingsInkBlock && !pickerShown) return;
+        if (!areasInUse()) return;
         final List<Rect> rects = new ArrayList<>();
-        if (magRect != null) rects.add(new Rect(magRect)); // MagWrite's writing box
-        if ((toolbarAttached && penOnTabBlock) || penDragInkBlock || previewShown || settingsInkBlock || pickerShown || magFrameBlock) {
+        if (magRect != null) rects.add(new Rect(magRect)); // MagWrite's writing box, with the narrow strips around it
+        if ((toolbarAttached && penOnTabBlock) || (freeShown() && free.penOnQuick()) || penOnBubble || penDragInkBlock || previewShown || settingsInkBlock || pickerShown || magFrameBlock || magLeaving) {
             int[] sz = screenSize();
             rects.add(new Rect(0, 0, sz[0], sz[1])); // pen dragging the toolbar, or a page preview showing
         }
@@ -1892,7 +2284,8 @@ public class ToolbarModule extends ReactContextBaseJavaModule {
                 rects.add(r);
             }
         }
-        if (toolbarAttached && menu != null && penOverMenu) rects.add(new Rect(menuRect));
+        if (freeShown()) rects.addAll(free.noInkRects());
+        if (menu != null && penOverMenu) rects.add(new Rect(menuRect));
         String key = rects.toString();
         if (key.equals(lastAreas)) return;
         lastAreas = key;
@@ -1906,7 +2299,7 @@ public class ToolbarModule extends ReactContextBaseJavaModule {
 
     @SuppressWarnings("deprecation")
     private void openMenu(String json) {
-        if (menu != null && toolbarAttached) {
+        if (menu != null && menuBeside() != null) {
             // A panel is already open: swap its contents in place instead of closing and
             // reopening the window, which made the panel blink on e-ink.
             menu.setEntries(json);
@@ -1920,7 +2313,7 @@ public class ToolbarModule extends ReactContextBaseJavaModule {
             return;
         }
         closeMenu(false);
-        if (!toolbarAttached) return;
+        if (menuBeside() == null) return;
         float scale = SCALES[Math.max(0, Math.min(2, sizeLevel))];
         menu = new OptionMenu(ctx(), scale, json, new OptionMenu.Listener() {
             @Override
@@ -1976,6 +2369,8 @@ public class ToolbarModule extends ReactContextBaseJavaModule {
                 // A touch on the toolbar is handled by its tap (JS decides); anything else closes.
                 int sx = Math.round(x) + menuParams.x, sy = Math.round(y) + menuParams.y;
                 if (toolbarAttached && toolbarRect().contains(sx, sy)) return;
+                if (freeShown() && free.contains(sx, sy)) return;
+                if (bubbleShown() && bubble.rect().contains(sx, sy)) return;
                 if (menu != null && menu.keepOpen) return; // Keep open: only ✕ or the button closes it
                 closeMenu();
                 emit("ftMenuClosed", Arguments.createMap());
@@ -2004,6 +2399,12 @@ public class ToolbarModule extends ReactContextBaseJavaModule {
         }
     }
 
+    /** Panels and messages open beside the toolbar, or beside Quick Tap's own button when that's off. */
+    private Rect menuBeside() {
+        Rect f = freeShown() ? free.rect() : null;
+        return toolbarAttached ? toolbarRect() : f != null ? f : bubbleShown() ? bubble.rect() : null;
+    }
+
     /** Size the panel to its contents and put it beside the toolbar, fully on screen. */
     private void placeMenu() {
         menu.measure(View.MeasureSpec.UNSPECIFIED, View.MeasureSpec.UNSPECIFIED);
@@ -2011,7 +2412,7 @@ public class ToolbarModule extends ReactContextBaseJavaModule {
         int[] s = screenSize();
         float dp = ctx().getResources().getDisplayMetrics().density;
         int gap = Math.round(8 * dp);
-        Rect t = toolbarRect();
+        Rect t = menuBeside();
         int x, y;
         SharedPreferences pp = prefs();
         if (menu.hasGrip() && pp.contains("penPanelX")) {
@@ -2069,10 +2470,13 @@ public class ToolbarModule extends ReactContextBaseJavaModule {
         main.post(() -> {
             if (capture != null) capture.stop();
             if (sideBar != null) sideBar.stop();
+            if (penLog != null) penLog.stop();
         });
         if (hostLog != null) hostLog.stop();
         main.post(() -> {
             if (toolbarAttached) detachToolbar();
+            if (freeShown()) hideFree();
+            hideBubble();
             if (magWin != null) magWin.close();
         });
         super.invalidate();

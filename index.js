@@ -8,6 +8,7 @@ import { name as appName } from './app.json';
 import { PluginManager } from 'sn-plugin-lib';
 import { startToolbar, toggleShown } from './src/controller';
 import { startCapture } from './src/capture';
+import { startQuickTap } from './src/quicktap';
 import { startMagWrite } from './src/magwrite';
 
 AppRegistry.registerComponent(appName, () => App);
@@ -35,6 +36,7 @@ async function start() {
   });
   await startToolbar();
   startCapture(); // Settings > Capture (test bed)
+  startQuickTap(); // the Quick Tap custom button
   startMagWrite(); // Settings > MagWrite
 }
 

@@ -4,6 +4,7 @@ import android.content.Context;
 import android.os.Handler;
 import android.os.HandlerThread;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.view.Display;
 import android.view.InputChannel;
 import android.view.InputEvent;
@@ -21,31 +22,51 @@ import java.util.Set;
  * Capture (test bed for a future, separate plugin): watches every touch, pen and button event on
  * the screen through an Android input monitor, without taking them from NOTE, and reports
  * gestures by id (the list is in src/capture.ts, CAPTURE_EVENTS):
- *   button while hovering: btnClick1/2/3, btnHold (2 s), arriveHeld (held as the pen comes near)
- *   button while writing:  btnStroke (reported when the stroke ends)
- *   pen tip:               penDouble, penTriple, penHold (still for 1 s)
- *   eraser end:            eraserNear, eraserDouble
+ *   button while hovering: btnClick1/2/3
+ *   pen tip:               penTap, penDouble, penTriple, penHold (still for 1 s)
+ *   eraser end:            eraserNear, eraserDouble, eraserTriple
  *   fingers:               fTap1/2/3, f2Tap, f2Double, f3Double, f4Double, fLong (1 s)
+ *   used                   a stroke was made on the page while waiting for one (setQuick; a shortcut's Quick use)
  *   away                   the pen left the screen's range (for "return to the previous tool")
  *   spread / pinch:        f2Spread, f2Pinch, f3Spread, f3Pinch (for MagWrite; words: "x,y" center)
- * Side bar gestures come from SideBarWatcher. What a gesture does is decided in JS.
+ * Android tells it of the pen only while it touches; the button and the pen's coming and going are from
+ * PenLog (penKey). Side bar gestures come from SideBarWatcher. What a gesture does is decided in JS.
  * Unofficial: an input monitor is a hidden Android feature for system apps; the plugin host runs
  * as the system user, so it may be allowed.
  */
 final class CaptureMonitor {
     interface Listener {
         void onGesture(String gesture, String words);
+        /**
+         * A double or triple tap of the pen's tip, in place of onGesture. taps: "left,top,right,bottom,moved,count,inks":
+         * where they touched down, how far the pen moved at most, how many, and HostLog.inks from before them.
+         */
+        default void onTaps(String gesture, String words, String taps) { onGesture(gesture, words); }
         /** The pen left the screen at x, y (NOTE in front). */
         default void onPenUp(int x, int y) {}
         boolean noteInFront();
+        /** A pen touch anywhere on the screen, on the capture thread (NOTE in front). */
+        default void onPenTouch(MotionEvent ev, int action, int tool) {}
     }
 
     private static final long CLICK_MS = 400;       // press to release, for a click or tap
+    private static final long PRESS_MS = 500;       // the same for the stylus button
+    private static final long HELD_MS = 40;         // the button is down this soon after the pen arrives: it was held already
     private static final long MULTI_MS = 350;       // wait for another click or tap
     private static final long AWAY_MS = 120;        // hover exit with no pen event after it: out of range
-    private static final long BTN_HOLD_MS = 2000;
+    private static final long QUICK_MS = 40;         // NOTE takes in the stroke before its tool is changed
     private static final long PEN_HOLD_MS = 1000;
     private static final long FINGER_HOLD_MS = 1000;
+
+    /**
+     * Pen tip taps count together (double, triple) when each touches down within tapGap ms of the one
+     * before touching down, and all of them are within tapNear pixels of each other (Settings > Shortcuts > Pen tip; the try
+     * window there, joinTaps in src/capture.ts, has the same rule).
+     */
+    static volatile long tapGap = 250;
+    static volatile float tapNear = 24;
+    /** How long the eraser end is held close, without touching, before it counts as brought close (0: at once). */
+    static volatile long eraserMs = 0;
 
     private final Listener listener;
     private final Handler main = new Handler(Looper.getMainLooper());
@@ -157,7 +178,10 @@ final class CaptureMonitor {
         if (a == MotionEvent.ACTION_BUTTON_PRESS || a == MotionEvent.ACTION_BUTTON_RELEASE) buttonEvents++;
         record(ev, a, tool);
         if (!listener.noteInFront()) return;
-        if (pen) penEvent(ev, a, tool);
+        if (pen) {
+            penEvent(ev, a, tool);
+            if (!hoverEvt) listener.onPenTouch(ev, a, tool);
+        }
         else if (tool == MotionEvent.TOOL_TYPE_FINGER) fingerEvent(ev, a);
     }
 
@@ -213,7 +237,7 @@ final class CaptureMonitor {
         long now = System.currentTimeMillis();
         work.removeCallbacks(c.done);
         boolean near = !placed || Math.hypot(x - c.x, y - c.y) < 15 * pxPerMm;
-        if (c.count > 0 && now - c.lastAt < MULTI_MS + CLICK_MS && near) c.count++;
+        if (c.count > 0 && now - c.lastAt < MULTI_MS + PRESS_MS && near) c.count++;
         else {
             c.count = 1;
             c.x = x;
@@ -231,113 +255,319 @@ final class CaptureMonitor {
         work.removeCallbacks(c.done);
         int n = Math.min(c.count, c.ids.length);
         c.count = 0;
-        if (n > 0 && c.ids[n - 1] != null) gesture(c.ids[n - 1], c.words[n - 1]);
+        if (n < 1 || c.ids[n - 1] == null) return;
+        if (c != tipTaps || n < 2) {
+            gesture(c.ids[n - 1], c.words[n - 1]);
+            return;
+        }
+        touchedSince = touching;
+        final String g = c.ids[n - 1], words = c.words[n - 1];
+        final String taps = Math.round(tipL) + "," + Math.round(tipT) + "," + Math.round(tipR) + "," + Math.round(tipB) + "," + Math.round(tipMoved) + "," + n + "," + tipInks;
+        if (TestRecorder.isActive()) TestRecorder.add("CAPTURE", g + " (" + words + ") " + taps);
+        main.post(() -> listener.onTaps(g, words, taps));
     }
 
     // ---------------------------------------------------------------- pen
 
-    private boolean inRange, touching, arrivedHeld, holdFiredFlag, btnInStroke;
+    private final Counter tipTaps = new Counter(this, "tip", new String[]{"penTap", "penDouble", "penTriple"},
+            new String[]{"Pen tip tap", "Pen tip double tap", "Pen tip triple tap"});
+    private int penDownInks; // HostLog.inks when the pen touched down
+    private long tipDown; // when the latest of them touched down (the event's own time)
+    private int tipChecks = 0; // taps being checked for our own windows
+    private float tipL, tipT, tipR, tipB, tipMoved; // where they touched down together, and the most the pen moved in one
+    private final float[] tipX = new float[3], tipY = new float[3]; // where each did
+    private int tipInks; // HostLog.inks before the first
+    /** The pen has touched the screen since the latest double or triple tap was told of. */
+    volatile boolean touchedSince = false;
+
+    /** A tap of the pen's tip that touched down at `down` (uptime). */
+    private void tipTap(long down, float x, float y, float moved, int inks) {
+        Counter c = tipTaps;
+        work.removeCallbacks(tipDone);
+        boolean together = down - tipDown <= tapGap;
+        for (int i = 0; i < c.count; i++) if (Math.hypot(x - tipX[i], y - tipY[i]) > tapNear) together = false;
+        if (c.count > 0 && !together) finish(c); // the ones before are done
+        if (c.count == 0) {
+            tipL = tipR = x;
+            tipT = tipB = y;
+            tipMoved = 0;
+            tipInks = inks;
+        }
+        tipX[c.count] = x;
+        tipY[c.count] = y;
+        c.count++;
+        tipL = Math.min(tipL, x);
+        tipT = Math.min(tipT, y);
+        tipR = Math.max(tipR, x);
+        tipB = Math.max(tipB, y);
+        tipMoved = Math.max(tipMoved, moved);
+        tipDown = down;
+        boolean higher = false;
+        for (int i = c.count; i < c.ids.length; i++) if (enabled.contains(c.ids[i])) higher = true;
+        if (!higher) finish(c);
+        else work.postDelayed(tipDone, Math.max(0, down + tapGap - SystemClock.uptimeMillis()));
+    }
+
+    /** No other tap can join any more, unless one touched down in time and isn't known to be one yet. */
+    private final Runnable tipDone = this::tipDone;
+
+    private void tipDone() {
+        if (tipTaps.count == 0) return;
+        if (tipChecks > 0 || (touching && System.currentTimeMillis() - penDownAt < CLICK_MS)) work.postDelayed(tipDone, 20);
+        else finish(tipTaps);
+    }
+
+    private boolean inRange, touching, arrivedHeld;
     private int lastButtons;
     private long pressAt, penDownAt;
     private boolean pressWhileTouching;
     private float penDownX, penDownY, penMaxMove;
     private int penTool;
+    private int nearTool; // the end that is at the screen, hovering or touching
     /** What the latest pen stroke is made with: 0 the tip, 1 the eraser end, 2 the tip with the button held (for HostLog). */
     static volatile int strokeWith = 0;
 
-    private final Runnable awayCheck = () -> {
+    private final Runnable awayCheck = this::checkAway;
+    private boolean leaving; // the pen has gone, maybe only for a moment
+    private final Runnable eraserClose = this::eraserClose;
+
+    private void eraserCame() {
+        work.removeCallbacks(eraserClose);
+        if (eraserMs <= 0) gesture("eraserNear", "Eraser end came near the screen");
+        else work.postDelayed(eraserClose, eraserMs);
+    }
+
+    /** Held close long enough. Touching the screen meanwhile ends it: that's erasing. */
+    private void eraserClose() {
+        if (!inRange || touching || nearTool != MotionEvent.TOOL_TYPE_ERASER || !listener.noteInFront()) return;
+        if (leaving) work.postDelayed(eraserClose, 20); // told apart from really leaving by checkAway
+        else gesture("eraserNear", String.format(Locale.US, "Eraser end held close for %.2f s", eraserMs / 1000.0));
+    }
+
+    private void checkAway() {
         if (!inRange) return;
+        if (keyed && touching && System.currentTimeMillis() - goneAt < 1000) { // its lift is still to come
+            work.postDelayed(awayCheck, AWAY_MS);
+            return;
+        }
+        if (keyed) touching = false; // or was missed: another app was in front
+        work.removeCallbacks(eraserClose);
         inRange = false;
         arrivedHeld = false;
-        gesture("away", "Pen left the screen");
-    };
+        lastButtons = 0;
+        quickUsed(); // if it waited for the eraser end to go away
+        if (listener.noteInFront()) gesture("away", "Pen left the screen");
+    }
 
-    private final Runnable btnHold = () -> {
-        holdFiredFlag = true;
-        gesture("btnHold", "Stylus button held 2 s while hovering");
-    };
+    // Android tells of the pen only while it touches the screen. The button, and the pen coming near and
+    // leaving, are told by PenLog; once it has told of anything, those aren't taken from touches any more.
+    private volatile boolean keyed = false;
+    private long nearAt, goneAt, penUpAt;
+
+    void penKey(String key, boolean down, long at) {
+        Handler w = work;
+        if (w != null) w.post(() -> penKeyed(key, down, at));
+    }
+
+    private void penKeyed(String key, boolean down, long at) {
+        keyed = true;
+        if (!"BTN_STYLUS".equals(key)) {
+            if (!down) {
+                goneAt = System.currentTimeMillis();
+                leaving = true;
+                work.removeCallbacks(awayCheck);
+                work.postDelayed(awayCheck, AWAY_MS);
+                return;
+            }
+            work.removeCallbacks(awayCheck);
+            leaving = false;
+            int end = "BTN_TOOL_RUBBER".equals(key) ? MotionEvent.TOOL_TYPE_ERASER : MotionEvent.TOOL_TYPE_STYLUS;
+            boolean came = !inRange || nearTool != end;
+            inRange = true;
+            nearTool = end;
+            if (end != MotionEvent.TOOL_TYPE_ERASER) work.removeCallbacks(eraserClose);
+            nearAt = at;
+            if (came && end == MotionEvent.TOOL_TYPE_ERASER && listener.noteInFront()) eraserCame();
+            return;
+        }
+        Counter c = counter("button", new String[]{"btnClick1", "btnClick2", "btnClick3"},
+                new String[]{"Stylus button press while hovering", "Stylus button double press while hovering",
+                        "Stylus button triple press while hovering"});
+        if (down) {
+            if (lastButtons != 0) return;
+            lastButtons = 1;
+            pressAt = at;
+            arrivedHeld = at - nearAt < HELD_MS;
+            work.removeCallbacks(c.done); // another press has begun: it may join the ones before
+            return;
+        }
+        if (lastButtons == 0) return;
+        lastButtons = 0;
+        // Used for erasing or selecting (the pen touched meanwhile), or held: not a press.
+        boolean press = listener.noteInFront() && !arrivedHeld && !touching && penUpAt < pressAt && at - pressAt < PRESS_MS;
+        arrivedHeld = false;
+        if (press) hit(c, 0, 0, false);
+        else if (c.count > 0) finish(c);
+        if (quickMade) work.postDelayed(quickDone, QUICK_MS);
+    }
+
+    /**
+     * Do this unless the touch was on the toolbar, its panels or MagWrite's windows: a tap there chooses
+     * something, and a shortcut would change it again. They have noted the touch by the time this looks.
+     */
+    private void notOurs(long began, Runnable then) {
+        work.postDelayed(() -> {
+            if (!OwnTouches.has(began)) then.run();
+        }, 50);
+    }
+
+    private long penBegan; // when the pen touched down (the event's own time)
 
     private final Runnable penHold = () -> {
-        if (touching && penMaxMove < 2 * pxPerMm) {
+        if (touching && penMaxMove < 2 * pxPerMm && !isUse() && !OwnTouches.has(penBegan)) {
             gesture("penHold", "Pen tip pressed and held still 1 s");
             penMaxMove = Float.MAX_VALUE; // not a tap any more
         }
     };
 
+    // Quick use: tell once a stroke that began after setQuick(true) is finished on the page. NOTE's log
+    // says that it was one (a tap on NOTE's buttons or our windows isn't); without the log, the pen lifting does.
+    // That stroke is no gesture itself, or erasing with a tap would set off the pen tip's tap shortcut again.
+    // The eraser end, or the tip with the button held: NOTE set their eraser when they came, and the tool to
+    // go back to would replace it (and write), so it's told once they are gone.
+    private volatile boolean quick = false;
+    private volatile long quickSince = 0;
+    private boolean quickMade = false;
+
+    void setQuick(boolean on) {
+        quickSince = System.currentTimeMillis();
+        quick = on;
+        Handler w = work;
+        if (w != null) w.post(() -> quickMade = false);
+    }
+
+    /** The pen is down (or just lifted) for the one use a Quick use shortcut waits for. */
+    private boolean isUse() {
+        return quick && penDownAt >= quickSince;
+    }
+
+    /** NOTE recorded a stroke on the page (just before the pen lifts, or soon after). */
+    void strokeMade() {
+        Handler w = work;
+        if (quick && w != null) w.post(this::quickStroke);
+    }
+
+    private void quickStroke() {
+        if (!isUse()) return;
+        quickMade = true;
+        work.removeCallbacks(quickDone);
+        if (!touching) work.postDelayed(quickDone, QUICK_MS); // else when the pen lifts
+    }
+
+    private final Runnable quickDone = this::quickUsed;
+
+    private void quickUsed() {
+        if (!quick || !quickMade || touching) return;
+        if (inRange && (nearTool == MotionEvent.TOOL_TYPE_ERASER || lastButtons != 0)) return; // asked again when that ends
+        quick = false;
+        quickMade = false;
+        gesture("used", "The tool was used once");
+    }
+
     private void penEvent(MotionEvent ev, int a, int tool) {
         int b = ev.getButtonState() & (MotionEvent.BUTTON_STYLUS_PRIMARY | MotionEvent.BUTTON_STYLUS_SECONDARY);
-        work.removeCallbacks(awayCheck);
-        if (!inRange && a != MotionEvent.ACTION_HOVER_EXIT) {
+        if (!keyed) {
+            work.removeCallbacks(awayCheck);
+            leaving = false;
+            nearTool = tool;
+        }
+        if (!keyed && !inRange && a != MotionEvent.ACTION_HOVER_EXIT) {
             inRange = true;
             lastButtons = b;
-            if (tool == MotionEvent.TOOL_TYPE_ERASER) gesture("eraserNear", "Eraser end came near the screen");
-            if (b != 0) {
-                arrivedHeld = true;
-                gesture("arriveHeld", "Pen came near with the button held");
-            }
+            if (tool == MotionEvent.TOOL_TYPE_ERASER) eraserCame();
+            if (b != 0) arrivedHeld = true;
         }
         float x = ev.getRawX(), y = ev.getRawY();
         long now = System.currentTimeMillis();
         if (a == MotionEvent.ACTION_DOWN) {
             touching = true;
+            work.removeCallbacks(eraserClose);
             penDownAt = now;
+            penBegan = ev.getDownTime();
             penDownX = x;
             penDownY = y;
             penMaxMove = 0;
+            touchedSince = true;
+            penDownInks = HostLog.inks;
             penTool = tool;
             strokeWith = tool == MotionEvent.TOOL_TYPE_ERASER ? 1 : b != 0 ? 2 : 0;
-            btnInStroke = false;
             work.postDelayed(penHold, PEN_HOLD_MS);
+            work.removeCallbacks(quickDone); // the tool isn't changed during a stroke
         } else if (a == MotionEvent.ACTION_MOVE && touching) {
             penMaxMove = Math.max(penMaxMove, (float) Math.hypot(x - penDownX, y - penDownY));
         } else if (a == MotionEvent.ACTION_UP || a == MotionEvent.ACTION_CANCEL) {
             work.removeCallbacks(penHold);
-            boolean tap = a == MotionEvent.ACTION_UP && now - penDownAt < CLICK_MS && penMaxMove < 2 * pxPerMm;
+            boolean tap = a == MotionEvent.ACTION_UP && now - penDownAt < CLICK_MS && penMaxMove < 2 * pxPerMm && !isUse()
+                    && strokeWith != 2; // with the button held it erases or selects
             if (touching) listener.onPenUp(Math.round(x), Math.round(y));
             touching = false;
-            if (btnInStroke) {
-                btnInStroke = false;
-                gesture("btnStroke", "Stylus button pressed while writing");
+            penUpAt = now;
+            if (quick && quickMade) work.postDelayed(quickDone, QUICK_MS);
+            else if (quick && a == MotionEvent.ACTION_UP) {
+                final long began = ev.getDownTime();
+                work.postDelayed(() -> {
+                    if (!HostLog.trailsSeen && !OwnTouches.has(began)) quickStroke();
+                }, 300);
             }
             if (tap) {
                 if (penTool == MotionEvent.TOOL_TYPE_ERASER) {
-                    hit(counter("eraser", new String[]{null, "eraserDouble"}, new String[]{null, "Eraser end double tap"}), x, y, true);
+                    notOurs(ev.getDownTime(), () ->
+                            hit(counter("eraser", new String[]{null, "eraserDouble", "eraserTriple"},
+                                    new String[]{null, "Eraser end double tap", "Eraser end triple tap"}), x, y, true));
                 } else {
-                    hit(counter("pen", new String[]{null, "penDouble", "penTriple"},
-                            new String[]{null, "Pen tip double tap", "Pen tip triple tap"}), x, y, true);
+                    // Not on the toolbar, its menus or MagWrite's windows (they have noted the touch by then).
+                    final long began = ev.getDownTime();
+                    final float downX = penDownX, downY = penDownY, moved = penMaxMove;
+                    final int inks = penDownInks;
+                    tipChecks++;
+                    work.postDelayed(() -> {
+                        tipChecks--;
+                        if (!OwnTouches.has(began)) tipTap(began, downX, downY, moved, inks);
+                    }, 50);
                 }
             }
         }
-        if (b != lastButtons) {
+        if (!keyed && b != lastButtons) {
             if (lastButtons == 0) {
                 pressAt = now;
                 pressWhileTouching = touching;
-                holdFiredFlag = false;
-                if (touching) btnInStroke = true;
-                else if (!arrivedHeld) work.postDelayed(btnHold, BTN_HOLD_MS);
             } else if (b == 0) {
-                work.removeCallbacks(btnHold);
                 if (arrivedHeld) arrivedHeld = false; // the held button let go: not a click
-                else if (!holdFiredFlag && !pressWhileTouching && !touching && now - pressAt < CLICK_MS) {
+                else if (!pressWhileTouching && !touching && now - pressAt < CLICK_MS) {
                     hit(counter("button", new String[]{"btnClick1", "btnClick2", "btnClick3"},
                             new String[]{"Stylus button click while hovering", "Stylus button double press while hovering",
                                     "Stylus button triple press while hovering"}), 0, 0, false);
                 }
             }
             lastButtons = b;
+            if (b == 0 && quickMade) work.postDelayed(quickDone, QUICK_MS);
         }
-        if (a == MotionEvent.ACTION_HOVER_EXIT) work.postDelayed(awayCheck, AWAY_MS);
+        if (a == MotionEvent.ACTION_HOVER_EXIT) {
+            leaving = true;
+            work.postDelayed(awayCheck, AWAY_MS);
+        }
     }
 
     // ---------------------------------------------------------------- fingers
 
     private long fDownAt;
+    private long fBegan; // when the first finger touched down (the event's own time)
     private float fDownX, fDownY, fMaxMove;
     private int fMaxPointers;
     private boolean fDown;
 
     private final Runnable fingerHold = () -> {
-        if (fDown && fMaxPointers == 1 && fMaxMove < 4 * pxPerMm) {
+        if (fDown && fMaxPointers == 1 && fMaxMove < 4 * pxPerMm && !OwnTouches.has(fBegan)) {
             gesture("fLong", "Finger long press");
             fMaxMove = Float.MAX_VALUE; // not a tap any more
         }
@@ -396,6 +626,7 @@ final class CaptureMonitor {
             case MotionEvent.ACTION_DOWN:
                 fDown = true;
                 fDownAt = now;
+                fBegan = ev.getDownTime();
                 fDownX = ev.getRawX();
                 fDownY = ev.getRawY();
                 fMaxMove = 0;
@@ -413,29 +644,36 @@ final class CaptureMonitor {
                 fDown = false;
                 work.removeCallbacks(fingerHold);
                 boolean tap = now - fDownAt < CLICK_MS && fMaxMove < 4 * pxPerMm;
-                if (!tap) break;
-                switch (fMaxPointers) {
-                    case 1:
-                        hit(counter("finger1", new String[]{"fTap1", "fTap2", "fTap3"},
-                                new String[]{"Finger tap", "Finger double tap", "Finger triple tap"}), fDownX, fDownY, true);
-                        break;
-                    case 2:
-                        hit(counter("finger2", new String[]{"f2Tap", "f2Double"},
-                                new String[]{"Two-finger tap", "Two-finger double tap"}), fDownX, fDownY, true);
-                        break;
-                    case 3:
-                        hit(counter("finger3", new String[]{null, "f3Double"}, new String[]{null, "Three-finger double tap"}), fDownX, fDownY, true);
-                        break;
-                    case 4:
-                        hit(counter("finger4", new String[]{null, "f4Double"}, new String[]{null, "Four-finger double tap"}), fDownX, fDownY, true);
-                        break;
-                    default:
+                if (tap) {
+                    final int fingers = fMaxPointers;
+                    final float downX = fDownX, downY = fDownY;
+                    notOurs(fBegan, () -> fingerTap(fingers, downX, downY));
                 }
                 break;
             }
             case MotionEvent.ACTION_CANCEL:
                 fDown = false;
                 work.removeCallbacks(fingerHold);
+                break;
+            default:
+        }
+    }
+
+    private void fingerTap(int fingers, float x, float y) {
+        switch (fingers) {
+            case 1:
+                hit(counter("finger1", new String[]{"fTap1", "fTap2", "fTap3"},
+                        new String[]{"Finger tap", "Finger double tap", "Finger triple tap"}), x, y, true);
+                break;
+            case 2:
+                hit(counter("finger2", new String[]{"f2Tap", "f2Double"},
+                        new String[]{"Two-finger tap", "Two-finger double tap"}), x, y, true);
+                break;
+            case 3:
+                hit(counter("finger3", new String[]{null, "f3Double"}, new String[]{null, "Three-finger double tap"}), x, y, true);
+                break;
+            case 4:
+                hit(counter("finger4", new String[]{null, "f4Double"}, new String[]{null, "Four-finger double tap"}), x, y, true);
                 break;
             default:
         }

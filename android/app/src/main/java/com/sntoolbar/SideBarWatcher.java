@@ -6,25 +6,28 @@ import android.util.Log;
 
 import java.io.BufferedReader;
 import java.io.InputStreamReader;
-import java.util.ArrayList;
-import java.util.List;
 import java.util.Locale;
 import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
- * Capture: the side bar. Its touches never reach the plugin as events; they show in the system
- * log as keys (310 while a finger is on it, 300/301 for Supernote's own swipe actions) and slide
- * codes (193/194, 196/197). This reads the log and names each touch: sbTap, sbDouble, sbHold,
- * sbUp, sbDown, or sbUnknown with its codes. The naming is a first guess from one recording;
- * every touch is logged with its raw pattern so it can be corrected.
+ * Capture: the side bars, left and right. Their touches never reach the plugin as events; they show in
+ * the system log. A key is down while a finger is on a bar (301 left, 310 right), and the system's
+ * GestureService tells where the finger is (type 1 left, 2 right; the position gets smaller upwards,
+ * about 237 to 0). Told apart in recordings by what Supernote does: a swipe up on type 2 refreshes the
+ * screen (its right bar), and NOTE takes type 1 for its left one. Each touch is named sbL… or sbR…:
+ * Tap, Double, Two (a double tap with two fingers), with what was seen, for the Log. A second finger has a
+ * key of its own (300 left, 309 right). Swipes are Supernote's. A tap waits for a second one only if a double
+ * tap does something. All of it but reading the log is on the main thread.
  */
 final class SideBarWatcher {
     private static final String TAG = "FloatingToolbar";
     private static final Pattern KEY = Pattern.compile("interceptKeyTq keycode=(\\d+) down=(true|false)");
-    private static final Pattern SLIDE = Pattern.compile("ratta_report_slide_updown: keycode=(\\d+)");
-    private static final long DOUBLE_MS = 700; // side-bar touches are slower to report
+    private static final Pattern FINGER = Pattern.compile("(?:onPressed|onSlide) type: ([12])\\s+action:(\\d) ev\\w*key(\\d+) position(\\d+)");
+    private static final int SWIPE = 25; // the shortest swipe, of the bar's 237 or so
+    private static final long TAP_MS = 600;    // a still touch longer than this is no tap (recorded ones: up to 530)
+    private static final long DOUBLE_MS = 400; // from a tap's lift to the next touch
 
     interface Listener {
         void onGesture(String gesture, String words);
@@ -38,13 +41,54 @@ final class SideBarWatcher {
     String status = "off";
 
     // The touch in progress.
-    private double downAt = -1;
-    private final List<Integer> codes = new ArrayList<>();
-    private boolean swiped;
-    // Taps waiting for a possible second one.
-    private int taps;
-    private String firstTapWords;
-    private final Runnable tapDone = this::flushTaps;
+    private char side = 0; // 'L' or 'R' (0: none)
+    private double downAt;
+    private int first, last; // the finger's position (-1: not told)
+    private boolean two; // a second finger was on the bar too
+    private int seconds; // how many times it touched
+    private boolean firstDown, secondDown; // the touch ends when both are up
+
+    /** Taps on one bar, waiting for a possible second one. */
+    private final class Taps {
+        final char side;
+        boolean waiting; // for the second tap
+        boolean two;     // the first one was with two fingers
+        String raw;
+        final Runnable done = this::flush;
+
+        Taps(char side) { this.side = side; }
+
+        void tap(boolean withTwo, String r) {
+            main.removeCallbacks(done);
+            if (waiting) {
+                waiting = false;
+                if (two != withTwo) send("sbUnknown", name(side) + ": one tap with one finger, one with two (" + r + ")");
+                else if (two) send("sb" + side + "Two", name(side) + " two-finger double tap");
+                else send("sb" + side + "Double", name(side) + " double tap");
+                return;
+            }
+            waiting = true;
+            two = withTwo;
+            raw = r;
+            if (two || enabled.contains("sb" + side + "Double")) main.postDelayed(done, DOUBLE_MS);
+            else flush();
+        }
+
+        /** The bar is touched again: what that is decides. */
+        void wait2() {
+            main.removeCallbacks(done);
+        }
+
+        void flush() {
+            main.removeCallbacks(done);
+            if (!waiting) return;
+            waiting = false;
+            if (two) send("sbUnknown", name(side) + ": one two-finger tap (" + raw + ")");
+            else send("sb" + side + "Tap", name(side) + " tap (" + raw + ")");
+        }
+    }
+
+    private final Taps leftTaps = new Taps('L'), rightTaps = new Taps('R');
 
     SideBarWatcher(Listener listener) {
         this.listener = listener;
@@ -60,24 +104,32 @@ final class SideBarWatcher {
 
     void stop() {
         running = false;
+        main.removeCallbacksAndMessages(null);
         if (process != null) process.destroy();
         status = "off";
     }
 
     private void run() {
         String[][] commands = {
-                {"logcat", "-b", "main", "-b", "system", "-b", "kernel", "-T", "1", "-v", "epoch",
-                        "-s", "WindowManager:D", "ratta_report_slide_updown:*"},
-                {"logcat", "-b", "main", "-b", "system", "-T", "1", "-v", "epoch", "-s", "WindowManager:D"},
+                {"logcat", "-b", "main", "-b", "system", "-T", "1", "-v", "epoch", "-s", "WindowManager:D", "GestureService:D"},
+                {"logcat", "-T", "1", "-v", "epoch", "-s", "WindowManager:D", "GestureService:D"},
         };
-        for (String[] cmd : commands) {
+        int set = 0, again = 0;
+        while (running && set < commands.length) {
+            String[] cmd = commands[set];
             long started = System.currentTimeMillis();
             try {
                 process = new ProcessBuilder(cmd).redirectErrorStream(true).start();
-                status = cmd.length > 12 ? "reading the system log" : "reading the system log (no slide codes)";
+                status = "reading the system log" + (again > 0 ? " (started again " + again + "x)" : "");
                 try (BufferedReader r = new BufferedReader(new InputStreamReader(process.getInputStream()))) {
                     String line;
-                    while (running && (line = r.readLine()) != null) handle(line);
+                    while (running && (line = r.readLine()) != null) {
+                        if (!line.contains(" type: ") && !line.contains("interceptKeyTq")) continue;
+                        final String l = line;
+                        main.post(() -> {
+                            if (running) handle(l);
+                        });
+                    }
                 }
             } catch (Exception e) {
                 Log.w(TAG, "side bar log: " + e);
@@ -86,9 +138,17 @@ final class SideBarWatcher {
                 if (process != null) process.destroy();
             }
             if (!running) return;
-            // A logcat that quit at once didn't like its options: try the next set.
-            if (System.currentTimeMillis() - started > 3000) return;
+            // A logcat that quit at once didn't like its options: try the next set. One that ran a while was
+            // cut off (the system does that to a slow reader): start it again.
+            if (System.currentTimeMillis() - started > 3000) again++;
+            else set++;
+            try {
+                Thread.sleep(500);
+            } catch (InterruptedException e) {
+                return;
+            }
         }
+        if (running) status = "stopped";
     }
 
     private static double timeOf(String line) {
@@ -101,76 +161,92 @@ final class SideBarWatcher {
     }
 
     private void handle(String line) {
-        Matcher k = KEY.matcher(line);
-        if (k.find()) {
-            int code = Integer.parseInt(k.group(1));
-            boolean down = "true".equals(k.group(2));
-            if (code == 310) {
-                if (down && downAt < 0) {
-                    downAt = timeOf(line);
-                    codes.clear();
-                    swiped = false;
-                } else if (!down && downAt >= 0) {
-                    double dur = timeOf(line) - downAt;
-                    downAt = -1;
-                    if (!swiped) touchEnded(dur);
-                }
-            } else if ((code == 300 || code == 301) && down) {
-                // Supernote's own side-bar swipe keys (which way is which: a first guess).
-                swiped = true;
-                post(code == 300 ? "sbUp" : "sbDown", "Side bar swipe " + (code == 300 ? "up" : "down") + " (key " + code + ")");
+        Matcher m = FINGER.matcher(line);
+        if (m.find()) {
+            char at = "1".equals(m.group(1)) ? 'L' : 'R';
+            if (!"0".equals(m.group(2))) { // lifted (its key usually told that already)
+                if (side == at) lifted(false, line);
+                return;
             }
+            int pos = Integer.parseInt(m.group(4));
+            if (side != at) {
+                if (side != 0 || endedSide == at && timeOf(line) - endedAt < 0.3) return; // late, from the touch before
+                began(at, line);
+                firstDown = true;
+            }
+            if (first < 0) first = pos;
+            last = pos;
             return;
         }
-        Matcher s = SLIDE.matcher(line);
-        if (s.find() && downAt >= 0) codes.add(Integer.parseInt(s.group(1)));
-    }
-
-    /** Name the touch that just ended, from its length and slide codes. */
-    private void touchEnded(double dur) {
-        String raw = String.format(Locale.US, "%.2f s, codes %s", dur, codes.isEmpty() ? "none" : codes.toString());
-        // A run of codes in one direction is a swipe; a short touch with few codes is a tap; a
-        // long one is a hold.
-        int ups = 0, downs = 0;
-        for (int c : codes) {
-            if (c == 193 || c == 196) ups++;
-            else if (c == 194 || c == 197) downs++;
-        }
-        if (codes.size() >= 4 && Math.abs(ups - downs) >= 2) {
-            post(ups > downs ? "sbUp" : "sbDown", "Side bar swipe " + (ups > downs ? "up" : "down") + " (" + raw + ")");
-        } else if (dur < 0.6) {
-            tap("Side bar tap (" + raw + ")");
-        } else if (dur >= 0.8) {
-            post("sbHold", "Side bar press and hold (" + raw + ")");
-        } else {
-            post("sbUnknown", "Side bar: unknown pattern (" + raw + ")");
+        m = KEY.matcher(line);
+        if (!m.find()) return;
+        int code = Integer.parseInt(m.group(1));
+        boolean down = "true".equals(m.group(2));
+        if (code == 301 || code == 310) {
+            char at = code == 301 ? 'L' : 'R';
+            if (down) {
+                if (side != at || timeOf(line) - downAt > 0.3) began(at, line); // else begun by a line just before
+                firstDown = true;
+            } else if (side == at) lifted(false, line);
+        } else if (code == 300 || code == 309) {
+            char at = code == 300 ? 'L' : 'R';
+            if (down) {
+                if (side != at) began(at, line);
+                two = secondDown = true;
+                seconds++;
+            } else if (side == at) lifted(true, line);
         }
     }
 
-    private void tap(String words) {
-        main.post(() -> {
-            main.removeCallbacks(tapDone);
-            taps++;
-            if (taps == 1) firstTapWords = words;
-            if (taps >= 2) {
-                taps = 0;
-                send("sbDouble", "Side bar double tap");
-            } else if (enabled.contains("sbDouble")) {
-                main.postDelayed(tapDone, DOUBLE_MS);
-            } else {
-                flushTaps();
-            }
-        });
+    private char endedSide = 0;
+    private double endedAt;
+
+    private void began(char at, String line) {
+        side = at;
+        downAt = timeOf(line);
+        first = last = -1;
+        seconds = 0;
+        two = secondDown = firstDown = false;
+        taps(at).wait2();
     }
 
-    private void flushTaps() {
-        if (taps == 0) return;
-        taps = 0;
-        send("sbTap", firstTapWords);
+    private void lifted(boolean second, String line) {
+        if (second) secondDown = false;
+        else firstDown = false;
+        if (!firstDown && !secondDown) ended(line);
     }
 
-    private void post(String g, String words) {
-        main.post(() -> send(g, words));
+    private Taps taps(char at) {
+        return at == 'L' ? leftTaps : rightTaps;
+    }
+
+    private String where() {
+        return first < 0 ? "not told" : first + " to " + last;
+    }
+
+    private static String name(char side) {
+        return side == 'L' ? "Left side bar" : "Right side bar";
+    }
+
+    /** Name the touch that just ended, from how far the finger went and how long it stayed. */
+    private void ended(String line) {
+        final char at = side;
+        side = 0;
+        endedSide = at;
+        endedAt = timeOf(line);
+        double dur = endedAt - downAt;
+        String raw = String.format(Locale.US, "%.2f s, position %s", dur, where());
+        if (two) raw += ", second finger " + seconds + "x";
+        String fingers = two ? "two fingers, " : "";
+        if (Math.abs(first - last) >= SWIPE) other(at, fingers + "swipe " + (first > last ? "up" : "down") + ", left to Supernote", raw);
+        else if (dur * 1000 >= TAP_MS) other(at, fingers + "too long for a tap", raw);
+        else taps(at).tap(two, raw);
+    }
+
+    /** Not a tap: only for the Log. One before it on that bar was a single tap. */
+    private void other(char at, String what, String raw) {
+        taps(at).flush();
+        send("sbUnknown", name(at) + ": " + what + " (" + raw + ")");
     }
 
     private void send(String g, String words) {

@@ -4,6 +4,7 @@ import android.annotation.SuppressLint;
 import android.content.Context;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
+import android.graphics.BitmapShader;
 import android.graphics.Canvas;
 import android.graphics.Paint;
 import android.graphics.Path;
@@ -11,6 +12,7 @@ import android.graphics.PixelFormat;
 import android.graphics.Rect;
 import android.graphics.RectF;
 import android.graphics.Region;
+import android.graphics.Shader;
 import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
@@ -46,6 +48,8 @@ final class MagWriteWindow extends View {
         void onStroke(float[] xyp, float thin);
         /** The Eraser was chosen on the bar. */
         void onEraser();
+        /** Undo or Redo was tapped on the bar. */
+        void onUndo(boolean redo);
         /** The eraser is rubbing: its latest path (x, y pairs in screen pixels), a few times a second. */
         void onRub(float[] xy, int mode);
         /** An eraser stroke in the box: x, y pairs in screen pixels (the page under the frame). */
@@ -54,7 +58,7 @@ final class MagWriteWindow extends View {
         void onLasso();
         void onCloseTapped();
         void onPrefs(float zoom, boolean realPen, int height);
-        /** The box's rectangle (no ink there). */
+        /** Where the page takes no ink: the box and the narrow strips beside it. */
         void onRect(Rect box);
         /** The pen is over the frame or the box's move button (hovering or touching): no ink anywhere. */
         void onFramePen(boolean on);
@@ -62,6 +66,14 @@ final class MagWriteWindow extends View {
         void onPlaced();
         /** The pen is over the box (hovering or writing), or has left it. */
         void onPenNear(boolean near);
+        /** A stroke in the box comes near its edge: no ink on the page beside it until the stroke ends. */
+        void onLeaving(boolean on);
+        /** Whether the page takes no ink now (Settings, a preview, the pen dragging something). */
+        boolean inkBlocked();
+        /** A line was written on the page itself: x, y pairs in screen pixels. The box shows it already, as mark id. */
+        void onPageStroke(int id, float[] xy, long began);
+        /** Something was erased on the page itself, along these x, y pairs in screen pixels. */
+        void onPageErase(float[] xy, int mode, long began);
     }
 
     private final Listener listener;
@@ -77,6 +89,7 @@ final class MagWriteWindow extends View {
     private boolean eraser = false;
     /** Supernote's erasers (as in src/magwrite.ts): a spot, whole strokes, or what's circled. */
     static final int SPOT = 0, STROKE = 1, REGION = 2;
+    private static final float REGION_LINE = 1.0f; // mm
     private int mainEraser = STROKE, buttonEraser = REGION, endEraser = STROKE;
     // The frame on the page (screen pixels).
     private float fx, fy;
@@ -91,7 +104,10 @@ final class MagWriteWindow extends View {
         final int argb;
         final boolean marker;
         final RectF box = new RectF(); // what it covers, with its width
-        final int no; // written: its number since the box opened; erased: the last number before it
+        final int no; // written: its number since the box opened; erased: the last number before it; written on the page: below 0
+        boolean erased = false; // painted white over what was erased
+        long endedAt = 0; // written on the page: when (its number says nothing about the page's picture)
+        List<float[]> outline; // the line's real shape as NOTE has it (null: drawn as an even line)
         Mark(float[] pts, float width, int argb, boolean marker, int no) {
             this.pts = pts;
             this.width = width;
@@ -125,7 +141,7 @@ final class MagWriteWindow extends View {
     private Runnable pageReady; // a page picture that arrived during a stroke: shown when the pen lifts
 
     private final Paint white = new Paint(), line = new Paint(Paint.ANTI_ALIAS_FLAG), bar = new Paint(Paint.ANTI_ALIAS_FLAG), ink = new Paint(Paint.ANTI_ALIAS_FLAG),
-            rub = new Paint(Paint.ANTI_ALIAS_FLAG), text = new Paint(Paint.ANTI_ALIAS_FLAG), bmp = new Paint(Paint.FILTER_BITMAP_FLAG);
+            rub = new Paint(Paint.ANTI_ALIAS_FLAG), mesh = new Paint(), shapeInk = new Paint(Paint.ANTI_ALIAS_FLAG), text = new Paint(Paint.ANTI_ALIAS_FLAG), bmp = new Paint(Paint.FILTER_BITMAP_FLAG);
     private float penPx = 0, penMm = 0;
     private boolean realPen = false; // lines are the pen's real size in the box, so thinner on the page
     private int penArgb = 0xFF000000;
@@ -155,6 +171,16 @@ final class MagWriteWindow extends View {
         rub.setStyle(Paint.Style.STROKE);
         rub.setStrokeCap(Paint.Cap.ROUND);
         rub.setStrokeJoin(Paint.Join.ROUND);
+        // The Region Eraser's line, as NOTE draws it: a fine lattice you can see through, like a window
+        // screen (wires and holes of one pixel), always 1.0 mm wide, at any zoom.
+        Bitmap hole = Bitmap.createBitmap(2, 2, Bitmap.Config.ARGB_8888);
+        hole.eraseColor(0xFF000000);
+        hole.setPixel(1, 1, 0);
+        mesh.setShader(new BitmapShader(hole, Shader.TileMode.REPEAT, Shader.TileMode.REPEAT));
+        mesh.setStyle(Paint.Style.STROKE);
+        mesh.setStrokeCap(Paint.Cap.ROUND);
+        mesh.setStrokeJoin(Paint.Join.ROUND);
+        mesh.setStrokeWidth(REGION_LINE / 25.4f * m.xdpi);
         text.setColor(0xFF000000);
         text.setTextAlign(Paint.Align.CENTER);
         text.setTextSize(17 * dp);
@@ -198,13 +224,15 @@ final class MagWriteWindow extends View {
         } catch (Exception ignored) {
         }
         placeFrame(); // its size follows, and the box moves out of its way if needed
-        listener.onRect(rect());
+        listener.onRect(blocks());
     }
 
     /** Show both boxes. height: 0 small, 1 medium, 2 large (the writing box). x, y: the frame's center (-1: its usual place). */
     void open(int height, float zoom, float x, float y, boolean realPen) {
         this.realPen = realPen;
         zoomList = false;
+        canUndo = canRedo = false;
+        notice = null;
         this.height = Math.max(0, Math.min(2, height));
         barH = Math.round(46 * dp);
         boxW = Math.round(screenW * 0.94f);
@@ -226,6 +254,8 @@ final class MagWriteWindow extends View {
         }
         frameDrag = false;
         marks.clear();
+        onPage = null;
+        ended.clear();
         strokeNo = 0;
         message = null;
         showOrHide();
@@ -237,7 +267,7 @@ final class MagWriteWindow extends View {
             wm.updateViewLayout(this, lp);
         }
         placeFrame();
-        listener.onRect(rect());
+        listener.onRect(blocks());
         invalidate();
     }
 
@@ -248,7 +278,10 @@ final class MagWriteWindow extends View {
         if (on == hidden) return;
         hidden = on;
         zoomList = false;
-        if (on) setPenNear(false);
+        if (on) {
+            setPenNear(false);
+            stopLeaving();
+        }
         showOrHide();
     }
 
@@ -276,6 +309,9 @@ final class MagWriteWindow extends View {
         pageReady = null;
         live.rewind();
         marks.clear();
+        onPage = null;
+        ended.clear();
+        stopLeaving();
         cur.clear();
         curP.clear();
         pageJob++;
@@ -284,6 +320,7 @@ final class MagWriteWindow extends View {
         if (cache != null) cache.recycle();
         cache = null;
         setPenNear(false);
+        EinkFast.magNeeds = false;
         EinkFast.set(getContext(), false);
     }
 
@@ -310,9 +347,9 @@ final class MagWriteWindow extends View {
 
     /**
      * A new picture of the whole page (PNG), read off the main thread. Strokes numbered up to upTo
-     * are in it, so they aren't drawn over it any more.
+     * are in it, and what was written on the page before asOf, so they aren't drawn over it any more.
      */
-    void setPage(String png, int upTo) {
+    void setPage(String png, int upTo, long asOf) {
         final int job = ++pageJob;
         new Thread(() -> {
             BitmapFactory.Options o = new BitmapFactory.Options();
@@ -335,7 +372,10 @@ final class MagWriteWindow extends View {
                 if (page != null) page.recycle();
                 page = got;
                 message = null;
-                for (int i = marks.size() - 1; i >= 0; i--) if (marks.get(i).no <= upTo) marks.remove(i);
+                for (int i = marks.size() - 1; i >= 0; i--) {
+                    Mark m = marks.get(i);
+                    if (m.no < 0 ? m.endedAt < asOf - 100 : m.no <= upTo) marks.remove(i);
+                }
                 redraw();
             };
             main.post(() -> {
@@ -354,7 +394,9 @@ final class MagWriteWindow extends View {
         if (page != null) page.recycle();
         page = null;
         message = null;
-        for (int i = marks.size() - 1; i >= 0; i--) if (marks.get(i).no <= upTo) marks.remove(i);
+        onPage = null;
+        ended.clear();
+        for (int i = marks.size() - 1; i >= 0; i--) if (marks.get(i).no <= upTo) marks.remove(i); // the page's own ones too
         redraw();
     }
 
@@ -368,10 +410,55 @@ final class MagWriteWindow extends View {
         for (float[] f : list) {
             if (f.length < 3) continue;
             Mark m = new Mark(java.util.Arrays.copyOfRange(f, 1, f.length), f[0], 0xFFFFFFFF, false, strokeNo);
+            m.erased = true;
             marks.add(m);
             bake(m);
         }
         invalidate();
+    }
+
+    /** Undo took these off the page: {id, width, x, y, x, y, …}. A line of the box's own just goes; one that's in the page's picture is painted out. */
+    void takeBack(List<float[]> list) {
+        List<float[]> others = new ArrayList<>();
+        for (float[] f : list) {
+            Mark own = null;
+            for (Mark m : marks) if (!m.erased && f[0] != 0 && m.no == (int) f[0]) own = m;
+            if (own == null) {
+                others.add(java.util.Arrays.copyOfRange(f, 1, f.length));
+                continue;
+            }
+            marks.remove(own);
+            redrawPart(own.box);
+        }
+        if (!others.isEmpty()) erased(others);
+    }
+
+    /** Undo put this on the page again: shown until a page picture made after now has it. */
+    void show(int id, float[] pts, float width, int argb, boolean marker, List<float[]> parts) {
+        Mark m = new Mark(pts, width, argb, marker, id);
+        m.endedAt = System.currentTimeMillis();
+        marks.add(m);
+        if (parts.isEmpty()) redrawPart(m.box);
+        else outline(id, parts);
+    }
+
+    /** The real shape of a line shown as an even one so far (id: its number; below 0: written on the page), in screen pixels. */
+    void outline(int id, List<float[]> parts) {
+        for (Mark m : marks) {
+            if (m.no != id || m.erased) continue;
+            m.outline = parts;
+            for (float[] p : parts) for (int i = 0; i + 1 < p.length; i += 2) m.box.union(p[i], p[i + 1]);
+            redrawPart(m.box);
+            return;
+        }
+    }
+
+    /** Draw one place again (screen pixels on the page), when something there changed or went. */
+    private void redrawPart(RectF at) {
+        Rect r = new Rect((int) Math.floor(vx(at.left)) - 2, (int) Math.floor(vy(at.top)) - 2, (int) Math.ceil(vx(at.right)) + 2, (int) Math.ceil(vy(at.bottom)) + 2);
+        if (!r.intersect(0, barH, boxW, boxH)) return; // outside the frame
+        if (!cacheDirty && cache != null) drawCache(r);
+        invalidate(r);
     }
 
     /** Redraw the box's contents as well (invalidate() alone keeps them). */
@@ -382,6 +469,17 @@ final class MagWriteWindow extends View {
 
     Rect rect() {
         return new Rect(lp.x, lp.y, lp.x + boxW, lp.y + boxH);
+    }
+
+    /** Where the page takes no ink: the box, and the narrow strips between it and the edges of the screen, so a line that slips past its edge leaves nothing there. */
+    Rect blocks() {
+        Rect r = rect();
+        float gap = 40 * dp;
+        if (r.left < gap) r.left = 0;
+        if (r.top < gap) r.top = 0;
+        if (r.right > screenW - gap) r.right = screenW;
+        if (r.bottom > screenH - gap) r.bottom = screenH;
+        return r;
     }
 
     // ------------------------------------------------------------------ places
@@ -508,7 +606,7 @@ final class MagWriteWindow extends View {
             wm.updateViewLayout(this, lp);
         } catch (Exception ignored) {
         }
-        listener.onRect(rect());
+        listener.onRect(blocks());
     }
 
     // ------------------------------------------------------------------ geometry
@@ -568,10 +666,10 @@ final class MagWriteWindow extends View {
     }
 
     // Bar buttons, left to right.
-    private static final int B_MOVE = 0, B_UP = 1, B_LEFT = 2, B_RIGHT = 3, B_NEWLINE = 4, B_TOOL = 5, B_SIZE = 6, B_MINUS = 7, B_ZOOM = 8, B_PLUS = 9,
-            B_HEIGHT = 10, B_CLOSE = 11, B_COUNT = 12;
+    private static final int B_MOVE = 0, B_UP = 1, B_LEFT = 2, B_RIGHT = 3, B_NEWLINE = 4, B_TOOL = 5, B_SIZE = 6, B_UNDO = 7, B_REDO = 8,
+            B_MINUS = 9, B_ZOOM = 10, B_PLUS = 11, B_HEIGHT = 12, B_CLOSE = 13, B_COUNT = 14;
     /** Each starts a new section of the bar: a line is drawn before it. */
-    private static final int[] SECTIONS = {B_UP, B_TOOL, B_MINUS, B_HEIGHT, B_CLOSE};
+    private static final int[] SECTIONS = {B_UP, B_TOOL, B_UNDO, B_MINUS, B_HEIGHT, B_CLOSE};
 
     // The list of zooms, opened by the zoom's own button: every one − and + can reach, down two columns.
     private static final float ZOOM_MIN = 1.5f, ZOOM_MAX = 6f, ZOOM_STEP = 0.5f;
@@ -608,8 +706,8 @@ final class MagWriteWindow extends View {
         ink.setStrokeWidth(px > 0 ? Math.max(1f, px * zoom) : 2 * dp);
     }
 
-    /** Draw the magnified page and everything written since into the cache (its top is the bar's lower edge). */
-    private void drawCache() {
+    /** Draw the magnified page and everything written since into the cache (its top is the bar's lower edge). only: just there, in view pixels (null: all of it). */
+    private void drawCache(Rect only) {
         int w = boxW, h = boxH - barH;
         if (w <= 0 || h <= 0) return;
         if (cache == null || cache.getWidth() != w || cache.getHeight() != h) {
@@ -617,6 +715,7 @@ final class MagWriteWindow extends View {
             cache = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
         }
         Canvas c = new Canvas(cache);
+        if (only != null) c.clipRect(only.left, only.top - barH, only.right, only.bottom - barH);
         c.drawRect(0, 0, w, h, white);
         if (page != null) {
             c.save();
@@ -630,13 +729,27 @@ final class MagWriteWindow extends View {
             c.drawText(message != null ? message : "Loading the page\u2026", w / 2f, h / 2f, text);
         }
         c.translate(0, -barH);
-        RectF seen = new RectF(fx, fy, fx + frameW(), fy + frameH());
-        for (Mark m : marks) {
-            if (!RectF.intersects(seen, m.box)) continue; // outside the frame
+        RectF seen = only == null ? new RectF(fx, fy, fx + frameW(), fy + frameH()) : new RectF(sx(only.left), sy(only.top), sx(only.right), sy(only.bottom));
+        for (Mark m : marks) if (RectF.intersects(seen, m.box)) drawMark(c, m); // the others are outside the frame
+        if (only == null) cacheDirty = false;
+    }
+
+    private void drawMark(Canvas c, Mark m) {
+        if (m.outline == null) {
             inkFor(m.width, m.argb, m.marker);
             drawPoly(c, m.pts, ink, true);
+            return;
         }
-        cacheDirty = false;
+        Path path = new Path();
+        path.setFillType(Path.FillType.EVEN_ODD); // the parts inside others are the holes of loops
+        for (float[] p : m.outline) {
+            if (p.length < 6) continue;
+            path.moveTo(vx(p[0]), vy(p[1]));
+            for (int i = 2; i + 1 < p.length; i += 2) path.lineTo(vx(p[i]), vy(p[i + 1]));
+            path.close();
+        }
+        shapeInk.setColor(m.marker ? (m.argb & 0x00FFFFFF) | 0x88000000 : m.argb);
+        c.drawPath(path, shapeInk);
     }
 
     /** Which eraser the bar's Eraser, the stylus button and the pen's eraser end are: the same as on the page. */
@@ -673,8 +786,7 @@ final class MagWriteWindow extends View {
         if (cacheDirty || cache == null) return; // drawn whole next time, with this stroke
         Canvas c = new Canvas(cache);
         c.translate(0, -barH);
-        inkFor(m.width, m.argb, m.marker);
-        drawPoly(c, m.pts, ink, true);
+        drawMark(c, m);
     }
 
     /** Redraw just where the stroke's new points are (from index `from` in cur). */
@@ -701,15 +813,14 @@ final class MagWriteWindow extends View {
     @Override
     protected void onDraw(Canvas c) {
         c.drawRect(0, 0, boxW, boxH, white);
-        if (cacheDirty || cache == null) drawCache();
+        if (cacheDirty || cache == null) drawCache(null);
         if (cache != null) c.drawBitmap(cache, 0, barH, null);
         if (drawing && !cur.isEmpty()) {
             // The stroke being written, or the eraser's path.
             c.save();
             c.clipRect(0, barH, boxW, boxH);
             if (strokeErases && eraseMode == REGION) {
-                rub.setStrokeWidth(2 * dp);
-                c.drawPath(live, rub); // the line being drawn around what goes
+                c.drawPath(live, mesh); // the line being drawn around what goes
             } else if (strokeErases) {
                 // Only a ring, the size of what it erases, so the strokes can be seen going.
                 int n = cur.size();
@@ -721,6 +832,13 @@ final class MagWriteWindow extends View {
             }
             c.restore();
         }
+        if (onPage != null && onPage.inks() && onPage.pts.size() > 1) { // the line being written on the page itself
+            c.save();
+            c.clipRect(0, barH, boxW, boxH);
+            inkFor(penPx, penArgb, penMarker);
+            drawPoly(c, onPage.points(), ink, true);
+            c.restore();
+        }
         if (drawing && pointAt > 0) {
             lagSum += SystemClock.uptimeMillis() - pointAt;
             lagMax = Math.max(lagMax, SystemClock.uptimeMillis() - pointAt);
@@ -730,12 +848,16 @@ final class MagWriteWindow extends View {
         }
         c.drawLine(0, barH, boxW, barH, line);
         c.drawRoundRect(new RectF(0.75f * dp, 0.75f * dp, boxW - 0.75f * dp, boxH - 0.75f * dp), 8 * dp, 8 * dp, line);
-        String[] labels = {"\u2725", "\u2191", "\u2190", "\u2192", "\u21B5", eraser ? "Eraser" : "Pen", "", "\u2212", zoomLabel(zoom), "+", new String[]{"S", "M", "L"}[height], "\u2715"};
+        String[] labels = {"\u2725", "\u2191", "\u2190", "\u2192", "\u21B5", eraser ? "Eraser" : "Pen", "", "", "", "\u2212", zoomLabel(zoom), "+", new String[]{"S", "M", "L"}[height], "\u2715"};
         for (int b = 0; b < B_COUNT; b++) {
             RectF r = button(b);
             if (b == B_SIZE) { // a thick line: the pen is magnified too; a thin one: its real size
                 bar.setStrokeWidth((realPen ? 1.5f : 7) * dp);
                 c.drawLine(r.centerX() - 13 * dp, r.centerY(), r.centerX() + 13 * dp, r.centerY(), bar);
+                continue;
+            }
+            if (b == B_UNDO || b == B_REDO) {
+                drawTurn(c, r.centerX(), r.centerY(), b == B_REDO, b == B_REDO ? canRedo : canUndo);
                 continue;
             }
             label(c, labels[b], b == B_ZOOM ? r.centerX() - 7 * dp : r.centerX(), r.centerY());
@@ -748,10 +870,62 @@ final class MagWriteWindow extends View {
                 arrow.close();
                 c.drawPath(arrow, text);
             }
-            if (b == B_TOOL && eraser) c.drawRoundRect(new RectF(r.left + 4 * dp, r.top + 5 * dp, r.right - 4 * dp, r.bottom - 5 * dp), 6 * dp, 6 * dp, line);
+            if (b == B_TOOL) c.drawRoundRect(new RectF(r.left + 4 * dp, r.top + 5 * dp, r.right - 4 * dp, r.bottom - 5 * dp), 6 * dp, 6 * dp, line);
         }
         for (int b : SECTIONS) c.drawLine(button(b).left, 9 * dp, button(b).left, barH - 9 * dp, line);
         if (zoomList) drawZoomList(c);
+        if (notice != null) {
+            float w = text.measureText(notice) / 2 + 16 * dp, y = boxH - 30 * dp;
+            RectF r = new RectF(boxW / 2f - w, y - 18 * dp, boxW / 2f + w, y + 18 * dp);
+            c.drawRoundRect(r, 8 * dp, 8 * dp, white);
+            c.drawRoundRect(r, 8 * dp, 8 * dp, line);
+            label(c, notice, r.centerX(), y);
+        }
+    }
+
+    // Undo and Redo: gray while there's nothing to undo or redo.
+    private boolean canUndo = false, canRedo = false;
+
+    void setSteps(boolean undo, boolean redo) {
+        if (undo == canUndo && redo == canRedo) return;
+        canUndo = undo;
+        canRedo = redo;
+        invalidate((int) button(B_UNDO).left, 0, (int) button(B_REDO).right + 1, barH);
+    }
+
+    /** A curved arrow: back to the left (undo), or the same to the right (redo). */
+    private void drawTurn(Canvas c, float x, float y, boolean right, boolean on) {
+        c.save();
+        c.translate(x, y);
+        if (right) c.scale(-1, 1);
+        int argb = on ? 0xFF000000 : 0xFFAAAAAA;
+        bar.setColor(argb);
+        bar.setStrokeWidth(2.5f * dp);
+        Path p = new Path();
+        p.moveTo(-6 * dp, -4 * dp);
+        p.lineTo(4 * dp, -4 * dp);
+        p.arcTo(new RectF(-2 * dp, -4 * dp, 10 * dp, 8 * dp), -90, 180, false);
+        p.lineTo(-5 * dp, 8 * dp);
+        c.drawPath(p, bar);
+        bar.setColor(0xFF000000);
+        Path head = new Path();
+        head.moveTo(-12 * dp, -4 * dp);
+        head.lineTo(-5 * dp, -10 * dp);
+        head.lineTo(-5 * dp, 2 * dp);
+        head.close();
+        shapeInk.setColor(argb);
+        c.drawPath(head, shapeInk);
+        c.restore();
+    }
+
+    private String notice; // a short message over the box's contents
+    private final Runnable noticeOver = () -> setNotice(null);
+
+    void setNotice(String m) {
+        main.removeCallbacks(noticeOver);
+        notice = m;
+        if (m != null) main.postDelayed(noticeOver, 3000);
+        invalidate();
     }
 
     private void drawZoomList(Canvas c) {
@@ -804,21 +978,15 @@ final class MagWriteWindow extends View {
         return (ev.getButtonState() & (MotionEvent.BUTTON_STYLUS_PRIMARY | MotionEvent.BUTTON_STYLUS_SECONDARY)) != 0;
     }
 
-    // Buttons with a finger (an option). Not while the pen is at the box, and only with a single
+    // Buttons with a finger. Not while the pen is at the box, and only with a single
     // finger, so a hand resting on the bar while writing presses nothing.
-    private boolean fingerButtons = false;
     private int fingerButton = -1;
-
-    void setFingerButtons(boolean on) {
-        fingerButtons = on;
-        if (!on) fingerButton = -1;
-    }
 
     private boolean onFingerTouch(MotionEvent ev) {
         int a = ev.getActionMasked();
         if (a == MotionEvent.ACTION_DOWN) {
-            fingerButton = fingerButtons && !penNear ? buttonAt(ev.getX(), ev.getY()) : -1;
-            if (zoomList && fingerButtons && !penNear && fingerButton < 0) closeZoomList();
+            fingerButton = !penNear ? buttonAt(ev.getX(), ev.getY()) : -1;
+            if (zoomList && !penNear && fingerButton < 0) closeZoomList();
             downRawX = ev.getRawX();
             downRawY = ev.getRawY();
             downLpX = lp.x;
@@ -836,7 +1004,7 @@ final class MagWriteWindow extends View {
             fingerButton = -1;
             if (b == B_MOVE) {
                 dragged = true;
-                listener.onRect(rect());
+                listener.onRect(blocks());
             } else if (up && !penNear && buttonAt(ev.getX(), ev.getY()) == b) {
                 tapButton(b);
             }
@@ -860,7 +1028,7 @@ final class MagWriteWindow extends View {
         OwnTouches.note(ev);
         int a = ev.getActionMasked();
         int tool = ev.getToolType(0);
-        // Only the pen writes (a resting hand can't). A finger may use the bar's buttons, if that's on.
+        // Only the pen writes (a resting hand can't). A finger can use the bar's buttons.
         if (tool != MotionEvent.TOOL_TYPE_STYLUS && tool != MotionEvent.TOOL_TYPE_ERASER) return onFingerTouch(ev);
         fingerButton = -1;
         float x = ev.getX(), y = ev.getY();
@@ -901,6 +1069,11 @@ final class MagWriteWindow extends View {
                     strokeByButton = strokeErases = true;
                     eraseMode = buttonEraser;
                 }
+                if (!leaving && nearEdge(x, y)) {
+                    leaving = true;
+                    main.removeCallbacks(stayed);
+                    listener.onLeaving(true);
+                }
                 int from = cur.size();
                 for (int h = 0; h < ev.getHistorySize(); h++) addPoint(ev.getHistoricalX(h), ev.getHistoricalY(h), ev.getHistoricalPressure(h));
                 addPoint(x, y, ev.getPressure());
@@ -914,6 +1087,10 @@ final class MagWriteWindow extends View {
         }
         if (a == MotionEvent.ACTION_UP || a == MotionEvent.ACTION_CANCEL) {
             boolean up = a == MotionEvent.ACTION_UP;
+            if (leaving) {
+                leaving = false;
+                main.postDelayed(stayed, 60);
+            }
             if (drawing) {
                 drawing = false;
                 if (up || strokeErases) finishStroke(); // what was rubbed is gone from the box already
@@ -927,7 +1104,7 @@ final class MagWriteWindow extends View {
                 if (ready != null) ready.run();
             } else if (downButton == B_MOVE) {
                 dragged = true;
-                listener.onRect(rect());
+                listener.onRect(blocks());
                 main.postDelayed(frameLeft, 1500);
             } else if (up && downButton >= 0 && buttonAt(x, y) == downButton) {
                 tapButton(downButton);
@@ -941,6 +1118,197 @@ final class MagWriteWindow extends View {
         return true;
     }
 
+    // A stroke that goes on past the box would leave ink on the page there (or erase it), since only the
+    // box itself is blocked. So the whole page is, from just before the edge until the stroke ends.
+    private boolean leaving = false;
+    private final Runnable stayed = this::stay;
+
+    private void stay() { listener.onLeaving(false); }
+
+    /** The box goes away: its stroke may never be told to end. */
+    private void stopLeaving() {
+        leaving = false;
+        main.removeCallbacks(stayed);
+        listener.onLeaving(false);
+    }
+
+    private boolean nearEdge(float x, float y) {
+        float e = 24 * dp;
+        return x < e || x > boxW - e || y < barH || y > boxH - e;
+    }
+
+    // ------------------------------------------------------------------ the pen on the page itself
+    //
+    // What is written on the page shows in the box as it's written, and what is erased there goes from
+    // the box when the pen lifts, long before NOTE's new picture of the page is ready. The pen is
+    // followed through CaptureMonitor; NOTE's log then tells whether the stroke was one, and of what
+    // (HostLog). If it was none (a tap on one of NOTE's menus), it goes from the box again.
+
+    private static final int PEN = 0, NO_TOOL = -1, ERASERS = 10; // ERASERS + SPOT, STROKE or REGION
+    private int pageTool = NO_TOOL; // what the pen's tip does on the page
+
+    void setPageTool(int tool) { pageTool = tool; }
+
+    private static final class PagePoint {
+        final int action, tool;
+        final float x, y;
+        final boolean button;
+        final long began;
+        PagePoint(int action, int tool, float x, float y, boolean button, long began) {
+            this.action = action;
+            this.tool = tool;
+            this.x = x;
+            this.y = y;
+            this.button = button;
+            this.began = began;
+        }
+    }
+
+    private static final class PageStroke {
+        final long began;
+        final List<Float> pts = new ArrayList<>();
+        int does; // PEN, or ERASERS + which one
+        int trail = -1; // the pen service's type for it (-1: not told yet)
+        Mark mark; // once it's written
+        PageStroke(long began, int does) {
+            this.began = began;
+            this.does = does;
+        }
+        boolean inks() { return does == PEN; }
+        float[] points() {
+            float[] p = new float[pts.size()];
+            for (int i = 0; i < p.length; i++) p[i] = pts.get(i);
+            return p;
+        }
+    }
+
+    private final List<PagePoint> pageIn = new ArrayList<>(); // from the capture thread
+    private boolean pageStepQueued = false;
+    private PageStroke onPage; // being made now
+    private final List<PageStroke> ended = new ArrayList<>(); // not told yet what they were
+    private int pageNo = 0; // counts down
+    private boolean trailsWork = false; // NOTE's log has told of a stroke, so it tells of every one
+    int pageShown = 0, pageDropped = 0; // for the report
+
+    /** A pen touch anywhere on the screen (on the capture thread). */
+    void pagePen(MotionEvent ev, int a, int tool) {
+        if (a != MotionEvent.ACTION_DOWN && a != MotionEvent.ACTION_MOVE && a != MotionEvent.ACTION_UP && a != MotionEvent.ACTION_CANCEL) return;
+        synchronized (pageIn) {
+            for (int h = 0; h < ev.getHistorySize(); h++) {
+                pageIn.add(new PagePoint(MotionEvent.ACTION_MOVE, tool, ev.getHistoricalX(h), ev.getHistoricalY(h), buttonHeld(ev), ev.getDownTime()));
+            }
+            pageIn.add(new PagePoint(a, tool, ev.getRawX(), ev.getRawY(), buttonHeld(ev), ev.getDownTime()));
+            if (pageStepQueued) return;
+            pageStepQueued = true;
+        }
+        main.postDelayed(pageStep, 50); // our own windows have noted the touch by then, if it's theirs
+    }
+
+    private final Runnable pageStep = this::followPagePen;
+
+    private void followPagePen() {
+        List<PagePoint> in;
+        synchronized (pageIn) {
+            in = new ArrayList<>(pageIn);
+            pageIn.clear();
+            pageStepQueued = false;
+        }
+        if (!attached || hidden) {
+            onPage = null;
+            return;
+        }
+        int from = onPage == null ? 0 : onPage.pts.size();
+        for (PagePoint q : in) {
+            if (q.action == MotionEvent.ACTION_DOWN) {
+                boolean end = q.tool == MotionEvent.TOOL_TYPE_ERASER;
+                int does = end ? ERASERS + endEraser : q.button ? ERASERS + buttonEraser : pageTool;
+                onPage = does == NO_TOOL || blocks().contains((int) q.x, (int) q.y) ? null : new PageStroke(q.began, does);
+                from = 0;
+            }
+            if (onPage == null || onPage.began != q.began) continue;
+            if (OwnTouches.has(q.began) || listener.inkBlocked()) {
+                dropOnPage();
+                continue;
+            }
+            int n = onPage.pts.size();
+            if (n < 2 || Math.hypot(q.x - onPage.pts.get(n - 2), q.y - onPage.pts.get(n - 1)) >= 0.7f) {
+                onPage.pts.add(q.x);
+                onPage.pts.add(q.y);
+            }
+            if (q.action == MotionEvent.ACTION_CANCEL) dropOnPage();
+            else if (q.action == MotionEvent.ACTION_UP) endOnPage();
+        }
+        if (onPage != null && onPage.inks()) showOnPage(onPage, from);
+    }
+
+    /** Update the box where the line has new points. */
+    private void showOnPage(PageStroke s, int from) {
+        RectF r = null;
+        for (int i = Math.max(0, from - 2); i + 1 < s.pts.size(); i += 2) {
+            float x = s.pts.get(i), y = s.pts.get(i + 1);
+            if (r == null) r = new RectF(x, y, x, y);
+            else r.union(x, y);
+        }
+        if (r == null) return;
+        r.inset(-penPx - 3, -penPx - 3);
+        Rect v = new Rect((int) vx(r.left), (int) vy(r.top), (int) vx(r.right) + 1, (int) vy(r.bottom) + 1);
+        if (v.intersect(0, barH, boxW, boxH)) invalidate(v);
+    }
+
+    private void dropOnPage() {
+        PageStroke s = onPage;
+        onPage = null;
+        if (s != null && s.inks()) showOnPage(s, 0);
+    }
+
+    private void endOnPage() {
+        final PageStroke s = onPage;
+        onPage = null;
+        if (s.inks()) {
+            s.mark = new Mark(s.points(), penPx, penArgb, penMarker, --pageNo);
+            s.mark.endedAt = System.currentTimeMillis();
+            marks.add(s.mark);
+            bake(s.mark);
+            showOnPage(s, 0);
+        }
+        if (s.trail >= 0) {
+            settle(s, s.trail);
+            return;
+        }
+        ended.add(s);
+        main.postDelayed(() -> {
+            if (ended.remove(s)) settle(s, trailsWork ? -1 : -2);
+        }, 1000);
+    }
+
+    /** NOTE's log: a stroke was made on the page, with this pen type (3 region, 9 stroke eraser, 4 lasso, 16 ink or spot eraser). */
+    void pageTrail(int type) {
+        trailsWork = true;
+        followPagePen(); // a dot is over before its touches are looked at, and NOTE tells of it just before the pen lifts
+        if (!attached) return;
+        if (!ended.isEmpty()) settle(ended.remove(0), type);
+        else if (onPage != null) onPage.trail = type; // told just before the pen lifted
+    }
+
+    /** What the stroke turned out to be. type: the pen service's; -1: no stroke at all; -2: can't be told. */
+    private void settle(PageStroke s, int type) {
+        if (!attached) return;
+        int is = type == -2 ? s.does : type == 3 ? ERASERS + REGION : type == 9 ? ERASERS + STROKE
+                : type == HostLog.Trails.SPOT || type == 16 && !s.inks() ? ERASERS + SPOT : type == 10 || type == 11 || type == 15 || type == 16 ? PEN : NO_TOOL;
+        if (is != PEN && s.mark != null && marks.remove(s.mark)) {
+            pageDropped++;
+            redrawPart(s.mark.box);
+        }
+        if (is == PEN) {
+            if (s.mark == null) return; // taken for an eraser: NOTE's picture will show it
+            pageShown++;
+            listener.onPageStroke(s.mark.no, s.points(), s.began);
+        } else if (is >= ERASERS) {
+            pageShown++;
+            listener.onPageErase(s.points(), is - ERASERS, s.began);
+        }
+    }
+
     // The pen near the box: the page picture isn't renewed meanwhile (it would slow the writing).
     private boolean penNear = false;
     private final Runnable penLeft = () -> setPenNear(false);
@@ -950,6 +1318,7 @@ final class MagWriteWindow extends View {
         if (on == penNear) return;
         penNear = on;
         // Fast screen updates all the while the pen is at the box: switching for each stroke held up its start.
+        EinkFast.magNeeds = on;
         EinkFast.set(getContext(), on || frameDrag);
         if (listener != null) listener.onPenNear(on);
     }
@@ -1037,6 +1406,8 @@ final class MagWriteWindow extends View {
             case B_RIGHT: fx += frameW() * 0.5f; placeFrame(); listener.onPlaced(); break;
             case B_NEWLINE: newLine(); placeFrame(); listener.onPlaced(); break;
             case B_TOOL: eraser = !eraser; invalidate(); if (eraser) listener.onEraser(); break;
+            case B_UNDO: listener.onUndo(false); break;
+            case B_REDO: listener.onUndo(true); break;
             case B_SIZE: realPen = !realPen; invalidate(); listener.onPrefs(zoom, realPen, height); break;
             case B_MINUS: setZoom(zoom - ZOOM_STEP); break;
             case B_PLUS: setZoom(zoom + ZOOM_STEP); break;

@@ -17,6 +17,12 @@ async function layersOf(path: string, page: number): Promise<LayerInfo[] | null>
   }
 }
 
+/** The number of the layer in use, as strokes have it (0: Main). Null: couldn't tell. */
+export async function layerInUse(path: string, page: number): Promise<number | null> {
+  const cur = (await layersOf(path, page))?.find(l => l.isCurrentLayer);
+  return typeof cur?.layerId === 'number' ? cur.layerId : null;
+}
+
 function isMain(l: LayerInfo): boolean {
   return l.layerId === 0 || /main/i.test(String(l.name ?? ''));
 }

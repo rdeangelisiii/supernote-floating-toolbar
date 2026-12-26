@@ -18,9 +18,9 @@ final class HostLog {
 
     interface Listener {
         /**
-         * kind: "pen" (type, size, color set), "eraser" (type set) or "lasso"; "noteEraser" (one was picked
-         * in NOTE's toolbar; type: 0 spot, 1 stroke, 2 region); "penEnd" (type: the same); "penEraser" (type: the pen service's; size 1: made with
-         * the pen's eraser end, 2: with its button held).
+         * kind: "pen" (type, size, color set), "eraser" (type set) or "lasso"; "penEnd" (what the pen's eraser
+         * end is; type: 0 spot, 1 stroke); "penEraser" (type: the pen service's; size 1: made with the
+         * pen's eraser end, 2: with its button held).
          */
         void onTool(String kind, Integer type, Integer size, Integer color, String line);
     }
@@ -33,17 +33,30 @@ final class HostLog {
     private static final Pattern GESTURE = Pattern.compile("eventCallBack\\s+(true|false)");
 
     /** A finished pen stroke, with the tool it was made with (3, 9 and 16: Region, Stroke and Spot Eraser). */
-    private static final Pattern TRAIL = Pattern.compile("push trail num.*penType is (\\d+)");
-    /** An eraser was picked in NOTE's toolbar. */
-    private static final Pattern NOTE_ERASER = Pattern.compile("Save success: key=eraser,.*?data (\\w+)");
+    private static final Pattern TRAIL = Pattern.compile("push trail num.*penType is (\\d+)(?:, penWidth is (\\d+))?");
     /** What the pen's eraser end is (0 spot, 1 stroke): NOTE sends it when a note opens. Not tied to its toolbar's eraser. */
     private static final Pattern PEN_END = Pattern.compile("sendElectronicEraserInfo\\s+([01])\\b");
     private static final Pattern BUTTON = Pattern.compile("isLamyButtonDoubleClick (true|false)");
     /** The stylus button's last press was a double one (NOTE's lasso). */
     static volatile boolean buttonDouble = false;
 
-    private static final String[] FOLLOW = {"logcat", "-T", "1", "-v", "brief", "-s", "HandWriteClient:D", "drawAPP:I", "NotePresenter:I", "SharedPreferencesUtil:I"};
+    private static final String[] FOLLOW = {"logcat", "-T", "1", "-v", "brief", "-s", "HandWriteClient:D", "drawAPP:I", "NotePresenter:I"};
     private static final String[] RECENT = {"logcat", "-d", "-t", "400", "-v", "brief", "-s", "HandWriteClient:D"};
+
+    /** Told of every stroke NOTE records on the page: its pen type (3 region, 9 stroke eraser, 4 lasso, others pens). */
+    interface Trails {
+        /** The Spot Eraser: the log gives it the Ink pen's type, but a width Ink doesn't have. */
+        int SPOT = 116;
+        void onTrail(int type);
+    }
+    static volatile Trails trails;
+    /** The same, for CaptureMonitor (a shortcut's Quick use). */
+    static volatile Trails trailsToo;
+    /** NOTE's log has told of a stroke, so it tells of every one. */
+    static volatile boolean trailsSeen = false;
+
+    /** How many pen strokes (ink, not erasers or the lasso) it has told of. Only the log reader's thread counts. */
+    static volatile int inks = 0;
 
     private final Listener listener;
     private volatile boolean running;
@@ -103,13 +116,17 @@ final class HostLog {
         } else if (line.contains("push trail num")) {
             m = TRAIL.matcher(line);
             int with = CaptureMonitor.strokeWith;
-            if (with != 0 && m.find()) listener.onTool("penEraser", toInt(m.group(1)), with, null, line);
-        } else if (line.contains("key=eraser,")) {
-            m = NOTE_ERASER.matcher(line);
-            if (m.find()) {
-                String e = m.group(1);
-                listener.onTool("noteEraser", "area".equals(e) ? 2 : "line".equals(e) ? 1 : 0, null, null, line);
-            }
+            Integer type = m.find() ? toInt(m.group(1)) : null;
+            if (type == null) return;
+            if (with != 0) listener.onTool("penEraser", type, with, null, line);
+            trailsSeen = true;
+            Trails too = trailsToo;
+            if (too != null) too.onTrail(type);
+            Trails t = trails;
+            Integer width = toInt(m.group(2));
+            boolean spot = type == 16 && width != null && (width == 1900 || width == 2500);
+            if (!spot && (type == 10 || type == 11 || type == 15 || type == 16)) inks++;
+            if (t != null) t.onTrail(spot ? Trails.SPOT : type);
         }
     }
 
